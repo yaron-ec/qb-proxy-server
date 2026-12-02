@@ -24,6 +24,11 @@
  *     GET  /api/v1/estimate-followups/admin/post-appointment-sync-status
  *       (failed/overdue post-appointment sync job monitoring — see
  *       lib/postAppointmentEstimateSync.js)
+ *     GET  /api/v1/estimate-followups/admin/activation-cutoff
+ *     PUT  /api/v1/estimate-followups/admin/activation-cutoff  (admin only — see
+ *       lib/estimateFollowupActivationCutoff.js; the explicit, persisted
+ *       approval gate for automatic enrollment, independent of
+ *       ESTIMATE_FOLLOWUP_DRY_RUN)
  *     GET  /api/v1/estimate-followups/templates
  *     GET  /api/v1/estimate-followups/templates/:key/history
  *     PUT  /api/v1/estimate-followups/templates/:key   (admin only — content/compliance edit)
@@ -42,6 +47,8 @@ const engine = require('../lib/estimateFollowupEngine');
 const eligibility = require('../lib/estimateFollowupEligibility');
 const templates = require('../lib/estimateFollowupTemplates');
 const replyDetection = require('../lib/estimateFollowupReplyDetection');
+const activationCutoff = require('../lib/estimateFollowupActivationCutoff');
+const estimateSentDetection = require('../lib/estimateSentDetection');
 
 const router = express.Router();
 
@@ -158,11 +165,33 @@ function writeAllowed(scope, res) {
 
 async function pendingEstimatesForLead(leadId) {
   const { rows } = await query(
-    `SELECT id, qb_estimate_number, estimate_status, created_at FROM handoff_estimates
+    `SELECT id, qb_estimate_number, estimate_status, created_at, estimate_date, qb_email_status, qb_email_delivery_time
+       FROM handoff_estimates
        WHERE lead_id = $1 AND estimate_status = 'Pending' ORDER BY created_at DESC`,
     [leadId]
   );
-  return rows;
+  // historicalPreview — a BEFORE-the-fact warning, so the "require
+  // confirmation" safeguard can be shown to the rep up front rather than
+  // only reactively after a 409. Computed from this estimate's own
+  // QuickBooks verified-sent evidence (what a rep enrolling it would
+  // typically use as sentAt) — null when no such evidence exists yet,
+  // since in that case enrollment defaults to "now," which is never
+  // historical. This is a read-only PREVIEW; the real, authoritative check
+  // still runs server-side inside enroll() at the moment of the actual
+  // enrollment attempt, using whatever sentAt the request actually sends.
+  const cutoff = await activationCutoff.getActivationCutoff();
+  return rows.map((r) => {
+    const evidence = estimateSentDetection.classifyQbSentEvidence({
+      EmailStatus: r.qb_email_status,
+      DeliveryInfo: { DeliveryTime: r.qb_email_delivery_time },
+    });
+    let historicalPreview = null;
+    if (evidence.confirmed) {
+      const timing = activationCutoff.classifyEnrollmentTiming({ sentAtMs: new Date(evidence.sentAt).getTime(), cutoff });
+      historicalPreview = { isHistorical: timing.isHistorical, reasons: timing.reasons, ageDays: Math.round(timing.ageDays), sentAt: evidence.sentAt };
+    }
+    return { ...r, historicalPreview };
+  });
 }
 
 /**
@@ -322,7 +351,7 @@ router.get('/leads/:id/estimate-followup/preview', requireAuth, async (req, res)
         salesRepName,
         unsubscribeUrl: engine.unsubscribeUrlFor(previewSequenceId),
       });
-      previews.push({ stepNumber: step.stepNumber, dayOffset: step.dayOffset, templateKey: step.templateKey, subject: rendered.subject, html: rendered.html, templateVersion: rendered.templateVersion });
+      previews.push({ stepNumber: step.stepNumber, dayOffset: step.dayOffset, templateKey: step.templateKey, subject: rendered.subject, html: rendered.html, text: rendered.text, templateVersion: rendered.templateVersion });
     }
     res.json({ previews, isLivePreview: !sequence });
   } catch (e) {
@@ -350,10 +379,22 @@ async function handleEnroll(req, res, method) {
       confirmedBy: req.user.email,
       sentAt: (req.body && req.body.sentAt) || undefined,
       note: (req.body && req.body.note) || undefined,
+      // Server-side enforcement of the "require confirmation" safeguard
+      // for a historical estimate — see lib/estimateFollowupEngine.js#enroll.
+      // Never defaults to true: the frontend must explicitly re-submit with
+      // this flag only after the admin/rep has seen and confirmed the
+      // historical-estimate warning (the real estimate-sent date + its age).
+      acknowledgeHistorical: !!(req.body && req.body.acknowledgeHistorical),
     });
-    res.json({ sequence: result.sequence });
+    res.json({ sequence: result.sequence, isHistorical: !!result.isHistorical, historicalReasons: result.historicalReasons || [] });
   } catch (e) {
     if (e && e.code === 'not_eligible') return res.status(409).json({ error: 'not_eligible', reasons: e.reasons });
+    if (e && e.code === 'historical_confirmation_required') {
+      return res.status(409).json({
+        error: 'historical_confirmation_required', reasons: e.reasons,
+        sentAt: e.sentAt, ageDays: Math.round(e.ageDays), message: e.message,
+      });
+    }
     logAndRespondUnexpectedError(e, res, 'enroll');
   }
 }
@@ -439,6 +480,33 @@ router.get('/estimate-followups/admin/dry-run-report', requireAuth, requireRole(
     const report = await engine.getDryRunEligibilityReport();
     res.json(report);
   } catch (e) { logAndRespondUnexpectedError(e, res, 'dry-run report'); }
+});
+
+// ── Historical-estimate protection: the persisted, explicitly-approved
+//    activation cutoff + max evidence age — see
+//    lib/estimateFollowupActivationCutoff.js. GET is admin/manager
+//    (read-only); PUT (setting a new cutoff) is admin-only, since it
+//    directly controls what the automatic enrollment scan is allowed to
+//    act on. ───────────────────────────────────────────────────────────
+router.get('/estimate-followups/admin/activation-cutoff', requireAuth, requireRole('admin', 'manager'), async (req, res) => {
+  try {
+    const cutoff = await activationCutoff.getActivationCutoff();
+    res.json(cutoff);
+  } catch (e) { logAndRespondUnexpectedError(e, res, 'get activation cutoff'); }
+});
+
+router.put('/estimate-followups/admin/activation-cutoff', requireAuth, requireRole('admin'), async (req, res) => {
+  try {
+    const { cutoffAt, maxAgeDays } = req.body || {};
+    if (!cutoffAt) return res.status(400).json({ error: 'cutoffAt_required' });
+    const saved = await activationCutoff.setActivationCutoff({ cutoffAt, maxAgeDays, setBy: req.user.email });
+    res.json(saved);
+  } catch (e) {
+    if (e instanceof Error && /must be a valid|must be a positive|setBy is required/.test(e.message)) {
+      return res.status(400).json({ error: 'invalid_input', message: e.message });
+    }
+    logAndRespondUnexpectedError(e, res, 'set activation cutoff');
+  }
 });
 
 // ── Automation status (reply-monitoring health + unresolved ambiguous

@@ -237,6 +237,12 @@ export default function EstimateFollowUpPanel({ lead, currentUser }) {
   const [busy, setBusy] = useState(false);
   const [showPreview, setShowPreview] = useState(false);
   const [selectedEstimateId, setSelectedEstimateId] = useState(null);
+  // Historical-estimate protection (December 2026) — set when the backend
+  // refuses an enrollment with 409 historical_confirmation_required
+  // (lib/estimateFollowupEngine.js#enroll). Holds everything needed to
+  // show the real verified-sent date + age and re-submit the SAME action
+  // with acknowledgeHistorical:true once the rep/admin explicitly confirms.
+  const [historicalConfirm, setHistoricalConfirm] = useState(null);
 
   const load = useCallback(() => {
     setLoading(true);
@@ -248,14 +254,18 @@ export default function EstimateFollowUpPanel({ lead, currentUser }) {
 
   useEffect(() => { load(); }, [load]);
 
-  const run = async (fn) => {
+  const run = async (fn, { onHistorical } = {}) => {
     setBusy(true);
     setError(null);
     try {
       await fn();
       await load();
     } catch (e) {
-      setError(e.data?.message || e.message || "Action failed");
+      if (onHistorical && e.status === 409 && e.data?.error === "historical_confirmation_required") {
+        onHistorical(e.data);
+      } else {
+        setError(e.data?.message || e.message || "Action failed");
+      }
     } finally {
       setBusy(false);
     }
@@ -271,6 +281,18 @@ export default function EstimateFollowUpPanel({ lead, currentUser }) {
 
   const isAdminOrManager = currentUser?.role === "admin" || currentUser?.role === "manager";
   const state = data?.state;
+  const candidates = data?.candidateEstimates || [];
+  const selectedCandidate = candidates.find((c) => c.id === selectedEstimateId) || (candidates.length === 1 ? candidates[0] : null);
+  // When QuickBooks already reports a real verified-sent date for the
+  // selected estimate, use THAT real date as sentAt — never silently
+  // default to "now," which would misrepresent when the estimate was
+  // actually sent and reset the 6-email schedule's own anchor.
+  const sentAtForAction = selectedCandidate?.historicalPreview?.sentAt || undefined;
+  const historicalPreview = selectedCandidate?.historicalPreview;
+
+  const doConfirm = (acknowledgeHistorical) => api.confirmSent(lead.id, { handoffEstimateId: selectedEstimateId, sentAt: sentAtForAction, acknowledgeHistorical });
+  const doManualEnroll = (acknowledgeHistorical) => api.manualEnroll(lead.id, { handoffEstimateId: selectedEstimateId, sentAt: sentAtForAction, acknowledgeHistorical });
+  const runEnroll = (doFn) => run(() => doFn(false), { onHistorical: (d) => setHistoricalConfirm({ ...d, retryFn: () => doFn(true) }) });
 
   return (
     <div className="border border-slate-200 rounded-lg bg-white">
@@ -307,10 +329,18 @@ export default function EstimateFollowUpPanel({ lead, currentUser }) {
               action is required in normal operation. Use the button below only to confirm/enroll manually for
               an exceptional case (e.g. the estimate was sent a way QuickBooks can't see).
             </p>
+            {historicalPreview?.isHistorical && (
+              <div className="mb-2 p-2 bg-amber-50 border border-amber-200 rounded text-[11px] text-amber-800">
+                <strong>Historical estimate:</strong> QuickBooks' own verified-sent date for this estimate is{" "}
+                {fmtDate(historicalPreview.sentAt)} (~{historicalPreview.ageDays} day{historicalPreview.ageDays === 1 ? "" : "s"} ago).
+                {" "}Enrolling it will require an extra confirmation and will skip any already-past-due reminder step
+                — never an immediate catch-up email.
+              </div>
+            )}
             <div className="flex flex-wrap gap-2">
               <button
                 disabled={busy}
-                onClick={() => run(() => api.confirmSent(lead.id, { handoffEstimateId: selectedEstimateId }))}
+                onClick={() => runEnroll(doConfirm)}
                 className="px-3 py-1.5 bg-blue-600 text-white text-[11px] font-bold rounded hover:bg-blue-700 disabled:opacity-50"
               >
                 Confirm Estimate Sent — Start Sequence
@@ -318,7 +348,7 @@ export default function EstimateFollowUpPanel({ lead, currentUser }) {
               {isAdminOrManager && (
                 <button
                   disabled={busy}
-                  onClick={() => run(() => api.manualEnroll(lead.id, { handoffEstimateId: selectedEstimateId }))}
+                  onClick={() => runEnroll(doManualEnroll)}
                   className="px-3 py-1.5 bg-white border border-slate-300 text-slate-700 text-[11px] font-bold rounded hover:bg-slate-50 disabled:opacity-50"
                 >
                   Manually Enroll (admin/manager)
@@ -328,6 +358,37 @@ export default function EstimateFollowUpPanel({ lead, currentUser }) {
                 <Eye className="w-3.5 h-3.5" /> Preview all 6 emails
               </button>
             </div>
+            {historicalConfirm && (
+              <div className="mt-2 p-3 bg-amber-50 border border-amber-300 rounded">
+                <p className="text-[11px] text-amber-900 mb-1">
+                  <strong>Confirm historical enrollment.</strong> The verified send date for this estimate is{" "}
+                  {fmtDate(historicalConfirm.sentAt)} (~{historicalConfirm.ageDays} day{historicalConfirm.ageDays === 1 ? "" : "s"} ago):
+                </p>
+                <ul className="list-disc ml-4 text-[11px] text-amber-800 mb-2">
+                  {(historicalConfirm.reasons || []).map((r) => <li key={r}>{reasonLabel(r)}</li>)}
+                </ul>
+                <p className="text-[11px] text-amber-800 mb-2">
+                  Enrolling now will skip any step already past its due date — no immediate catch-up email will be sent.
+                  Only steps still in the future keep their normal schedule.
+                </p>
+                <div className="flex gap-2">
+                  <button
+                    disabled={busy}
+                    onClick={() => { const fn = historicalConfirm.retryFn; setHistoricalConfirm(null); run(fn); }}
+                    className="px-3 py-1 bg-amber-600 text-white text-[11px] font-bold rounded hover:bg-amber-700 disabled:opacity-50"
+                  >
+                    Yes, enroll this historical estimate
+                  </button>
+                  <button
+                    disabled={busy}
+                    onClick={() => setHistoricalConfirm(null)}
+                    className="px-3 py-1 bg-white border border-slate-300 text-slate-600 text-[11px] font-bold rounded hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -343,7 +404,10 @@ export default function EstimateFollowUpPanel({ lead, currentUser }) {
             >
               <option value="">Select an estimate…</option>
               {data.candidateEstimates.map((e) => (
-                <option key={e.id} value={e.id}>Estimate #{e.qb_estimate_number || e.id.slice(0, 8)}</option>
+                <option key={e.id} value={e.id}>
+                  Estimate #{e.qb_estimate_number || e.id.slice(0, 8)}
+                  {e.historicalPreview?.isHistorical ? ` — historical (sent ${fmtDate(e.historicalPreview.sentAt)})` : ""}
+                </option>
               ))}
             </select>
           </div>

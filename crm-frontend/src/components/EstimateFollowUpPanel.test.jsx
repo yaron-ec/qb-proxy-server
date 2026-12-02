@@ -99,8 +99,42 @@ describe('EstimateFollowUpPanel', () => {
     render(<EstimateFollowUpPanel lead={lead()} currentUser={admin()} />);
     await waitFor(() => expect(screen.getByText('Confirm Estimate Sent — Start Sequence')).toBeInTheDocument());
     fireEvent.click(screen.getByText('Confirm Estimate Sent — Start Sequence'));
-    await waitFor(() => expect(confirmSent).toHaveBeenCalledWith('lead-1', { handoffEstimateId: null }));
+    await waitFor(() => expect(confirmSent).toHaveBeenCalledWith('lead-1', { handoffEstimateId: null, sentAt: undefined, acknowledgeHistorical: false }));
     await waitFor(() => expect(screen.getByText('Scheduled')).toBeInTheDocument());
+  });
+
+  it('a candidate estimate flagged historicalPreview.isHistorical shows an upfront warning before any action is taken', async () => {
+    getState.mockResolvedValue({
+      state: 'awaiting_sent_confirmation', eligibilityReasons: [], replyMonitoring: HEALTHY_MONITORING,
+      candidateEstimates: [
+        { id: 'est-old', qb_estimate_number: '100', historicalPreview: { isHistorical: true, reasons: ['verified_send_evidence_exceeds_max_age'], ageDays: 30, sentAt: '2026-10-01T00:00:00Z' } },
+        { id: 'est-new', qb_estimate_number: '101', historicalPreview: null },
+      ],
+    });
+    render(<EstimateFollowUpPanel lead={lead()} currentUser={admin()} />);
+    await waitFor(() => expect(screen.getByText('Which estimate?')).toBeInTheDocument());
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'est-old' } });
+    await waitFor(() => expect(screen.getByText(/Historical estimate:/)).toBeInTheDocument());
+  });
+
+  it('a 409 historical_confirmation_required shows a confirmation block; confirming re-submits with acknowledgeHistorical:true', async () => {
+    getState.mockResolvedValue({ state: 'awaiting_sent_confirmation', eligibilityReasons: [], replyMonitoring: HEALTHY_MONITORING, candidateEstimates: [] });
+    const historicalErr = Object.assign(new Error('historical'), {
+      status: 409,
+      data: { error: 'historical_confirmation_required', reasons: ['before_activation_cutoff'], ageDays: 22, sentAt: '2026-10-10T00:00:00Z' },
+    });
+    confirmSent.mockRejectedValueOnce(historicalErr);
+    confirmSent.mockResolvedValueOnce({ sequence: { id: 'seq-2', status: 'active' } });
+
+    render(<EstimateFollowUpPanel lead={lead()} currentUser={admin()} />);
+    await waitFor(() => expect(screen.getByText('Confirm Estimate Sent — Start Sequence')).toBeInTheDocument());
+    fireEvent.click(screen.getByText('Confirm Estimate Sent — Start Sequence'));
+    await waitFor(() => expect(screen.getByText('Confirm historical enrollment.')).toBeInTheDocument());
+    expect(screen.getByText(/before the approved activation cutoff/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByText('Yes, enroll this historical estimate'));
+    await waitFor(() => expect(confirmSent).toHaveBeenCalledTimes(2));
+    expect(confirmSent.mock.calls[1][1]).toMatchObject({ acknowledgeHistorical: true });
   });
 
   it('a multiple-pending-estimates lead shows a picker and requires a selection before enrolling', async () => {

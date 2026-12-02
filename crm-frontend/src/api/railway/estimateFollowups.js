@@ -15,15 +15,15 @@ export function getPreview(leadId) {
   return apiCall(`/api/v1/leads/${leadId}/estimate-followup/preview`, { method: 'GET' });
 }
 
-export function confirmSent(leadId, { handoffEstimateId, sentAt, note } = {}) {
+export function confirmSent(leadId, { handoffEstimateId, sentAt, note, acknowledgeHistorical } = {}) {
   return apiCall(`/api/v1/leads/${leadId}/estimate-followup/confirm-sent`, {
-    method: 'POST', body: { handoffEstimateId, sentAt, note },
+    method: 'POST', body: { handoffEstimateId, sentAt, note, acknowledgeHistorical },
   });
 }
 
-export function manualEnroll(leadId, { handoffEstimateId, note } = {}) {
+export function manualEnroll(leadId, { handoffEstimateId, sentAt, note, acknowledgeHistorical } = {}) {
   return apiCall(`/api/v1/leads/${leadId}/estimate-followup/manual-enroll`, {
-    method: 'POST', body: { handoffEstimateId, note },
+    method: 'POST', body: { handoffEstimateId, sentAt, note, acknowledgeHistorical },
   });
 }
 
@@ -46,6 +46,20 @@ export function getAdminOverview() {
 
 export function getDryRunReport() {
   return apiCall('/api/v1/estimate-followups/admin/dry-run-report', { method: 'GET' });
+}
+
+// Historical-estimate protection — the persisted, explicitly-approved
+// activation cutoff + max evidence age (see
+// lib/estimateFollowupActivationCutoff.js). GET is admin/manager; PUT
+// (setting a new cutoff) is admin-only.
+export function getActivationCutoff() {
+  return apiCall('/api/v1/estimate-followups/admin/activation-cutoff', { method: 'GET' });
+}
+
+export function setActivationCutoff({ cutoffAt, maxAgeDays } = {}) {
+  return apiCall('/api/v1/estimate-followups/admin/activation-cutoff', {
+    method: 'PUT', body: { cutoffAt, maxAgeDays },
+  });
 }
 
 export function getAutomationStatus() {

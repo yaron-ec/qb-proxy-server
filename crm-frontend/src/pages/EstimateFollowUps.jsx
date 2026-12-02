@@ -21,6 +21,7 @@ const DRY_RUN_STATE_LABEL = {
   eligible_awaiting_sent_confirmation: "Eligible — awaiting sent confirmation",
   not_eligible: "Not eligible",
   already_enrolled: "Already enrolled",
+  historical_excluded_requires_manual_enrollment: "Historical — requires manual enrollment",
 };
 
 function fmtDate(v) {
@@ -103,7 +104,87 @@ function OverviewTab() {
   );
 }
 
-function DryRunReportTab() {
+function ActivationCutoffControl({ isAdminOrManager, isAdmin }) {
+  const [cutoff, setCutoff] = useState(null);
+  const [error, setError] = useState(null);
+  const [editing, setEditing] = useState(false);
+  const [cutoffDate, setCutoffDate] = useState("");
+  const [maxAgeDays, setMaxAgeDays] = useState("14");
+  const [saving, setSaving] = useState(false);
+
+  const load = () => {
+    api.getActivationCutoff()
+      .then((res) => { setCutoff(res); setCutoffDate(res.cutoffAt ? res.cutoffAt.slice(0, 10) : ""); setMaxAgeDays(String(res.maxAgeDays)); })
+      .catch((e) => setError(e.data?.message || e.message || "Failed to load"));
+  };
+  useEffect(() => { if (isAdminOrManager) load(); /* eslint-disable-line react-hooks/exhaustive-deps */ }, [isAdminOrManager]);
+
+  if (!isAdminOrManager) return null;
+
+  const save = async () => {
+    if (!cutoffDate) { setError("Pick a cutoff date first."); return; }
+    setSaving(true);
+    setError(null);
+    try {
+      await api.setActivationCutoff({ cutoffAt: new Date(`${cutoffDate}T00:00:00Z`).toISOString(), maxAgeDays: Number(maxAgeDays) || undefined });
+      setEditing(false);
+      load();
+    } catch (e) {
+      setError(e.data?.message || e.message || "Failed to save");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="mb-4 p-3 bg-slate-50 border border-slate-200 rounded-lg">
+      <div className="flex items-center justify-between mb-1">
+        <h3 className="text-xs font-bold text-slate-700">Historical-Estimate Protection — Activation Cutoff</h3>
+        {isAdmin && !editing && (
+          <button onClick={() => setEditing(true)} className="text-[11px] font-bold text-blue-600 hover:underline">
+            {cutoff?.cutoffAt ? "Change" : "Set a cutoff"}
+          </button>
+        )}
+      </div>
+      {error && <div className="mb-2 p-1.5 bg-red-50 border border-red-200 rounded text-[11px] text-red-700">{error}</div>}
+      {!cutoff ? (
+        <p className="text-[11px] text-slate-400">Loading…</p>
+      ) : !editing ? (
+        cutoff.cutoffAt ? (
+          <p className="text-[11px] text-slate-600">
+            Automatic enrollment is allowed only for estimates verified sent on/after{" "}
+            <strong>{new Date(cutoff.cutoffAt).toLocaleDateString()}</strong>, and no older than{" "}
+            <strong>{cutoff.maxAgeDays} days</strong>. Approved by {cutoff.setBy} on {new Date(cutoff.setAt).toLocaleString()}.
+          </p>
+        ) : (
+          <p className="text-[11px] text-amber-700 font-semibold">
+            No activation cutoff has been approved yet — automatic enrollment is held for EVERY estimate until an
+            admin sets one. Historical estimates remain enrollable through explicit manual action in the meantime.
+          </p>
+        )
+      ) : (
+        <div className="flex flex-wrap items-end gap-2">
+          <div>
+            <label className="block text-[10px] font-bold text-slate-500 uppercase">Cutoff date</label>
+            <input type="date" value={cutoffDate} onChange={(e) => setCutoffDate(e.target.value)} className="text-xs border border-slate-200 rounded px-2 py-1" />
+          </div>
+          <div>
+            <label className="block text-[10px] font-bold text-slate-500 uppercase">Max evidence age (days)</label>
+            <input type="number" min="1" value={maxAgeDays} onChange={(e) => setMaxAgeDays(e.target.value)} className="w-20 text-xs border border-slate-200 rounded px-2 py-1" />
+          </div>
+          <button onClick={save} disabled={saving} className="px-3 py-1.5 bg-blue-600 text-white text-[11px] font-bold rounded hover:bg-blue-700 disabled:opacity-50">
+            {saving ? "Saving…" : "Save"}
+          </button>
+          <button onClick={() => setEditing(false)} disabled={saving} className="px-3 py-1.5 bg-white border border-slate-300 text-slate-600 text-[11px] font-bold rounded hover:bg-slate-50 disabled:opacity-50">
+            Cancel
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function DryRunReportTab({ isAdminOrManager, isAdmin }) {
   const [report, setReport] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
@@ -121,6 +202,7 @@ function DryRunReportTab() {
 
   return (
     <div>
+      <ActivationCutoffControl isAdminOrManager={isAdminOrManager} isAdmin={isAdmin} />
       <p className="text-xs text-slate-500 mb-3">
         Read-only report: every Pending QuickBooks estimate linked to a lead, and whether it would be eligible to
         enroll in the estimate follow-up sequence today. Never sends anything, never enrolls anything — a
@@ -188,10 +270,12 @@ function DryRunReportTab() {
                         <span className={
                           l.state === "already_enrolled" ? "text-emerald-700 font-semibold"
                             : l.state === "eligible_awaiting_sent_confirmation" ? "text-blue-700 font-semibold"
-                              : "text-slate-500"
+                              : l.state === "historical_excluded_requires_manual_enrollment" ? "text-amber-700 font-semibold"
+                                : "text-slate-500"
                         }>
                           {DRY_RUN_STATE_LABEL[l.state] || l.state.replace(/_/g, " ")}
                           {l.state === "already_enrolled" && l.sequence_status ? ` (${STATUS_LABEL[l.sequence_status] || l.sequence_status})` : ""}
+                          {l.state === "historical_excluded_requires_manual_enrollment" && l.historical_age_days != null ? ` (~${l.historical_age_days}d old)` : ""}
                         </span>
                       </td>
                       <td className="px-3 py-2 text-slate-500">
@@ -502,7 +586,7 @@ export default function EstimateFollowUps() {
 
       {tab === "overview" && <OverviewTab />}
       {tab === "automation" && <AutomationStatusTab />}
-      {tab === "dry-run" && <DryRunReportTab />}
+      {tab === "dry-run" && <DryRunReportTab isAdminOrManager={isAdminOrManager} isAdmin={currentUser?.role === "admin"} />}
       {tab === "templates" && <TemplateEditorTab isAdmin={currentUser?.role === "admin"} />}
     </div>
   );
