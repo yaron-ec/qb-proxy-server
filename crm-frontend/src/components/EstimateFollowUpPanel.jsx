@@ -20,6 +20,7 @@
 import { useEffect, useState, useCallback } from "react";
 import { Loader2, Mail, Pause, Play, Square, Eye, CheckCircle2, AlertTriangle, Clock, XCircle } from "lucide-react";
 import * as api from "@/api/railway/estimateFollowups";
+import { reasonLabel } from "@/lib/estimateFollowupReasonLabels";
 
 const STATE_LABEL = {
   not_eligible: "Not Eligible",
@@ -52,25 +53,6 @@ const STEP_STATUS_ICON = {
   cancelled: { Icon: XCircle, color: "text-slate-400" },
 };
 
-const ELIGIBILITY_REASON_LABEL = {
-  lead_not_found: "Lead not found",
-  lead_status_disqualifying: "Lead status disqualifies this sequence (Sold / Lost / DNQ / Cancelled)",
-  lead_email_invalid_or_missing: "Lead has no valid email address",
-  customer_reminders_disabled: "Customer reminders are disabled for this lead",
-  email_suppressed_unsubscribed: "This email address has unsubscribed from estimate follow-ups",
-  competing_sequence_already_active: "A follow-up sequence is already active or paused for this lead",
-  competing_sequence_for_same_estimate: "A follow-up sequence is already active or paused for this exact QuickBooks estimate, under a different lead",
-  no_estimate_specified: "No estimate specified",
-  no_pending_estimate: "No Pending estimate on this lead",
-  multiple_pending_estimates: "Multiple Pending estimates — pick one to enroll",
-  estimate_not_found: "Estimate not found",
-  estimate_not_linked_to_this_lead: "Estimate is not linked to this lead",
-};
-
-function reasonLabel(reason) {
-  const key = String(reason).split(":")[0];
-  return ELIGIBILITY_REASON_LABEL[key] || reason;
-}
 
 function fmtDate(iso) {
   if (!iso) return "—";

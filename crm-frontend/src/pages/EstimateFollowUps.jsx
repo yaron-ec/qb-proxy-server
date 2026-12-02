@@ -13,8 +13,26 @@ import { Link } from "react-router-dom";
 import { ArrowLeft, Loader2, RefreshCw, Save, Eye } from "lucide-react";
 import * as railwayApi from "@/lib/railwayApi";
 import * as api from "@/api/railway/estimateFollowups";
+import { reasonLabel } from "@/lib/estimateFollowupReasonLabels";
 
 const STATUS_LABEL = { active: "Active", paused: "Paused", completed: "Completed", stopped: "Stopped" };
+
+const DRY_RUN_STATE_LABEL = {
+  eligible_awaiting_sent_confirmation: "Eligible — awaiting sent confirmation",
+  not_eligible: "Not eligible",
+  already_enrolled: "Already enrolled",
+};
+
+function fmtDate(v) {
+  if (!v) return "—";
+  const d = new Date(v);
+  return Number.isNaN(d.getTime()) ? "—" : d.toLocaleDateString();
+}
+function fmtDateTime(v) {
+  if (!v) return "—";
+  const d = new Date(v);
+  return Number.isNaN(d.getTime()) ? "—" : d.toLocaleString();
+}
 
 function OverviewTab() {
   const [data, setData] = useState(null);
@@ -89,6 +107,7 @@ function DryRunReportTab() {
   const [report, setReport] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
+  const [eligibleOnly, setEligibleOnly] = useState(false);
 
   const run = () => {
     setLoading(true);
@@ -98,11 +117,15 @@ function DryRunReportTab() {
       .catch((e) => { setError(e.data?.message || e.message || "Failed to load"); setLoading(false); });
   };
 
+  const rows = report ? (eligibleOnly ? report.leads.filter((l) => l.state !== "not_eligible") : report.leads) : [];
+
   return (
     <div>
       <p className="text-xs text-slate-500 mb-3">
-        Read-only report: every lead with a Pending QuickBooks estimate, and whether it would be eligible to
-        enroll in the estimate follow-up sequence today. Never sends anything.
+        Read-only report: every Pending QuickBooks estimate linked to a lead, and whether it would be eligible to
+        enroll in the estimate follow-up sequence today. Never sends anything, never enrolls anything — a
+        <strong> Pending</strong> QuickBooks status alone is never treated as proof the estimate was actually sent
+        to the customer; only QuickBooks' own confirmed-sent evidence or an explicit human confirmation does that.
       </p>
       <button onClick={run} disabled={loading} className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 text-white text-xs font-bold rounded hover:bg-blue-700 disabled:opacity-50 mb-3">
         {loading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Eye className="w-3.5 h-3.5" />} Run Report
@@ -110,33 +133,85 @@ function DryRunReportTab() {
       {error && <div className="p-3 bg-red-50 border border-red-200 rounded text-sm text-red-700">{error}</div>}
       {report && (
         <>
-          <div className="flex gap-3 mb-3">
-            {Object.entries(report.by_state).map(([state, count]) => (
-              <div key={state} className="bg-white border border-slate-200 rounded-lg px-4 py-2 text-center">
-                <div className="text-xl font-bold text-slate-800">{count}</div>
-                <div className="text-[10px] font-semibold text-slate-400 uppercase">{state.replace(/_/g, " ")}</div>
-              </div>
-            ))}
+          <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
+            <div className="flex gap-3">
+              {Object.entries(report.by_state).map(([state, count]) => (
+                <div key={state} className="bg-white border border-slate-200 rounded-lg px-4 py-2 text-center">
+                  <div className="text-xl font-bold text-slate-800">{count}</div>
+                  <div className="text-[10px] font-semibold text-slate-400 uppercase">{DRY_RUN_STATE_LABEL[state] || state.replace(/_/g, " ")}</div>
+                </div>
+              ))}
+            </div>
+            <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-600 cursor-pointer select-none">
+              <input type="checkbox" checked={eligibleOnly} onChange={(e) => setEligibleOnly(e.target.checked)} />
+              Eligible / enrolled only
+            </label>
           </div>
-          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden max-h-[500px] overflow-y-auto">
+          <div className="text-xs text-slate-500 mb-2">
+            <strong className="text-slate-700">{report.unique_customers ?? report.leads.length}</strong> unique customer{(report.unique_customers ?? report.leads.length) === 1 ? "" : "s"}
+            {" "}across <strong className="text-slate-700">{report.total ?? report.leads.length}</strong> individual estimate{(report.total ?? report.leads.length) === 1 ? "" : "s"}
+            {rows.length !== report.leads.length && <> &middot; showing {rows.length} of {report.leads.length}</>}
+          </div>
+          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden max-h-[600px] overflow-y-auto">
             <table className="w-full text-xs">
               <thead className="bg-slate-50 text-slate-500 sticky top-0">
                 <tr>
-                  <th className="text-left px-3 py-2 font-semibold">Lead</th>
+                  <th className="text-left px-3 py-2 font-semibold">Customer</th>
+                  <th className="text-left px-3 py-2 font-semibold">Sales Rep</th>
+                  <th className="text-left px-3 py-2 font-semibold">Lead Status</th>
                   <th className="text-left px-3 py-2 font-semibold">Estimate #</th>
-                  <th className="text-left px-3 py-2 font-semibold">State</th>
+                  <th className="text-left px-3 py-2 font-semibold">Estimate Date</th>
+                  <th className="text-left px-3 py-2 font-semibold">Verified Sent</th>
+                  <th className="text-left px-3 py-2 font-semibold">Eligibility</th>
                   <th className="text-left px-3 py-2 font-semibold">Reasons</th>
+                  <th className="text-left px-3 py-2 font-semibold">Next Follow-Up</th>
                 </tr>
               </thead>
               <tbody>
-                {report.leads.map((l) => (
-                  <tr key={`${l.lead_id}-${l.estimate_id}`} className="border-t border-slate-100">
-                    <td className="px-3 py-2"><Link to={`/leads/${l.lead_id}`} className="text-blue-600 hover:underline">{l.lead_id.slice(0, 8)}</Link></td>
-                    <td className="px-3 py-2">{l.qb_estimate_number || "—"}</td>
-                    <td className="px-3 py-2">{l.state.replace(/_/g, " ")}</td>
-                    <td className="px-3 py-2 text-slate-500">{(l.reasons || []).join(", ")}</td>
-                  </tr>
-                ))}
+                {rows.map((l) => {
+                  const verifiedSent = l.verified_sent_at || l.qb_email_delivery_time || null;
+                  return (
+                    <tr key={`${l.lead_id}-${l.estimate_id}`} className="border-t border-slate-100">
+                      <td className="px-3 py-2">
+                        <Link to={`/leads/${l.lead_id}`} className="text-blue-600 hover:underline font-medium">
+                          {l.customer_name || l.lead_id}
+                        </Link>
+                      </td>
+                      <td className="px-3 py-2 text-slate-500">{l.assigned_rep || "—"}</td>
+                      <td className="px-3 py-2 text-slate-500">{l.lead_status || "—"}</td>
+                      <td className="px-3 py-2">{l.qb_estimate_number || "—"}</td>
+                      <td className="px-3 py-2 text-slate-500">{fmtDate(l.estimate_date)}</td>
+                      <td className="px-3 py-2 text-slate-500">
+                        {verifiedSent ? fmtDateTime(verifiedSent) : <span className="text-slate-400">Not yet confirmed</span>}
+                      </td>
+                      <td className="px-3 py-2">
+                        <span className={
+                          l.state === "already_enrolled" ? "text-emerald-700 font-semibold"
+                            : l.state === "eligible_awaiting_sent_confirmation" ? "text-blue-700 font-semibold"
+                              : "text-slate-500"
+                        }>
+                          {DRY_RUN_STATE_LABEL[l.state] || l.state.replace(/_/g, " ")}
+                          {l.state === "already_enrolled" && l.sequence_status ? ` (${STATUS_LABEL[l.sequence_status] || l.sequence_status})` : ""}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 text-slate-500">
+                        {(l.reasons || []).length > 0 ? (
+                          <ul className="list-disc pl-3">
+                            {l.reasons.map((r) => <li key={r}>{reasonLabel(r)}</li>)}
+                          </ul>
+                        ) : "—"}
+                      </td>
+                      <td className="px-3 py-2 text-slate-500">
+                        {l.next_scheduled_step
+                          ? `Day ${l.next_scheduled_step.stepNumber} — due ${fmtDateTime(l.next_scheduled_step.dueAt)}`
+                          : "—"}
+                      </td>
+                    </tr>
+                  );
+                })}
+                {rows.length === 0 && (
+                  <tr><td colSpan={9} className="px-3 py-6 text-center text-slate-400">No estimates match this filter.</td></tr>
+                )}
               </tbody>
             </table>
           </div>

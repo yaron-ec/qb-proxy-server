@@ -98,14 +98,23 @@ describe('EstimateFollowUps page — dry-run report tab', () => {
     await waitFor(() => expect(getDryRunReport).toHaveBeenCalled());
   });
 
-  it('renders by-state counts and the leads table', async () => {
+  it('renders by-state counts and the leads table with human-readable customer names/reasons', async () => {
     getDryRunReport.mockResolvedValue({
       generated_at: '2026-11-10T00:00:00Z',
       by_state: { eligible_awaiting_sent_confirmation: 1, not_eligible: 1 },
       total: 2,
+      unique_customers: 2,
       leads: [
-        { lead_id: 'lead-1', estimate_id: 'est-1', qb_estimate_number: '101', state: 'eligible_awaiting_sent_confirmation', reasons: [] },
-        { lead_id: 'lead-2', estimate_id: 'est-2', qb_estimate_number: '102', state: 'not_eligible', reasons: ['lead_status_disqualifying:Lost'] },
+        {
+          lead_id: 'lead-1', estimate_id: 'est-1', qb_estimate_number: '101', state: 'eligible_awaiting_sent_confirmation',
+          reasons: [], customer_name: 'Alex Eligible', assigned_rep: 'Jordan Smith', lead_status: 'Appointment scheduled',
+          estimate_date: '2026-11-01', verified_sent_at: null, qb_email_delivery_time: null, next_scheduled_step: null,
+        },
+        {
+          lead_id: 'lead-2', estimate_id: 'est-2', qb_estimate_number: '102', state: 'not_eligible',
+          reasons: ['lead_status_disqualifying:Lost'], customer_name: 'Sam Disqualified', assigned_rep: null,
+          lead_status: 'Lost', estimate_date: '2026-10-15', verified_sent_at: null, qb_email_delivery_time: null, next_scheduled_step: null,
+        },
       ],
     });
     renderPage();
@@ -114,7 +123,44 @@ describe('EstimateFollowUps page — dry-run report tab', () => {
     fireEvent.click(screen.getByText('Run Report'));
     await waitFor(() => expect(screen.getByText('101')).toBeInTheDocument());
     expect(screen.getByText('102')).toBeInTheDocument();
-    expect(screen.getByText(/lead_status_disqualifying:Lost/)).toBeInTheDocument();
+    // Customer name with a direct CRM lead link, never a bare/truncated id.
+    expect(screen.getByText('Alex Eligible')).toBeInTheDocument();
+    expect(screen.getByText('Sam Disqualified')).toBeInTheDocument();
+    expect(screen.getByText('Jordan Smith')).toBeInTheDocument();
+    // Human-readable reason, not the raw machine code.
+    expect(screen.getByText(/current status: "Lost"/)).toBeInTheDocument();
+    expect(screen.queryByText(/lead_status_disqualifying:Lost/)).not.toBeInTheDocument();
+    // Unique-customers-vs-individual-estimates distinction.
+    expect(screen.getAllByText('2', { selector: 'strong' }).length).toBe(2);
+  });
+
+  it('the "Eligible / enrolled only" filter hides not_eligible rows', async () => {
+    getDryRunReport.mockResolvedValue({
+      generated_at: '2026-11-10T00:00:00Z',
+      by_state: { eligible_awaiting_sent_confirmation: 1, not_eligible: 1 },
+      total: 2,
+      unique_customers: 2,
+      leads: [
+        {
+          lead_id: 'lead-1', estimate_id: 'est-1', qb_estimate_number: '101', state: 'eligible_awaiting_sent_confirmation',
+          reasons: [], customer_name: 'Alex Eligible', assigned_rep: null, lead_status: 'Appointment scheduled',
+          estimate_date: '2026-11-01', verified_sent_at: null, qb_email_delivery_time: null, next_scheduled_step: null,
+        },
+        {
+          lead_id: 'lead-2', estimate_id: 'est-2', qb_estimate_number: '102', state: 'not_eligible',
+          reasons: ['lead_status_disqualifying:Lost'], customer_name: 'Sam Disqualified', assigned_rep: null,
+          lead_status: 'Lost', estimate_date: '2026-10-15', verified_sent_at: null, qb_email_delivery_time: null, next_scheduled_step: null,
+        },
+      ],
+    });
+    renderPage();
+    await waitFor(() => expect(getAdminOverview).toHaveBeenCalled());
+    fireEvent.click(screen.getByText('Dry-Run Report'));
+    fireEvent.click(screen.getByText('Run Report'));
+    await waitFor(() => expect(screen.getByText('Sam Disqualified')).toBeInTheDocument());
+    fireEvent.click(screen.getByText('Eligible / enrolled only'));
+    expect(screen.queryByText('Sam Disqualified')).not.toBeInTheDocument();
+    expect(screen.getByText('Alex Eligible')).toBeInTheDocument();
   });
 });
 
