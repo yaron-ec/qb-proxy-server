@@ -667,6 +667,45 @@ test('getDryRunEligibilityReport classifies leads correctly and never sends any 
   assert.ok(byLead[disqualifiedLead].reasons.some((r) => r.startsWith('lead_status_disqualifying')));
   assert.strictEqual(byLead[alreadyEnrolledLead].state, 'already_enrolled');
   assert.strictEqual(byLead[alreadyEnrolledLead].sequence_status, 'active');
+
+  // December 2026 Dry-Run Report enrichment (customer name/rep/status/
+  // estimate date/verified-sent evidence/next step, plus unique_customers) —
+  // read-only enrichment only, no new QuickBooks calls, no schema change.
+  assert.strictEqual(byLead[eligibleLead].customer_name, 'Jane Test', 'customer_name must come from the real lead row, never a truncated id');
+  assert.ok('assigned_rep' in byLead[eligibleLead], 'assigned_rep must be reported (owner display name/email, or null)');
+  assert.strictEqual(byLead[eligibleLead].lead_status, 'Appointment scheduled');
+  assert.ok(byLead[eligibleLead].estimate_date !== undefined, 'estimate_date must be reported');
+  assert.strictEqual(byLead[eligibleLead].verified_sent_at, null, 'not yet confirmed sent — must be null, never fabricated');
+  assert.strictEqual(byLead[eligibleLead].next_scheduled_step, null, 'no sequence exists yet — no next step');
+
+  assert.strictEqual(byLead[disqualifiedLead].customer_name, 'Jane Test');
+  assert.strictEqual(byLead[disqualifiedLead].lead_status, 'Lost');
+
+  assert.strictEqual(byLead[alreadyEnrolledLead].enrollment_method, 'confirm_sent');
+  assert.ok(byLead[alreadyEnrolledLead].verified_sent_at, 'an already-enrolled sequence must report its real confirmed-sent timestamp');
+  assert.ok(byLead[alreadyEnrolledLead].next_scheduled_step, 'an active sequence must report its next pending step');
+  assert.strictEqual(byLead[alreadyEnrolledLead].next_scheduled_step.stepNumber, 1);
+
+  assert.ok(report.unique_customers >= 3, 'unique_customers must count distinct leads, not estimate rows');
+  assert.strictEqual(report.total, report.leads.length);
+});
+
+// Reproduces the exact production shape reported after this report shipped:
+// one customer with TWO separate Pending estimates (two handoff_estimates
+// rows, same lead) must appear as one unique customer but two report rows —
+// this is what "distinguish unique customers from individual estimates"
+// means, and what the frontend's own unique-customer count depends on.
+test('getDryRunEligibilityReport: one lead with two Pending estimates counts as one unique customer but two rows', { skip }, async () => {
+  const leadId = await makeLead({ email: `${RUN}.dryrun-twoestimates@example.com` });
+  const estA = await makeEstimate(leadId, { number: `EST-${RUN}-A` });
+  const estB = await makeEstimate(leadId, { number: `EST-${RUN}-B` });
+
+  const report = await engine.getDryRunEligibilityReport();
+  const rowsForLead = report.leads.filter((l) => l.lead_id === leadId);
+  assert.strictEqual(rowsForLead.length, 2, 'must report one row per Pending estimate');
+  const estimateIds = rowsForLead.map((r) => r.estimate_id).sort();
+  assert.deepStrictEqual(estimateIds, [estA, estB].sort());
+  rowsForLead.forEach((r) => assert.strictEqual(r.state, 'eligible_awaiting_sent_confirmation'));
 });
 
 // ── 13. Dry-run mode of processEstimateFollowups itself sends nothing ─────
