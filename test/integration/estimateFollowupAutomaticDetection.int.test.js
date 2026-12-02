@@ -50,7 +50,7 @@ function stubModule(relPath, exportsObj) {
   require.cache[p] = { id: p, filename: p, loaded: true, exports: exportsObj };
 }
 
-let db, engine, replyDetection, ownerA, server, base;
+let db, engine, replyDetection, activationCutoff, ownerA, server, base;
 const sentEmails = [];
 
 // ── Gmail HTTP fake ─────────────────────────────────────────────────────
@@ -134,11 +134,12 @@ test.before(async () => {
     GmailCredentialsError: class GmailCredentialsError extends Error {},
   });
 
-  for (const mod of ['lib/estimateFollowupEngine', 'lib/estimateFollowupReplyDetection', 'lib/estimateFollowupReplyNotify']) {
+  for (const mod of ['lib/estimateFollowupEngine', 'lib/estimateFollowupReplyDetection', 'lib/estimateFollowupReplyNotify', 'lib/estimateFollowupActivationCutoff']) {
     delete require.cache[require.resolve(path.join(ROOT, mod))];
   }
   engine = require(path.join(ROOT, 'lib/estimateFollowupEngine'));
   replyDetection = require(path.join(ROOT, 'lib/estimateFollowupReplyDetection'));
+  activationCutoff = require(path.join(ROOT, 'lib/estimateFollowupActivationCutoff'));
 
   installFakeFetch();
   resetFakeGmail();
@@ -146,6 +147,14 @@ test.before(async () => {
   await db.query('TRUNCATE estimate_followup_steps, estimate_followup_sequences, estimate_followup_suppressions, estimate_followup_ambiguous_replies CASCADE');
   await db.query('DELETE FROM estimate_followup_gmail_checkpoint');
   await db.query(`DELETE FROM handoff_estimates WHERE customer_name = 'Jane Test'`);
+  // December 2026 historical-estimate protection (lib/estimateFollowupActivationCutoff.js):
+  // runAutoEnrollmentScan now requires an explicitly-approved cutoff before
+  // it will auto-enroll anything at all. Seed a permissive one (far in the
+  // past, a generous max age) so this file's EXISTING auto-enrollment tests
+  // (which use recent, "now"-ish sentAt values) keep exercising their own
+  // intended behavior unchanged; the dedicated cutoff/historical tests below
+  // temporarily narrow this via setActivationCutoff and restore it after.
+  await activationCutoff.setActivationCutoff({ cutoffAt: '2020-01-01T00:00:00Z', maxAgeDays: 36500, setBy: 'test-setup@example.com' });
 
   await db.query(`INSERT INTO owners (email, display_name, is_active) VALUES ($1, 'Owner A', true) ON CONFLICT DO NOTHING`, [`${RUN}.ownerA@example.com`]);
   ownerA = (await db.query(`SELECT id FROM owners WHERE email = $1`, [`${RUN}.ownerA@example.com`])).rows[0].id;
@@ -174,6 +183,7 @@ test.after(async () => {
   // table) — this file's own leads/estimates are all RUN-prefixed.
   await db.query(`DELETE FROM handoff_estimates WHERE customer_name = 'Jane Test'`);
   await db.query(`DELETE FROM leads WHERE last_name = $1`, [RUN]);
+  await db.query(`DELETE FROM app_settings WHERE key = 'estimate_followup_activation_cutoff'`);
   await db.pool.end();
 });
 
@@ -406,6 +416,263 @@ test('runAutoEnrollmentScan never enrolls a NeedToSend/NotSet estimate', { skip 
   await makeEstimate(leadId, { qbEmailStatus: 'NeedToSend' });
   await engine.runAutoEnrollmentScan({ triggeredBy: 'test' });
   assert.strictEqual(await engine.getSequenceForLead(leadId), null);
+});
+
+// ── 5b. Historical-estimate protection (lib/estimateFollowupActivationCutoff.js) ──
+test('runAutoEnrollmentScan never auto-enrolls anything when no activation cutoff has been approved', { skip }, async () => {
+  await db.query(`DELETE FROM app_settings WHERE key = 'estimate_followup_activation_cutoff'`);
+  try {
+    const leadId = await makeLead({ email: `${RUN}.nocutoff@example.com` });
+    const deliveryTime = new Date(Date.now() - 3600000).toISOString(); // sent 1h ago — otherwise a textbook-clean case
+    await makeEstimate(leadId, { qbEmailStatus: 'EmailSent', qbEmailDeliveryTime: deliveryTime });
+
+    const summary = await engine.runAutoEnrollmentScan({ triggeredBy: 'test' });
+    assert.ok(summary.historicalExcluded >= 1);
+    assert.ok(summary.historicalExclusionReasons.activation_cutoff_not_configured >= 1);
+    assert.strictEqual(await engine.getSequenceForLead(leadId), null, 'never auto-enrolled — no cutoff has been approved yet');
+  } finally {
+    await activationCutoff.setActivationCutoff({ cutoffAt: '2020-01-01T00:00:00Z', maxAgeDays: 36500, setBy: 'test-setup@example.com' });
+  }
+});
+
+test('runAutoEnrollmentScan never auto-enrolls an estimate whose verified-sent evidence predates the approved cutoff', { skip }, async () => {
+  const nowMs = Date.now();
+  await activationCutoff.setActivationCutoff({ cutoffAt: new Date(nowMs - 2 * 24 * 60 * 60 * 1000).toISOString(), maxAgeDays: 36500, setBy: 'test-setup@example.com' });
+  try {
+    const leadId = await makeLead({ email: `${RUN}.beforecutoff@example.com` });
+    const deliveryTime = new Date(nowMs - 10 * 24 * 60 * 60 * 1000).toISOString(); // sent 10 days ago — before the 2-day-ago cutoff
+    await makeEstimate(leadId, { qbEmailStatus: 'EmailSent', qbEmailDeliveryTime: deliveryTime });
+
+    const summary = await engine.runAutoEnrollmentScan({ triggeredBy: 'test' });
+    assert.ok(summary.historicalExcluded >= 1);
+    assert.ok(summary.historicalExclusionReasons.before_activation_cutoff >= 1);
+    assert.strictEqual(await engine.getSequenceForLead(leadId), null);
+  } finally {
+    await activationCutoff.setActivationCutoff({ cutoffAt: '2020-01-01T00:00:00Z', maxAgeDays: 36500, setBy: 'test-setup@example.com' });
+  }
+});
+
+test('runAutoEnrollmentScan never auto-enrolls verified-sent evidence older than the configured max age, even though it is after the cutoff — simulates a delayed QuickBooks sync surfacing old evidence', { skip }, async () => {
+  const nowMs = Date.now();
+  // Cutoff is comfortably in the past (60 days ago); the estimate's REAL
+  // verified-sent date is 20 days ago — after the cutoff — but the
+  // configured max age is only 14 days, simulating exactly the reported
+  // risk: a delayed sync surfacing old EmailSent evidence long after the
+  // fact must still never silently auto-enroll.
+  await activationCutoff.setActivationCutoff({ cutoffAt: new Date(nowMs - 60 * 24 * 60 * 60 * 1000).toISOString(), maxAgeDays: 14, setBy: 'test-setup@example.com' });
+  try {
+    const leadId = await makeLead({ email: `${RUN}.stalevidence@example.com` });
+    const deliveryTime = new Date(nowMs - 20 * 24 * 60 * 60 * 1000).toISOString();
+    // The handoff_estimates ROW ITSELF is inserted "now" (created_at defaults
+    // to NOW()) — proving this decision is driven by the verified SEND
+    // evidence timestamp, never by when WE happened to observe/sync it.
+    await makeEstimate(leadId, { qbEmailStatus: 'EmailSent', qbEmailDeliveryTime: deliveryTime });
+
+    const summary = await engine.runAutoEnrollmentScan({ triggeredBy: 'test' });
+    assert.ok(summary.historicalExcluded >= 1);
+    assert.ok(summary.historicalExclusionReasons.verified_send_evidence_exceeds_max_age >= 1);
+    assert.strictEqual(await engine.getSequenceForLead(leadId), null);
+  } finally {
+    await activationCutoff.setActivationCutoff({ cutoffAt: '2020-01-01T00:00:00Z', maxAgeDays: 36500, setBy: 'test-setup@example.com' });
+  }
+});
+
+test('a historical estimate excluded from auto-enrollment can still be enrolled through an explicit, acknowledged MANUAL action — and never fires an immediate catch-up email', { skip }, async () => {
+  const nowMs = Date.now();
+  await activationCutoff.setActivationCutoff({ cutoffAt: new Date(nowMs - 1000).toISOString(), maxAgeDays: 14, setBy: 'test-setup@example.com' });
+  try {
+    const leadId = await makeLead({ email: `${RUN}.historicalmanual@example.com` });
+    const sentAtIso = new Date(nowMs - 20 * 24 * 60 * 60 * 1000).toISOString(); // 20 days ago — Day 1/3/5/8/11/14 are ALL already in the past
+    const estimateId = await makeEstimate(leadId, { qbEmailStatus: 'EmailSent', qbEmailDeliveryTime: sentAtIso });
+
+    // Confirmed not auto-eligible first (same evidence the scan would see).
+    await engine.runAutoEnrollmentScan({ triggeredBy: 'test' });
+    assert.strictEqual(await engine.getSequenceForLead(leadId), null);
+
+    // Without acknowledgeHistorical, manual enrollment is refused.
+    await assert.rejects(
+      () => engine.confirmEstimateSent({ leadId, handoffEstimateId: estimateId, confirmedBy: 'rep@example.com', sentAt: sentAtIso }),
+      (e) => { assert.strictEqual(e.code, 'historical_confirmation_required'); return true; }
+    );
+    assert.strictEqual(await engine.getSequenceForLead(leadId), null, 'a refused enrollment must create nothing');
+
+    sentEmails.length = 0;
+    const { sequence, isHistorical } = await engine.confirmEstimateSent({
+      leadId, handoffEstimateId: estimateId, confirmedBy: 'rep@example.com', sentAt: sentAtIso, acknowledgeHistorical: true,
+    });
+    assert.strictEqual(isHistorical, true);
+    assert.strictEqual(sequence.is_historical, true);
+    assert.ok(sequence.historical_reasons);
+
+    // All 6 steps' due dates (1/3/5/8/11/14 days after a sentAt 20 days ago)
+    // are already in the past — every one must be pre-marked 'skipped',
+    // never 'pending' (which the normal loop would treat as an immediate
+    // catch-up send), and the sequence itself auto-completes since nothing
+    // is left to process.
+    const steps = await engine.getStepsForSequence(sequence.id);
+    assert.strictEqual(steps.length, 6);
+    assert.ok(steps.every((s) => s.status === 'skipped'));
+    assert.ok(steps.every((s) => s.skipped_reason === 'skipped_historical_enrollment_backfill'));
+    const { rows: seqRows } = await db.query('SELECT status FROM estimate_followup_sequences WHERE id = $1', [sequence.id]);
+    assert.strictEqual(seqRows[0].status, 'completed');
+
+    // A real processing tick must never send anything for this sequence either.
+    await engine.processEstimateFollowups({ dryRun: false, triggeredBy: 'test' });
+    assert.strictEqual(sentEmails.filter((m) => m.to === `${RUN}.historicalmanual@example.com`).length, 0, 'no immediate catch-up email was ever sent for a historical enrollment');
+  } finally {
+    await activationCutoff.setActivationCutoff({ cutoffAt: '2020-01-01T00:00:00Z', maxAgeDays: 36500, setBy: 'test-setup@example.com' });
+  }
+});
+
+test('a historical manual enrollment whose LATEST step is still in the future keeps that one step pending on its normal schedule', { skip }, async () => {
+  const nowMs = Date.now();
+  await activationCutoff.setActivationCutoff({ cutoffAt: new Date(nowMs - 1000).toISOString(), maxAgeDays: 1, setBy: 'test-setup@example.com' });
+  try {
+    const leadId = await makeLead({ email: `${RUN}.historicalpartial@example.com` });
+    // Sent 6 days ago: Day 1/3/5 are already in the past; Day 8/11/14 are still ahead.
+    const sentAtIso = new Date(nowMs - 6 * 24 * 60 * 60 * 1000).toISOString();
+    const estimateId = await makeEstimate(leadId, { qbEmailStatus: 'EmailSent', qbEmailDeliveryTime: sentAtIso });
+
+    const { sequence } = await engine.confirmEstimateSent({
+      leadId, handoffEstimateId: estimateId, confirmedBy: 'rep@example.com', sentAt: sentAtIso, acknowledgeHistorical: true,
+    });
+    const steps = (await engine.getStepsForSequence(sequence.id)).sort((a, b) => a.step_number - b.step_number);
+    assert.deepStrictEqual(steps.map((s) => s.status), ['skipped', 'skipped', 'skipped', 'pending', 'pending', 'pending']);
+    const { rows: seqRows } = await db.query('SELECT status FROM estimate_followup_sequences WHERE id = $1', [sequence.id]);
+    assert.strictEqual(seqRows[0].status, 'active', 'still has real future steps to process — must not auto-complete');
+  } finally {
+    await activationCutoff.setActivationCutoff({ cutoffAt: '2020-01-01T00:00:00Z', maxAgeDays: 36500, setBy: 'test-setup@example.com' });
+  }
+});
+
+// ── 5c. Dry-run report surfaces historical exclusions ───────────────────
+test('getDryRunEligibilityReport flags an estimate with confirmed EmailSent evidence that predates the cutoff as historical_excluded_requires_manual_enrollment', { skip }, async () => {
+  const nowMs = Date.now();
+  await activationCutoff.setActivationCutoff({ cutoffAt: new Date(nowMs - 1000).toISOString(), maxAgeDays: 14, setBy: 'test-setup@example.com' });
+  try {
+    const leadId = await makeLead({ email: `${RUN}.dryrunhistorical@example.com` });
+    const sentAtIso = new Date(nowMs - 30 * 24 * 60 * 60 * 1000).toISOString();
+    await makeEstimate(leadId, { qbEmailStatus: 'EmailSent', qbEmailDeliveryTime: sentAtIso });
+
+    const report = await engine.getDryRunEligibilityReport();
+    const row = report.leads.find((l) => l.lead_id === leadId);
+    assert.ok(row);
+    assert.strictEqual(row.state, 'historical_excluded_requires_manual_enrollment');
+    assert.ok(row.reasons.includes('verified_send_evidence_exceeds_max_age'));
+    assert.ok(row.historical_age_days >= 29);
+    assert.strictEqual(report.activation_cutoff.maxAgeDays, 14);
+  } finally {
+    await activationCutoff.setActivationCutoff({ cutoffAt: '2020-01-01T00:00:00Z', maxAgeDays: 36500, setBy: 'test-setup@example.com' });
+  }
+});
+
+// ── 5d. Admin activation-cutoff HTTP surface ─────────────────────────────
+test('HTTP: GET/PUT admin/activation-cutoff — manager can read but not write; admin can do both', { skip }, async () => {
+  const adminTok = token('admin', `${RUN}.cutoffadmin@example.com`);
+  const managerTok = token('manager', `${RUN}.cutoffmanager@example.com`);
+
+  const getAsManager = await fetch(`${base}/api/v1/estimate-followups/admin/activation-cutoff`, { headers: { Authorization: `Bearer ${managerTok}` } });
+  assert.strictEqual(getAsManager.status, 200);
+
+  const putAsManager = await fetch(`${base}/api/v1/estimate-followups/admin/activation-cutoff`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${managerTok}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ cutoffAt: new Date().toISOString() }),
+  });
+  assert.strictEqual(putAsManager.status, 403);
+
+  const newCutoff = new Date(Date.now() - 86400000).toISOString();
+  const putAsAdmin = await fetch(`${base}/api/v1/estimate-followups/admin/activation-cutoff`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${adminTok}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ cutoffAt: newCutoff, maxAgeDays: 21 }),
+  });
+  assert.strictEqual(putAsAdmin.status, 200);
+  const putBody = await putAsAdmin.json();
+  assert.strictEqual(putBody.cutoffAt, newCutoff);
+  assert.strictEqual(putBody.maxAgeDays, 21);
+  assert.strictEqual(putBody.setBy, `${RUN}.cutoffadmin@example.com`);
+
+  const getAsAdmin = await fetch(`${base}/api/v1/estimate-followups/admin/activation-cutoff`, { headers: { Authorization: `Bearer ${adminTok}` } });
+  const getBody = await getAsAdmin.json();
+  assert.strictEqual(getBody.cutoffAt, newCutoff);
+
+  // Restore the permissive default for every other test in this file.
+  await activationCutoff.setActivationCutoff({ cutoffAt: '2020-01-01T00:00:00Z', maxAgeDays: 36500, setBy: 'test-setup@example.com' });
+});
+
+test('HTTP: PUT admin/activation-cutoff rejects a missing cutoffAt with 400', { skip }, async () => {
+  const adminTok = token('admin', `${RUN}.cutoffadmin2@example.com`);
+  const res = await fetch(`${base}/api/v1/estimate-followups/admin/activation-cutoff`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${adminTok}`, 'Content-Type': 'application/json' }, body: JSON.stringify({}),
+  });
+  assert.strictEqual(res.status, 400);
+});
+
+test('HTTP: confirm-sent on a historical estimate returns 409 historical_confirmation_required, then succeeds once acknowledgeHistorical is sent', { skip }, async () => {
+  const nowMs = Date.now();
+  await activationCutoff.setActivationCutoff({ cutoffAt: new Date(nowMs - 1000).toISOString(), maxAgeDays: 1, setBy: 'test-setup@example.com' });
+  try {
+    const leadId = await makeLead({ email: `${RUN}.httphistorical@example.com` });
+    const sentAtIso = new Date(nowMs - 15 * 24 * 60 * 60 * 1000).toISOString();
+    const estimateId = await makeEstimate(leadId, { qbEmailStatus: 'EmailSent', qbEmailDeliveryTime: sentAtIso });
+    const adminTok = token('admin', `${RUN}.httphistoricaladmin@example.com`);
+
+    const first = await fetch(`${base}/api/v1/leads/${leadId}/estimate-followup/confirm-sent`, {
+      method: 'POST', headers: { Authorization: `Bearer ${adminTok}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ handoffEstimateId: estimateId, sentAt: sentAtIso }),
+    });
+    assert.strictEqual(first.status, 409);
+    const firstBody = await first.json();
+    assert.strictEqual(firstBody.error, 'historical_confirmation_required');
+    assert.ok(firstBody.ageDays >= 14);
+    assert.ok(firstBody.sentAt);
+
+    const second = await fetch(`${base}/api/v1/leads/${leadId}/estimate-followup/confirm-sent`, {
+      method: 'POST', headers: { Authorization: `Bearer ${adminTok}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ handoffEstimateId: estimateId, sentAt: sentAtIso, acknowledgeHistorical: true }),
+    });
+    assert.strictEqual(second.status, 200);
+    const secondBody = await second.json();
+    assert.strictEqual(secondBody.isHistorical, true);
+    assert.ok(secondBody.historicalReasons.length > 0);
+  } finally {
+    await activationCutoff.setActivationCutoff({ cutoffAt: '2020-01-01T00:00:00Z', maxAgeDays: 36500, setBy: 'test-setup@example.com' });
+  }
+});
+
+test('activation cutoff configuration survives a process restart (fresh require of the module against the same DB)', { skip }, async () => {
+  const cutoffAt = new Date(Date.now() - 5 * 24 * 60 * 60 * 1000).toISOString();
+  await activationCutoff.setActivationCutoff({ cutoffAt, maxAgeDays: 9, setBy: `${RUN}.restart-test@example.com` });
+  try {
+    delete require.cache[require.resolve(path.join(ROOT, 'lib/estimateFollowupActivationCutoff'))];
+    const freshModule = require(path.join(ROOT, 'lib/estimateFollowupActivationCutoff'));
+    const reread = await freshModule.getActivationCutoff();
+    assert.strictEqual(reread.cutoffAt, cutoffAt);
+    assert.strictEqual(reread.maxAgeDays, 9);
+    assert.strictEqual(reread.setBy, `${RUN}.restart-test@example.com`);
+  } finally {
+    await activationCutoff.setActivationCutoff({ cutoffAt: '2020-01-01T00:00:00Z', maxAgeDays: 36500, setBy: 'test-setup@example.com' });
+  }
+});
+
+test('a lead with an already-active historical sequence cannot be enrolled a second time, even with acknowledgeHistorical — duplicate prevention is preserved', { skip }, async () => {
+  const nowMs = Date.now();
+  await activationCutoff.setActivationCutoff({ cutoffAt: new Date(nowMs - 1000).toISOString(), maxAgeDays: 1, setBy: 'test-setup@example.com' });
+  try {
+    const leadId = await makeLead({ email: `${RUN}.historicaldup@example.com` });
+    const sentAtIso = new Date(nowMs - 6 * 24 * 60 * 60 * 1000).toISOString();
+    const estimateId = await makeEstimate(leadId, { qbEmailStatus: 'EmailSent', qbEmailDeliveryTime: sentAtIso });
+
+    await engine.confirmEstimateSent({ leadId, handoffEstimateId: estimateId, confirmedBy: 'rep@example.com', sentAt: sentAtIso, acknowledgeHistorical: true });
+
+    await assert.rejects(
+      () => engine.manualEnroll({ leadId, handoffEstimateId: estimateId, confirmedBy: 'rep2@example.com', sentAt: sentAtIso, acknowledgeHistorical: true }),
+      (e) => { assert.strictEqual(e.code, 'not_eligible'); assert.ok(e.reasons.includes('competing_sequence_already_active')); return true; }
+    );
+    const { rows: countRows } = await db.query('SELECT COUNT(*)::int AS n FROM estimate_followup_sequences WHERE lead_id = $1', [leadId]);
+    assert.strictEqual(countRows[0].n, 1, 'never a second, competing sequence');
+  } finally {
+    await activationCutoff.setActivationCutoff({ cutoffAt: '2020-01-01T00:00:00Z', maxAgeDays: 36500, setBy: 'test-setup@example.com' });
+  }
 });
 
 // ── 6. Fail-closed send gate ─────────────────────────────────────────────

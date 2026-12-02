@@ -114,7 +114,51 @@ test('renderEmailForStep: composes subject + html + templateVersion from the act
     assert.strictEqual(result.templateVersion, 3);
     assert.match(result.html, /Hello Jane from Bob/);
     assert.match(result.html, /123 Main St/); // the compliance footer is appended
+    // December 2026 — the plain-text alternative must contain the actual
+    // approved body (never a generic placeholder), the real address, and
+    // the real unsubscribe URL as literal text.
+    assert.match(result.text, /Hello Jane from Bob/);
+    assert.match(result.text, /123 Main St/);
+    assert.match(result.text, /https:\/\/x\/unsub/);
+    assert.doesNotMatch(result.text, /<[a-z][^>]*>/i); // no leftover HTML tags
   } finally { restore(); restoreCfg(); }
+});
+
+test('buildComplianceFooterText: throws ConfigurationError (same guarantee as the HTML footer) when no address is configured', async () => {
+  const restore = stub('../db/client', makeDbStub());
+  const restoreCfg = stub('../lib/companyConfig', { getCompanyConfig: async () => ({}) });
+  try {
+    const m = freshModule();
+    await assert.rejects(() => m.buildComplianceFooterText('https://example.com/unsub'), m.ConfigurationError);
+  } finally { restore(); restoreCfg(); }
+});
+
+test('buildComplianceFooterText: renders the real address + the unsubscribe URL as literal, clickable-free text', async () => {
+  const restore = stub('../db/client', makeDbStub());
+  const restoreCfg = stub('../lib/companyConfig', {
+    getCompanyConfig: async () => ({ company_name: 'EC Construction Group', company_address: '123 Main St', company_city: 'LA', company_state: 'CA', company_zip: '90001' }),
+  });
+  try {
+    const m = freshModule();
+    const text = await m.buildComplianceFooterText('https://crm.example.com/unsub/abc');
+    assert.match(text, /EC Construction Group/);
+    assert.match(text, /123 Main St/);
+    assert.match(text, /https:\/\/crm\.example\.com\/unsub\/abc/);
+    assert.doesNotMatch(text, /<[a-z][^>]*>/i);
+  } finally { restore(); restoreCfg(); }
+});
+
+test('htmlBodyToPlainText: converts <p>/<br> to real line breaks, decodes entities, and renders a link as "text (url)"', () => {
+  const restore = stub('../db/client', makeDbStub());
+  try {
+    const m = freshModule();
+    const html = '<p>Hi Jane &amp; Bob,</p><p>Line one<br>Line two. <a href="https://example.com/x">Click here</a>.</p>';
+    const text = m.htmlBodyToPlainText(html);
+    assert.match(text, /Hi Jane & Bob,/);
+    assert.match(text, /Line one\nLine two\./);
+    assert.match(text, /Click here \(https:\/\/example\.com\/x\)/);
+    assert.doesNotMatch(text, /<[a-z][^>]*>/i);
+  } finally { restore(); }
 });
 
 test('saveTemplateVersion: rejects missing subject/bodyHtml/unknown key without touching the DB', async () => {

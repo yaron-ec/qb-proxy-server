@@ -23,6 +23,10 @@ export const ELIGIBILITY_REASON_LABEL = {
   estimate_not_found: "Estimate not found",
   estimate_not_linked_to_this_lead: "Estimate is not linked to this lead",
   estimate_not_pending: "The QuickBooks estimate is no longer Pending",
+  // Historical-estimate protection (lib/estimateFollowupActivationCutoff.js)
+  activation_cutoff_not_configured: "No activation cutoff has been approved yet — automatic enrollment is held until an admin sets one",
+  before_activation_cutoff: "This estimate's verified-sent date is before the approved activation cutoff",
+  verified_send_evidence_exceeds_max_age: "This estimate's verified-sent date is older than the configured maximum age",
 };
 
 export function reasonLabel(reason) {

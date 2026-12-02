@@ -16,12 +16,16 @@ vi.mock('@/lib/railwayApi', () => ({ me: () => Promise.resolve({ user: meUser })
 
 const getAdminOverview = vi.fn();
 const getDryRunReport = vi.fn();
+const getActivationCutoff = vi.fn();
+const setActivationCutoff = vi.fn();
 const listTemplates = vi.fn();
 const getTemplateHistory = vi.fn();
 const saveTemplate = vi.fn();
 vi.mock('@/api/railway/estimateFollowups', () => ({
   getAdminOverview: (...a) => getAdminOverview(...a),
   getDryRunReport: (...a) => getDryRunReport(...a),
+  getActivationCutoff: (...a) => getActivationCutoff(...a),
+  setActivationCutoff: (...a) => setActivationCutoff(...a),
   listTemplates: (...a) => listTemplates(...a),
   getTemplateHistory: (...a) => getTemplateHistory(...a),
   saveTemplate: (...a) => saveTemplate(...a),
@@ -31,11 +35,14 @@ beforeEach(() => {
   meUser = { role: 'admin' };
   getAdminOverview.mockReset();
   getDryRunReport.mockReset();
+  getActivationCutoff.mockReset();
+  setActivationCutoff.mockReset();
   listTemplates.mockReset();
   getTemplateHistory.mockReset();
   saveTemplate.mockReset();
   getAdminOverview.mockResolvedValue({ counts: { active: 2, paused: 1, completed: 0, stopped: 1 }, total: 4, sequences: [] });
   getDryRunReport.mockResolvedValue({ generated_at: '2026-11-10T00:00:00Z', by_state: {}, total: 0, leads: [] });
+  getActivationCutoff.mockResolvedValue({ cutoffAt: null, maxAgeDays: 14, setBy: null, setAt: null });
   listTemplates.mockResolvedValue({
     templates: [
       { stepNumber: 1, dayOffset: 1, templateKey: 'day1', template: { version: 1, subject: 'Just checking in about your estimate', body_html: '<p>Hi {{first_name}}</p>' } },
@@ -161,6 +168,48 @@ describe('EstimateFollowUps page — dry-run report tab', () => {
     fireEvent.click(screen.getByText('Eligible / enrolled only'));
     expect(screen.queryByText('Sam Disqualified')).not.toBeInTheDocument();
     expect(screen.getByText('Alex Eligible')).toBeInTheDocument();
+  });
+});
+
+describe('EstimateFollowUps page — activation cutoff control (historical-estimate protection)', () => {
+  it('shows the amber "no cutoff approved" warning, and a Set-a-cutoff link, for an admin, when none is configured', async () => {
+    renderPage();
+    await waitFor(() => expect(getAdminOverview).toHaveBeenCalled());
+    fireEvent.click(screen.getByText('Dry-Run Report'));
+    await waitFor(() => expect(getActivationCutoff).toHaveBeenCalled());
+    await waitFor(() => expect(screen.getByText(/No activation cutoff has been approved yet/)).toBeInTheDocument());
+    expect(screen.getByText('Set a cutoff')).toBeInTheDocument();
+  });
+
+  it('a manager sees the read-only cutoff state but no edit control', async () => {
+    meUser = { role: 'manager' };
+    getActivationCutoff.mockResolvedValue({ cutoffAt: '2026-12-01T00:00:00.000Z', maxAgeDays: 14, setBy: 'yaron@ecconstructiongroup.com', setAt: '2026-12-01T00:05:00.000Z' });
+    renderPage();
+    await waitFor(() => expect(getAdminOverview).toHaveBeenCalled());
+    fireEvent.click(screen.getByText('Dry-Run Report'));
+    await waitFor(() => expect(screen.getByText(/Automatic enrollment is allowed only for estimates verified sent on\/after/)).toBeInTheDocument());
+    expect(screen.queryByText('Change')).not.toBeInTheDocument();
+    expect(screen.queryByText('Set a cutoff')).not.toBeInTheDocument();
+  });
+
+  it('an admin can set a new cutoff; setActivationCutoff is called with the chosen date and max age', async () => {
+    renderPage();
+    await waitFor(() => expect(getAdminOverview).toHaveBeenCalled());
+    fireEvent.click(screen.getByText('Dry-Run Report'));
+    await waitFor(() => expect(screen.getByText('Set a cutoff')).toBeInTheDocument());
+    fireEvent.click(screen.getByText('Set a cutoff'));
+
+    const dateInput = document.querySelector('input[type="date"]');
+    fireEvent.change(dateInput, { target: { value: '2026-12-01' } });
+    const maxAgeInput = document.querySelector('input[type="number"]');
+    fireEvent.change(maxAgeInput, { target: { value: '21' } });
+
+    getActivationCutoff.mockResolvedValue({ cutoffAt: '2026-12-01T00:00:00.000Z', maxAgeDays: 21, setBy: 'admin@example.com', setAt: '2026-12-02T00:00:00.000Z' });
+    setActivationCutoff.mockResolvedValue({ cutoffAt: '2026-12-01T00:00:00.000Z', maxAgeDays: 21, setBy: 'admin@example.com', setAt: '2026-12-02T00:00:00.000Z' });
+    fireEvent.click(screen.getByText('Save'));
+
+    await waitFor(() => expect(setActivationCutoff).toHaveBeenCalledWith({ cutoffAt: '2026-12-01T00:00:00.000Z', maxAgeDays: 21 }));
+    await waitFor(() => expect(screen.getByText(/Automatic enrollment is allowed only for estimates verified sent on\/after/)).toBeInTheDocument());
   });
 });
 
