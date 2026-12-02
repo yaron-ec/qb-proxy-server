@@ -330,7 +330,19 @@ async function handleSuccess(service, result) {
       const notificationPreferences = require('./lib/notificationPreferences');
       const staff = await notificationRecipients.getAllStaffRecipients();
       const recipients = await notificationPreferences.filterRecipientsForCategory(staff, notificationPreferences.CATEGORIES.SYSTEM_FAILURE);
-      if (recipients.length === 0) return; // nothing to do — never an error
+      if (recipients.length === 0) {
+        // December 2026 self-monitoring fix: this previously returned
+        // silently, which lib/qbAcceptanceReportScheduler.js#processDueReports
+        // treats as a SUCCESSFUL send — permanently marking this report
+        // window's _sent_at, even though no email was ever sent (there is
+        // no Railway-log fallback for this report's actual content, unlike
+        // the generic monitoring alert above). Throwing instead makes this
+        // a 'send_failed' outcome that retries on the next tick, so the
+        // window stays open until recipients are actually configured —
+        // and it's now loudly logged rather than silent.
+        console.warn('[reminderWorker] QB acceptance report NOT SENT — zero recipients resolved for SYSTEM_FAILURE category. Check company_settings.notification_recipients and notification_preferences.');
+        throw new Error('no_system_failure_recipients_configured');
+      }
       const { renderReportEmailHtml } = require('./lib/qbAcceptanceReportScheduler');
       const emailService = require('./lib/emailService');
       const windowLabel = windowKey.replace('report_', '').toUpperCase();

@@ -131,8 +131,11 @@ test('dispatchMonitoringAlert: an info-level RECOVERY alert also reaches staff (
   } finally { restoreEmail(); restoreRecipients(); restorePrefs(); }
 });
 
-test('dispatchMonitoringAlert: zero staff recipients after filtering -> no email attempted, never throws', async () => {
+test('dispatchMonitoringAlert: zero staff recipients after filtering -> no email attempted, never throws, and the skip is now LOGGED (December 2026 self-monitoring fix — this branch previously had no trace at all)', async () => {
   const calls = [];
+  const warnCalls = [];
+  const originalWarn = console.warn;
+  console.warn = (...args) => { warnCalls.push(args.join(' ')); };
   const restoreEmail = stub('../lib/emailService', { send: async (args) => { calls.push(args); } });
   const restoreRecipients = stub('../lib/notificationRecipients', { getAllStaffRecipients: async () => ['michelle@ecconstructiongroup.com'] });
   const restorePrefs = stub('../lib/notificationPreferences', {
@@ -141,11 +144,13 @@ test('dispatchMonitoringAlert: zero staff recipients after filtering -> no email
   });
   try {
     await withEnv({ MONITOR_ALERT_EMAIL_TO: undefined, ALERT_SLACK_WEBHOOK_URL: undefined }, async () => {
-      const result = await dispatchMonitoringAlert({ serviceId: 'qb-proxy-server', level: 'warning', errorSummary: 'x' });
+      const result = await dispatchMonitoringAlert({ serviceId: 'qb-proxy-server', level: 'warning', errorSummary: 'x', incidentId: 'inc-1' });
       assert.ok(result);
     });
-    assert.strictEqual(calls.length, 0);
-  } finally { restoreEmail(); restoreRecipients(); restorePrefs(); }
+    assert.strictEqual(calls.length, 0, 'the email must never be attempted with zero recipients');
+    const warned = warnCalls.some((w) => w.includes('Staff email NOT SENT') && w.includes('zero recipients') && w.includes('qb-proxy-server') && w.includes('inc-1'));
+    assert.ok(warned, `expected a console.warn naming the service/incident and zero-recipients reason; got: ${JSON.stringify(warnCalls)}`);
+  } finally { restoreEmail(); restoreRecipients(); restorePrefs(); console.warn = originalWarn; }
 });
 
 test('dispatchMonitoringAlert: a staff-email failure is non-fatal — the function still returns the payload', async () => {
