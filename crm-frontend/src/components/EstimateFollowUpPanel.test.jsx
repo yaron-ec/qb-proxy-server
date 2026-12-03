@@ -248,13 +248,30 @@ describe('EstimateFollowUpPanel', () => {
     await waitFor(() => expect(screen.getByText('Paused')).toBeInTheDocument());
   });
 
-  it('auto_qb_email_status enrollment renders the Automatic (QuickBooks) label', async () => {
+  it('auto_qb_email_status enrollment renders the Automatic (QuickBooks EmailStatus) label', async () => {
     getState.mockResolvedValue({
       state: 'active', replyMonitoring: HEALTHY_MONITORING,
       sequence: { id: 'seq-1', status: 'active', recipientEmail: 'jane@example.com', enrollmentMethod: 'auto_qb_email_status', steps: [] },
     });
     render(<EstimateFollowUpPanel lead={lead()} currentUser={admin()} />);
-    await waitFor(() => expect(screen.getByText('Automatic (QuickBooks)')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText('Automatic (QuickBooks EmailStatus)')).toBeInTheDocument());
+  });
+
+  it('auto_qb_sync_revision enrollment renders the Automatic (QuickBooks Sync) label, the proposal type, and "Qualifying sync detected" — never "Sent confirmed"', async () => {
+    getState.mockResolvedValue({
+      state: 'active', replyMonitoring: HEALTHY_MONITORING,
+      sequence: {
+        id: 'seq-1', status: 'active', recipientEmail: 'jane@example.com',
+        enrollmentMethod: 'auto_qb_sync_revision', isSyncDetectedTrigger: true,
+        proposalRole: 'additional_work', estimateSentConfirmedAt: '2026-12-01T10:00:00Z',
+        estimateSentConfirmedBy: 'system:qb_sync_revision', steps: [],
+      },
+    });
+    render(<EstimateFollowUpPanel lead={lead()} currentUser={admin()} />);
+    await waitFor(() => expect(screen.getByText('Automatic (QuickBooks Sync)')).toBeInTheDocument());
+    expect(screen.getByText('Change Order / Additional Work')).toBeInTheDocument();
+    expect(screen.getByText('Qualifying sync detected:')).toBeInTheDocument();
+    expect(screen.queryByText('Sent confirmed:')).not.toBeInTheDocument();
   });
 
   it('a sequence permanently stopped by a detected customer reply renders a friendly "customer replied" reason — never shown as merely paused', async () => {

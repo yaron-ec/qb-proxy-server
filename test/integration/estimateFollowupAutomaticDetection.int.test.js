@@ -664,9 +664,15 @@ test('a lead with an already-active historical sequence cannot be enrolled a sec
 
     await engine.confirmEstimateSent({ leadId, handoffEstimateId: estimateId, confirmedBy: 'rep@example.com', sentAt: sentAtIso, acknowledgeHistorical: true });
 
+    // Same handoffEstimateId (same qb_estimate_id) as the first enrollment
+    // — this is the estimate-level duplicate guard (migration 2026-74/
+    // 2026-87), never the removed lead-wide one (December 2026 "Fully
+    // Automatic Estimate and Change Order Follow-Up" directive — multiple
+    // independent proposals per lead are now allowed; duplicate prevention
+    // for the SAME proposal is unchanged).
     await assert.rejects(
       () => engine.manualEnroll({ leadId, handoffEstimateId: estimateId, confirmedBy: 'rep2@example.com', sentAt: sentAtIso, acknowledgeHistorical: true }),
-      (e) => { assert.strictEqual(e.code, 'not_eligible'); assert.ok(e.reasons.includes('competing_sequence_already_active')); return true; }
+      (e) => { assert.strictEqual(e.code, 'not_eligible'); assert.ok(e.reasons.includes('competing_sequence_for_same_estimate')); return true; }
     );
     const { rows: countRows } = await db.query('SELECT COUNT(*)::int AS n FROM estimate_followup_sequences WHERE lead_id = $1', [leadId]);
     assert.strictEqual(countRows[0].n, 1, 'never a second, competing sequence');

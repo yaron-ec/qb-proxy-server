@@ -197,18 +197,21 @@ test('PUT /by-external/:externalRef — entering Sold also stops the sequence (n
 
 test('an edit that leaves an already-Sold lead Sold does not re-fire or re-log the stop', { skip }, async () => {
   const lead = await makeLead({ status: 'Sold' });
-  // No live sequence exists for an already-Sold lead (can't enroll one —
-  // proven by the next test), so there is nothing to stop; this test
-  // proves the edge-detection itself never misfires on a no-op status
-  // write, by checking no stray "Estimate follow-up stopped" note appears.
+  // No live ORIGINAL-SALE sequence exists for an already-Sold lead (that
+  // role can't enroll once already Sold — proven by the next test; a
+  // NEW 'additional_work' proposal could, per the December 2026 "Fully
+  // Automatic Estimate and Change Order Follow-Up" directive, but none is
+  // created in this test), so there is nothing to stop; this test proves
+  // the edge-detection itself never misfires on a no-op status write, by
+  // checking no stray "Estimate follow-up stopped" note appears.
   const r = await api('PUT', `/api/v1/leads/${lead.id}`, { notes: 'just a note update' });
   assert.strictEqual(r.status, 200, JSON.stringify(r.body));
   const acts = await activitiesOf(lead.id);
   assert.ok(!acts.some(a => /Estimate follow-up stopped/.test(a.content)));
 });
 
-test('cannot enroll a lead already marked Sold, Lost, or DNQ', { skip }, async () => {
-  for (const status of ['Sold', 'Lost', 'DNQ']) {
+test('cannot enroll a lead already marked Lost or DNQ', { skip }, async () => {
+  for (const status of ['Lost', 'DNQ']) {
     const lead = await makeLead({ status });
     const estimateId = await makeEstimate(lead.id);
     await assert.rejects(
@@ -217,6 +220,20 @@ test('cannot enroll a lead already marked Sold, Lost, or DNQ', { skip }, async (
       `expected enrollment to be rejected for a lead already ${status}`
     );
   }
+});
+
+// December 2026 "Fully Automatic Estimate and Change Order Follow-Up"
+// directive, §5/§6 — a Sold lead's status must NOT block follow-up on a
+// genuinely new/pending proposal issued after the sale (a change order,
+// addendum, or additional work proposal): it is classified
+// 'additional_work' at enrollment time and is subject only to
+// Lost/DNQ/Cancelled, never to the Sold status itself.
+test('a lead already marked Sold CAN enroll a new proposal, classified as additional_work', { skip }, async () => {
+  const lead = await makeLead({ status: 'Sold' });
+  const estimateId = await makeEstimate(lead.id);
+  const { sequence } = await engine.confirmEstimateSent({ leadId: lead.id, handoffEstimateId: estimateId, confirmedBy: 'rep@example.com' });
+  assert.strictEqual(sequence.status, 'active');
+  assert.strictEqual(sequence.proposal_role, 'additional_work');
 });
 
 test('an unrelated lead\'s own active sequence is completely unaffected by another lead\'s status change', { skip }, async () => {

@@ -141,6 +141,50 @@ describe('EstimateFollowUps page — dry-run report tab', () => {
     expect(screen.getAllByText('2', { selector: 'strong' }).length).toBe(2);
   });
 
+  it('surfaces proposal_type, the baseline warning banner, and pending_sync_enrollment — never labels a row "Verified Sent"', async () => {
+    getDryRunReport.mockResolvedValue({
+      generated_at: '2026-12-01T00:00:00Z',
+      by_state: { pending_sync_enrollment: 1, already_enrolled: 1 },
+      total: 2,
+      unique_customers: 2,
+      pending_estimates_without_baseline: 3,
+      leads: [
+        {
+          lead_id: 'lead-3', estimate_id: 'est-3', qb_estimate_number: '103', state: 'pending_sync_enrollment',
+          reasons: [], customer_name: 'Pat Pending', assigned_rep: 'Jordan Smith', lead_status: 'Appointment scheduled',
+          proposal_type: 'original_sale', estimate_date: '2026-11-20',
+          qualifying_sync_timestamp: '2026-11-21T10:00:00Z', next_scheduled_step: null,
+        },
+        {
+          lead_id: 'lead-4', estimate_id: 'est-4', qb_estimate_number: '104', state: 'already_enrolled',
+          reasons: [], customer_name: 'Chris Sold', assigned_rep: null, lead_status: 'Sold',
+          proposal_role: 'additional_work', estimate_date: '2026-11-18',
+          qualifying_sync_timestamp: '2026-11-19T10:00:00Z', enrollment_method: 'auto_qb_sync_revision',
+          sequence_status: 'active', next_scheduled_step: null,
+        },
+      ],
+    });
+    renderPage();
+    await waitFor(() => expect(getAdminOverview).toHaveBeenCalled());
+    fireEvent.click(screen.getByText('Dry-Run Report'));
+    fireEvent.click(screen.getByText('Run Report'));
+    await waitFor(() => expect(screen.getByText('103')).toBeInTheDocument());
+
+    // Proposal-type column renders the human label for both roles.
+    expect(screen.getByText('Original Sale')).toBeInTheDocument();
+    expect(screen.getByText('Change Order / Additional Work')).toBeInTheDocument();
+
+    // The baseline-establishment warning banner shows the real count.
+    expect(screen.getByText('3')).toBeInTheDocument();
+    expect(screen.getByText(/no content-revision baseline on file yet/)).toBeInTheDocument();
+
+    // Never the old "Verified Sent" header — a sync event is never
+    // described as a verified email delivery.
+    expect(screen.queryByText('Verified Sent')).not.toBeInTheDocument();
+    expect(screen.getByText('Qualifying Sync')).toBeInTheDocument();
+    expect(screen.queryByText('Not yet confirmed')).not.toBeInTheDocument();
+  });
+
   it('the "Eligible / enrolled only" filter hides not_eligible rows', async () => {
     getDryRunReport.mockResolvedValue({
       generated_at: '2026-11-10T00:00:00Z',

@@ -1,0 +1,518 @@
+/* eslint-disable no-undef */
+'use strict';
+
+/**
+ * estimateFollowupSyncRevision.int.test.js — REAL-Postgres proof of the
+ * December 2026 "Fully Automatic Estimate and Change Order Follow-Up"
+ * business directive's NEW primary automatic-enrollment trigger: a
+ * qualifying new/revised QuickBooks estimate SYNC EVENT (content
+ * fingerprint, lib/estimateRevisionDetection.js), never QuickBooks
+ * EmailStatus/DeliveryInfo.DeliveryTime, never manual confirmation.
+ *
+ * Exercises lib/estimateFollowupEngine.js#recordRevisionIfQualifying
+ * (the sync-time write hook) and #runSyncRevisionEnrollmentScan (the
+ * periodic enrollment scan) directly against real tables — this is the
+ * mechanism server.js#runQbEstimateSyncInner, lib/qbSyncTrigger.js, and
+ * lib/leadEstimateSync.js all call after persisting a new fingerprint;
+ * those three files' own HTTP/QuickBooks-fetch plumbing is exercised by
+ * their existing, separate test files (test/qbEstimateSyncManualMatch.test.js,
+ * test/estimateSyncRestoration.test.js, etc.), unchanged by this directive.
+ *
+ * Covers (numbering matches the business directive's own 20 enumerated
+ * scenarios, Part A §12): #1 first sync, #2 new proposal for an existing
+ * lead, #3 same-ID substantive revision, #4 price/scope adjustment
+ * (subsumed by #3's mechanism), #5 routine no-op sync, #6 historical
+ * import / baseline establishment, #7 genuine revision of an older
+ * estimate, #9 duplicate/concurrent events, #13 Sold customer change
+ * order (independent 'additional_work' sequence), #14 multiple
+ * independent pending proposals.
+ *
+ * Skipped without TEST_DATABASE_URL.
+ */
+const test = require('node:test');
+const assert = require('node:assert');
+const path = require('path');
+
+const DB_URL = process.env.TEST_DATABASE_URL;
+const skip = !DB_URL ? 'TEST_DATABASE_URL not set (needs a disposable, migrated Postgres)' : false;
+const ROOT = path.join(__dirname, '..', '..');
+
+if (DB_URL) {
+  process.env.DATABASE_URL = DB_URL;
+  if (!process.env.DATABASE_SSL) process.env.DATABASE_SSL = 'false';
+  process.env.RAILWAY_JWT_SECRET = process.env.RAILWAY_JWT_SECRET || 'int-test-secret-int-test-secret-0123456789';
+}
+
+function stubModule(relPath, exportsObj) {
+  const p = require.resolve(path.join(ROOT, relPath));
+  require.cache[p] = { id: p, filename: p, loaded: true, exports: exportsObj };
+}
+
+let db, engine, revisionDetection, activationCutoff, owner;
+let companySettingsRestore = null;
+let companySettingsIdToCleanUp = null;
+const sentEmails = [];
+const RUN = `efsr${Date.now().toString(36)}`;
+
+async function makeLead({ email, status = 'Appointment scheduled' } = {}) {
+  const r = await db.query(
+    `INSERT INTO leads (first_name, last_name, owner_id, status, phone, email, created_at)
+     VALUES ('Jane', $1, $2, $3, $4, $5, '2099-01-01') RETURNING id`,
+    [RUN, owner, status, `310${Math.floor(1000000 + Math.random() * 8999999)}`, email]
+  );
+  return r.rows[0].id;
+}
+
+// Mirrors the real handoff_estimates shape server.js's sync writes —
+// proposal_fingerprint/qb_sync_token/qb_last_updated_time start NULL for a
+// "pre-existing, never-fingerprinted" row (the baseline-establishment case).
+async function makeHandoffEstimateRow({ leadId, qbEstimateId, status = 'Pending', fingerprint = null, amount = 1000 }) {
+  const r = await db.query(
+    `INSERT INTO handoff_estimates (lead_id, customer_name, estimate_status, qb_estimate_number, qb_estimate_id, estimate_amount, proposal_fingerprint)
+     VALUES ($1, 'Jane Test', $2, $3, $4, $5, $6) RETURNING *`,
+    [leadId, status, `EST-${RUN}-${Math.random().toString(36).slice(2, 8)}`, qbEstimateId, amount, fingerprint]
+  );
+  return r.rows[0];
+}
+
+async function countSequencesForLead(leadId) {
+  const { rows } = await db.query(`SELECT COUNT(*)::int AS n FROM estimate_followup_sequences WHERE lead_id = $1`, [leadId]);
+  return rows[0].n;
+}
+
+async function countPendingEvents() {
+  const { rows } = await db.query(`SELECT COUNT(*)::int AS n FROM estimate_revision_events WHERE outcome = 'pending_enrollment'`);
+  return rows[0].n;
+}
+
+test.before(async () => {
+  if (skip) return;
+  // Reply monitoring's own module resolves its mailbox key from
+  // GMAIL_FROM_ADDRESS as a top-level `const` AT REQUIRE TIME — must be
+  // set, and that module's require-cache entry cleared, BEFORE anything
+  // (including estimateFollowupEngine, which requires it internally)
+  // first loads it, or the checkpoint row below would be inserted under
+  // the wrong key. A generic placeholder, never the real mailbox.
+  process.env.GMAIL_FROM_ADDRESS = process.env.GMAIL_FROM_ADDRESS || 'followup-test-mailbox@example.com';
+  process.env.ESTIMATE_FOLLOWUP_REPLY_DETECTION_ENABLED = 'true';
+  db = require(path.join(ROOT, 'db/client'));
+  stubModule('lib/emailService', {
+    send: async (msg) => { sentEmails.push(msg); return { ok: true, gmailMessageId: `m${sentEmails.length}`, threadId: `t${sentEmails.length}` }; },
+  });
+  for (const mod of ['lib/estimateFollowupEngine', 'lib/estimateFollowupEligibility', 'lib/estimateRevisionDetection', 'lib/estimateFollowupReplyDetection']) {
+    delete require.cache[require.resolve(path.join(ROOT, mod))];
+  }
+  engine = require(path.join(ROOT, 'lib/estimateFollowupEngine'));
+  revisionDetection = require(path.join(ROOT, 'lib/estimateRevisionDetection'));
+  activationCutoff = require(path.join(ROOT, 'lib/estimateFollowupActivationCutoff'));
+
+  await db.query('TRUNCATE estimate_followup_steps, estimate_followup_sequences, estimate_followup_suppressions, estimate_revision_events CASCADE');
+  await db.query(`DELETE FROM handoff_estimates WHERE customer_name = 'Jane Test'`);
+
+  // A permissive, already-approved cutoff (dated safely in the past) so
+  // this file's "should enroll" scenarios actually enroll — the dedicated
+  // cutoff-interaction tests below temporarily narrow/clear it and restore
+  // this same default afterward.
+  await activationCutoff.setActivationCutoff({ cutoffAt: '2020-01-01T00:00:00Z', maxAgeDays: 36500, setBy: 'test-setup@example.com' });
+
+  await db.query(`INSERT INTO owners (email, display_name, is_active) VALUES ($1, 'Sync Revision Test Owner', true) ON CONFLICT DO NOTHING`, [`${RUN}.owner@example.com`]);
+  owner = (await db.query(`SELECT id FROM owners WHERE email = $1`, [`${RUN}.owner@example.com`])).rows[0].id;
+
+  const existing = (await db.query('SELECT id, company_address, company_city, company_state, company_zip FROM company_settings ORDER BY created_at ASC LIMIT 1')).rows[0];
+  if (existing) {
+    companySettingsRestore = existing;
+    await db.query(`UPDATE company_settings SET company_address='123 Main St', company_city='Los Angeles', company_state='CA', company_zip='90001' WHERE id=$1`, [existing.id]);
+  } else {
+    const { rows } = await db.query(
+      `INSERT INTO company_settings (company_name, company_address, company_city, company_state, company_zip)
+       VALUES ('EC Construction Group', '123 Main St', 'Los Angeles', 'CA', '90001') RETURNING id`
+    );
+    companySettingsIdToCleanUp = rows[0].id;
+  }
+  require(path.join(ROOT, 'lib/companyConfig')).invalidate();
+
+  // Reply monitoring defaults to unhealthy without a checkpoint row, which
+  // would hold every real send (heldForMonitoring) before it ever reaches
+  // template rendering — this file's own processEstimateFollowups() test
+  // needs a healthy checkpoint to actually exercise the render/send path.
+  // Keyed by the SAME GMAIL_FROM_ADDRESS placeholder set above.
+  await db.query(
+    `INSERT INTO estimate_followup_gmail_checkpoint (mailbox, history_id, status, last_success_at)
+     VALUES ($1, '1', 'healthy', NOW())
+     ON CONFLICT (mailbox) DO UPDATE SET history_id='1', status='healthy', last_success_at=NOW(), consecutive_failures=0`,
+    [process.env.GMAIL_FROM_ADDRESS]
+  );
+});
+
+test.after(async () => {
+  if (skip) return;
+  if (companySettingsIdToCleanUp) {
+    await db.query('DELETE FROM company_settings WHERE id = $1', [companySettingsIdToCleanUp]);
+  } else if (companySettingsRestore) {
+    await db.query(
+      `UPDATE company_settings SET company_address=$2, company_city=$3, company_state=$4, company_zip=$5 WHERE id=$1`,
+      [companySettingsRestore.id, companySettingsRestore.company_address, companySettingsRestore.company_city, companySettingsRestore.company_state, companySettingsRestore.company_zip]
+    );
+  }
+  require(path.join(ROOT, 'lib/companyConfig')).invalidate();
+  delete process.env.ESTIMATE_FOLLOWUP_REPLY_DETECTION_ENABLED;
+  delete process.env.GMAIL_FROM_ADDRESS;
+  await db.query(`DELETE FROM app_settings WHERE key = 'estimate_followup_activation_cutoff'`);
+  await db.pool.end();
+});
+
+// ── #1 First sync: a brand-new estimate qualifies on first sight ─────────
+test('a brand-new handoff_estimates row (isNewRow=true) records a pending_enrollment event, and the scan enrolls it with method auto_qb_sync_revision', { skip }, async () => {
+  const leadId = await makeLead({ email: `${RUN}.firstsync@example.com` });
+  const qbEstimateId = `QBID-first-${RUN}`;
+  const row = await makeHandoffEstimateRow({ leadId, qbEstimateId, amount: 5000 });
+  const fp = revisionDetection.computeProposalFingerprint({ TotalAmt: 5000, CustomerMemo: { value: 'Roof' }, Line: [] });
+
+  await engine.recordRevisionIfQualifying({
+    leadId, handoffEstimateId: row.id, qbEstimateId, qbEstimateNumber: row.qb_estimate_number,
+    isNewRow: true, previousFingerprint: null, newFingerprint: fp, previousAmount: null, newAmount: 5000,
+  });
+
+  const { rows: evRows } = await db.query(`SELECT * FROM estimate_revision_events WHERE qb_estimate_id = $1`, [qbEstimateId]);
+  assert.strictEqual(evRows.length, 1);
+  assert.strictEqual(evRows[0].outcome, 'pending_enrollment');
+
+  const summary = await engine.runSyncRevisionEnrollmentScan({ triggeredBy: 'test' });
+  assert.ok(summary.enrolled >= 1);
+
+  const sequence = await engine.getSequenceForLead(leadId);
+  assert.ok(sequence);
+  assert.strictEqual(sequence.status, 'active');
+  assert.strictEqual(sequence.enrollment_method, 'auto_qb_sync_revision');
+  assert.strictEqual(sequence.estimate_sent_confirmed_by, 'system:qb_sync_revision');
+  assert.strictEqual(sequence.proposal_fingerprint, fp);
+  assert.strictEqual(sequence.proposal_role, 'original_sale');
+
+  const { rows: evAfter } = await db.query(`SELECT outcome, resulting_sequence_id FROM estimate_revision_events WHERE qb_estimate_id = $1`, [qbEstimateId]);
+  assert.strictEqual(evAfter[0].outcome, 'enrolled');
+  assert.strictEqual(evAfter[0].resulting_sequence_id, sequence.id);
+});
+
+// ── #5 Routine no-op sync: identical content never records an event ──────
+test('an existing row re-synced with the IDENTICAL fingerprint is a complete no-op — no event, no error, never re-enrolled', { skip }, async () => {
+  const leadId = await makeLead({ email: `${RUN}.noop@example.com` });
+  const qbEstimateId = `QBID-noop-${RUN}`;
+  const fp = revisionDetection.computeProposalFingerprint({ TotalAmt: 2000, CustomerMemo: { value: 'Kitchen' }, Line: [] });
+  const row = await makeHandoffEstimateRow({ leadId, qbEstimateId, amount: 2000, fingerprint: fp });
+
+  await engine.recordRevisionIfQualifying({
+    leadId, handoffEstimateId: row.id, qbEstimateId, qbEstimateNumber: row.qb_estimate_number,
+    isNewRow: false, previousFingerprint: fp, newFingerprint: fp, previousAmount: 2000, newAmount: 2000,
+  });
+
+  const { rows: evRows } = await db.query(`SELECT * FROM estimate_revision_events WHERE qb_estimate_id = $1`, [qbEstimateId]);
+  assert.strictEqual(evRows.length, 0, 'an unchanged fingerprint must never create a revision event');
+
+  await engine.runSyncRevisionEnrollmentScan({ triggeredBy: 'test' });
+  assert.strictEqual(await engine.getSequenceForLead(leadId), null);
+});
+
+// ── #6 Historical import / baseline establishment ─────────────────────────
+test('an existing row getting its FIRST-EVER fingerprint (previousFingerprint null, isNewRow false) establishes a baseline and never enrolls', { skip }, async () => {
+  const leadId = await makeLead({ email: `${RUN}.baseline@example.com` });
+  const qbEstimateId = `QBID-baseline-${RUN}`;
+  // Row already existed (e.g. imported before this feature shipped) with
+  // no fingerprint on file yet — the exact "every pre-existing row has
+  // proposal_fingerprint IS NULL" shape the migration's own header
+  // describes.
+  const row = await makeHandoffEstimateRow({ leadId, qbEstimateId, amount: 3000, fingerprint: null });
+  const fp = revisionDetection.computeProposalFingerprint({ TotalAmt: 3000, CustomerMemo: {}, Line: [] });
+
+  await engine.recordRevisionIfQualifying({
+    leadId, handoffEstimateId: row.id, qbEstimateId, qbEstimateNumber: row.qb_estimate_number,
+    isNewRow: false, previousFingerprint: null, newFingerprint: fp, previousAmount: 3000, newAmount: 3000,
+  });
+
+  const { rows: evRows } = await db.query(`SELECT * FROM estimate_revision_events WHERE qb_estimate_id = $1`, [qbEstimateId]);
+  assert.strictEqual(evRows.length, 1);
+  assert.strictEqual(evRows[0].outcome, 'baseline_established');
+
+  const summary = await engine.runSyncRevisionEnrollmentScan({ triggeredBy: 'test' });
+  // The scan only ever reads outcome='pending_enrollment' — a
+  // baseline_established row is never even selected, let alone enrolled.
+  assert.strictEqual(summary.scanned, 0);
+  assert.strictEqual(await engine.getSequenceForLead(leadId), null, 'a baseline establishment must never auto-enroll');
+});
+
+// ── #3/#4/#7 Same-ID substantive revision: supersedes the prior sequence ──
+test('a genuine content change on the SAME qb_estimate_id stops the prior sequence and enrolls a brand-new one, linked via superseded_by_sequence_id', { skip }, async () => {
+  const leadId = await makeLead({ email: `${RUN}.revision@example.com` });
+  const qbEstimateId = `QBID-revised-${RUN}`;
+  const row = await makeHandoffEstimateRow({ leadId, qbEstimateId, amount: 1000 });
+  const fp1 = revisionDetection.computeProposalFingerprint({ TotalAmt: 1000, CustomerMemo: {}, Line: [] });
+
+  await engine.recordRevisionIfQualifying({
+    leadId, handoffEstimateId: row.id, qbEstimateId, qbEstimateNumber: row.qb_estimate_number,
+    isNewRow: true, previousFingerprint: null, newFingerprint: fp1, previousAmount: null, newAmount: 1000,
+  });
+  await engine.runSyncRevisionEnrollmentScan({ triggeredBy: 'test' });
+  const seq1 = await engine.getSequenceForLead(leadId);
+  assert.strictEqual(seq1.status, 'active');
+
+  // A real price/scope revision — same estimate, different content.
+  await db.query(`UPDATE handoff_estimates SET proposal_fingerprint = $2, estimate_amount = $3 WHERE id = $1`, [row.id, fp1, 1000]);
+  const fp2 = revisionDetection.computeProposalFingerprint({ TotalAmt: 1800, CustomerMemo: {}, Line: [] });
+  await engine.recordRevisionIfQualifying({
+    leadId, handoffEstimateId: row.id, qbEstimateId, qbEstimateNumber: row.qb_estimate_number,
+    isNewRow: false, previousFingerprint: fp1, newFingerprint: fp2, previousAmount: 1000, newAmount: 1800,
+  });
+  const summary2 = await engine.runSyncRevisionEnrollmentScan({ triggeredBy: 'test' });
+  assert.ok(summary2.enrolled >= 1);
+
+  const { rows: seq1Rows } = await db.query('SELECT * FROM estimate_followup_sequences WHERE id = $1', [seq1.id]);
+  assert.strictEqual(seq1Rows[0].status, 'stopped');
+  assert.strictEqual(seq1Rows[0].stopped_reason, 'superseded_by_revision');
+
+  const seq2 = await engine.getSequenceForLead(leadId); // most recent by created_at
+  assert.notStrictEqual(seq2.id, seq1.id);
+  assert.strictEqual(seq2.status, 'active');
+  assert.strictEqual(seq2.proposal_fingerprint, fp2);
+  assert.strictEqual(seq1Rows[0].superseded_by_sequence_id, seq2.id, 'the OLD sequence must durably point at its replacement');
+
+  // Never two live sequences for the same estimate at once.
+  const { rows: liveCount } = await db.query(
+    `SELECT COUNT(*)::int AS n FROM estimate_followup_sequences WHERE qb_estimate_id = $1 AND status IN ('active','paused')`, [qbEstimateId]
+  );
+  assert.strictEqual(liveCount[0].n, 1);
+});
+
+// ── #2/#14 New proposal for an existing lead / independent proposals ─────
+test('two genuinely different qb_estimate_ids for the same lead both enroll their own independent active sequence', { skip }, async () => {
+  const leadId = await makeLead({ email: `${RUN}.independent@example.com` });
+  const row1 = await makeHandoffEstimateRow({ leadId, qbEstimateId: `QBID-ind1-${RUN}`, amount: 1000 });
+  const row2 = await makeHandoffEstimateRow({ leadId, qbEstimateId: `QBID-ind2-${RUN}`, amount: 2000 });
+  const fp1 = revisionDetection.computeProposalFingerprint({ TotalAmt: 1000, CustomerMemo: {}, Line: [] });
+  const fp2 = revisionDetection.computeProposalFingerprint({ TotalAmt: 2000, CustomerMemo: {}, Line: [] });
+
+  await engine.recordRevisionIfQualifying({ leadId, handoffEstimateId: row1.id, qbEstimateId: row1.qb_estimate_id, qbEstimateNumber: row1.qb_estimate_number, isNewRow: true, previousFingerprint: null, newFingerprint: fp1, previousAmount: null, newAmount: 1000 });
+  await engine.recordRevisionIfQualifying({ leadId, handoffEstimateId: row2.id, qbEstimateId: row2.qb_estimate_id, qbEstimateNumber: row2.qb_estimate_number, isNewRow: true, previousFingerprint: null, newFingerprint: fp2, previousAmount: null, newAmount: 2000 });
+
+  const summary = await engine.runSyncRevisionEnrollmentScan({ triggeredBy: 'test' });
+  assert.strictEqual(summary.enrolled, 2);
+  assert.strictEqual(await countSequencesForLead(leadId), 2);
+
+  const { rows } = await db.query(`SELECT status FROM estimate_followup_sequences WHERE lead_id = $1`, [leadId]);
+  assert.ok(rows.every((r) => r.status === 'active'));
+});
+
+// ── #9 Duplicate/concurrent sync events never double-enroll ───────────────
+test('the SAME (qb_estimate_id, fingerprint) pair recorded twice (a duplicate/concurrent sync) is idempotent — one event, one enrollment', { skip }, async () => {
+  const leadId = await makeLead({ email: `${RUN}.dupe@example.com` });
+  const qbEstimateId = `QBID-dupe-${RUN}`;
+  const row = await makeHandoffEstimateRow({ leadId, qbEstimateId, amount: 4000 });
+  const fp = revisionDetection.computeProposalFingerprint({ TotalAmt: 4000, CustomerMemo: {}, Line: [] });
+
+  const args = { leadId, handoffEstimateId: row.id, qbEstimateId, qbEstimateNumber: row.qb_estimate_number, isNewRow: true, previousFingerprint: null, newFingerprint: fp, previousAmount: null, newAmount: 4000 };
+  await Promise.all([engine.recordRevisionIfQualifying(args), engine.recordRevisionIfQualifying(args), engine.recordRevisionIfQualifying(args)]);
+
+  const { rows: evRows } = await db.query(`SELECT * FROM estimate_revision_events WHERE qb_estimate_id = $1`, [qbEstimateId]);
+  assert.strictEqual(evRows.length, 1, 'ON CONFLICT (qb_estimate_id, new_fingerprint) DO NOTHING — never a duplicate event row');
+
+  await engine.runSyncRevisionEnrollmentScan({ triggeredBy: 'test' });
+  assert.strictEqual(await countSequencesForLead(leadId), 1);
+});
+
+// ── #13 Sold customer change order: independent additional_work sequence ──
+test('a lead already Sold gets its own additional_work sequence for a NEW estimate synced after the sale', { skip }, async () => {
+  const leadId = await makeLead({ email: `${RUN}.soldchangeorder@example.com`, status: 'Sold' });
+  const qbEstimateId = `QBID-changeorder-${RUN}`;
+  const row = await makeHandoffEstimateRow({ leadId, qbEstimateId, amount: 6000 });
+  const fp = revisionDetection.computeProposalFingerprint({ TotalAmt: 6000, CustomerMemo: { value: 'Change order — add deck' }, Line: [] });
+
+  await engine.recordRevisionIfQualifying({
+    leadId, handoffEstimateId: row.id, qbEstimateId, qbEstimateNumber: row.qb_estimate_number,
+    isNewRow: true, previousFingerprint: null, newFingerprint: fp, previousAmount: null, newAmount: 6000,
+  });
+  const summary = await engine.runSyncRevisionEnrollmentScan({ triggeredBy: 'test' });
+  assert.ok(summary.enrolled >= 1);
+
+  const sequence = await engine.getSequenceForLead(leadId);
+  assert.strictEqual(sequence.status, 'active');
+  assert.strictEqual(sequence.proposal_role, 'additional_work');
+
+  // Confirm the lead's own status is untouched by this (Sold stays Sold —
+  // never reopened/changed by an additional-work enrollment).
+  const { rows: leadRows } = await db.query('SELECT status FROM leads WHERE id = $1', [leadId]);
+  assert.strictEqual(leadRows[0].status, 'Sold');
+});
+
+// ── Cutoff interaction: anchored to detected_at, not "now" ────────────────
+test('a pending_enrollment event detected BEFORE the approved cutoff stays excluded even once the scan runs well after the cutoff was approved', { skip }, async () => {
+  const leadId = await makeLead({ email: `${RUN}.beforecutoff@example.com` });
+  const qbEstimateId = `QBID-beforecutoff-${RUN}`;
+  const row = await makeHandoffEstimateRow({ leadId, qbEstimateId, amount: 1500 });
+  const fp = revisionDetection.computeProposalFingerprint({ TotalAmt: 1500, CustomerMemo: {}, Line: [] });
+
+  // Record the event with a detected_at 10 days in the past — simulating
+  // an event that accumulated DURING a pre-approval baseline window.
+  await db.query(
+    `INSERT INTO estimate_revision_events (lead_id, handoff_estimate_id, qb_estimate_id, qb_estimate_number, previous_fingerprint, new_fingerprint, previous_amount, new_amount, outcome, detected_at)
+     VALUES ($1,$2,$3,$4,NULL,$5,NULL,$6,'pending_enrollment', NOW() - INTERVAL '10 days')`,
+    [leadId, row.id, qbEstimateId, row.qb_estimate_number, fp, 1500]
+  );
+
+  // Approve a cutoff dated only 2 days ago — the event's own detected_at
+  // (10 days ago) is BEFORE that cutoff.
+  await activationCutoff.setActivationCutoff({ cutoffAt: new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString(), maxAgeDays: 36500, setBy: 'test-setup@example.com' });
+  try {
+    const summary = await engine.runSyncRevisionEnrollmentScan({ triggeredBy: 'test' });
+    assert.ok(summary.historicalExcluded >= 1);
+    assert.ok(summary.historicalExclusionReasons.before_activation_cutoff >= 1);
+    assert.strictEqual(await engine.getSequenceForLead(leadId), null, 'never a catch-up flood for an event that predates the approved cutoff');
+
+    const { rows: evRows } = await db.query(`SELECT outcome FROM estimate_revision_events WHERE qb_estimate_id = $1`, [qbEstimateId]);
+    assert.strictEqual(evRows[0].outcome, 'pending_enrollment', 'left retryable, never marked blocked — a FUTURE, earlier-dated cutoff could still include it');
+  } finally {
+    await activationCutoff.setActivationCutoff({ cutoffAt: '2020-01-01T00:00:00Z', maxAgeDays: 36500, setBy: 'test-setup@example.com' });
+    // This event is DELIBERATELY left 'pending_enrollment' by design (the
+    // whole point of the assertion above) — but once the cutoff above is
+    // restored to the permissive default for every OTHER test in this
+    // file, a later test's own call to runSyncRevisionEnrollmentScan()
+    // would otherwise pick this stale, 10-day-old event back up and
+    // enroll it, polluting that test's own due-step expectations. Resolve
+    // it here so it can never leak into another test's scan call.
+    await db.query(`DELETE FROM estimate_revision_events WHERE qb_estimate_id = $1`, [qbEstimateId]);
+  }
+});
+
+test('no activation cutoff configured at all: every pending_enrollment event is excluded, never enrolled', { skip }, async () => {
+  await db.query(`DELETE FROM app_settings WHERE key = 'estimate_followup_activation_cutoff'`);
+  try {
+    const leadId = await makeLead({ email: `${RUN}.nocutoff@example.com` });
+    const qbEstimateId = `QBID-nocutoff-${RUN}`;
+    const row = await makeHandoffEstimateRow({ leadId, qbEstimateId, amount: 900 });
+    const fp = revisionDetection.computeProposalFingerprint({ TotalAmt: 900, CustomerMemo: {}, Line: [] });
+    await engine.recordRevisionIfQualifying({
+      leadId, handoffEstimateId: row.id, qbEstimateId, qbEstimateNumber: row.qb_estimate_number,
+      isNewRow: true, previousFingerprint: null, newFingerprint: fp, previousAmount: null, newAmount: 900,
+    });
+    const summary = await engine.runSyncRevisionEnrollmentScan({ triggeredBy: 'test' });
+    assert.ok(summary.historicalExclusionReasons.activation_cutoff_not_configured >= 1);
+    assert.strictEqual(await engine.getSequenceForLead(leadId), null);
+    // Left 'pending_enrollment' by design — resolved here (not left for a
+    // later test's own scan call to pick up) for the same test-isolation
+    // reason as the "before the approved cutoff" test above.
+    await db.query(`DELETE FROM estimate_revision_events WHERE qb_estimate_id = $1`, [qbEstimateId]);
+  } finally {
+    await activationCutoff.setActivationCutoff({ cutoffAt: '2020-01-01T00:00:00Z', maxAgeDays: 36500, setBy: 'test-setup@example.com' });
+  }
+});
+
+// ── §8 Change-order template set: structural safety + real content works ──
+test('an additional_work sequence is given co_day* step keys, never sends with no active co_day1 template on file (retries then fails terminally), and sends correctly once real content is saved', { skip }, async () => {
+  const templates = require(path.join(ROOT, 'lib/estimateFollowupTemplates'));
+  const leadId = await makeLead({ email: `${RUN}.cotemplate@example.com`, status: 'Sold' });
+  const qbEstimateId = `QBID-cotemplate-${RUN}`;
+  const row = await makeHandoffEstimateRow({ leadId, qbEstimateId, amount: 1200 });
+  const fp = revisionDetection.computeProposalFingerprint({ TotalAmt: 1200, CustomerMemo: {}, Line: [] });
+
+  await engine.recordRevisionIfQualifying({
+    leadId, handoffEstimateId: row.id, qbEstimateId, qbEstimateNumber: row.qb_estimate_number,
+    isNewRow: true, previousFingerprint: null, newFingerprint: fp, previousAmount: null, newAmount: 1200,
+  });
+  await engine.runSyncRevisionEnrollmentScan({ triggeredBy: 'test' });
+  const sequence = await engine.getSequenceForLead(leadId);
+  assert.strictEqual(sequence.proposal_role, 'additional_work');
+
+  const steps = (await engine.getStepsForSequence(sequence.id)).sort((a, b) => a.step_number - b.step_number);
+  assert.deepStrictEqual(steps.map((s) => s.template_key), ['co_day1', 'co_day3', 'co_day5', 'co_day8', 'co_day11', 'co_day14']);
+
+  // Make step 1 due now, then process — co_day1 has no active template yet.
+  const leadEmail = `${RUN}.cotemplate@example.com`;
+  await db.query(`UPDATE estimate_followup_steps SET due_at = NOW() - INTERVAL '1 hour' WHERE id = $1`, [steps[0].id]);
+  sentEmails.length = 0;
+  for (let i = 0; i < 5; i++) {
+    await engine.processEstimateFollowups({ dryRun: false, triggeredBy: 'test' });
+  }
+  // A real, internal staff FAILURE-ALERT email (lib/estimateFollowupAlerts.js,
+  // to the staff SYSTEM_FAILURE recipients) is expected and correct once the
+  // step fails terminally — this assertion checks specifically that the
+  // CUSTOMER was never sent any placeholder/draft content, which is the
+  // actual safety property this test exists to prove.
+  assert.ok(!sentEmails.some((m) => (Array.isArray(m.to) ? m.to : [m.to]).includes(leadEmail)), 'never sends placeholder/draft content to the customer for an unapproved template');
+  const { rows: afterRetries } = await db.query('SELECT status, attempts FROM estimate_followup_steps WHERE id = $1', [steps[0].id]);
+  assert.strictEqual(afterRetries[0].status, 'failed', 'exhausts MAX_STEP_ATTEMPTS and fails terminally, never sends anything in the meantime');
+  assert.ok(afterRetries[0].attempts >= 5);
+
+  // Now the owner approves real content via the SAME saveTemplateVersion
+  // mechanism the original 6 templates already use.
+  await templates.saveTemplateVersion({ templateKey: 'co_day1', subject: 'Approved change order follow-up', bodyHtml: '<p>Hi {{first_name}}, approved content from {{sales_rep_name}}.</p>', createdBy: 'owner@example.com' });
+  await db.query(`UPDATE estimate_followup_steps SET status='pending', attempts=0, last_error=NULL WHERE id = $1`, [steps[0].id]);
+  sentEmails.length = 0;
+  const summary = await engine.processEstimateFollowups({ dryRun: false, triggeredBy: 'test' });
+  assert.strictEqual(summary.sent, 1);
+  const customerSends = sentEmails.filter((m) => (Array.isArray(m.to) ? m.to : [m.to]).includes(leadEmail));
+  assert.strictEqual(customerSends.length, 1);
+  assert.ok(customerSends[0].subject.includes('Approved change order follow-up'));
+});
+
+// ── recordRevisionIfQualifying: no leadId means no event at all ──────────
+test('recordRevisionIfQualifying is a complete no-op when there is no matched lead yet', { skip }, async () => {
+  const before = await countPendingEvents();
+  await engine.recordRevisionIfQualifying({
+    leadId: null, handoffEstimateId: null, qbEstimateId: `QBID-unmatched-${RUN}`, qbEstimateNumber: 'EST-X',
+    isNewRow: true, previousFingerprint: null, newFingerprint: 'deadbeef', previousAmount: null, newAmount: 100,
+  });
+  assert.strictEqual(await countPendingEvents(), before);
+});
+
+// ── §11 Dry-Run Report surfaces the new fields, never labels a sync as a
+// verified email delivery ───────────────────────────────────────────────
+test('getDryRunEligibilityReport surfaces proposal_type, revision identifier, baseline status, and pending_sync_enrollment state — never labeling a sync as verified email delivery', { skip }, async () => {
+  const leadId = await makeLead({ email: `${RUN}.report@example.com`, status: 'Sold' });
+  const qbEstimateId = `QBID-report-${RUN}`;
+  const row = await makeHandoffEstimateRow({ leadId, qbEstimateId, amount: 2500, fingerprint: null });
+
+  // Not yet baselined — proposal_fingerprint is still NULL on the row.
+  const reportBefore = await engine.getDryRunEligibilityReport();
+  const rowBefore = reportBefore.leads.find((l) => l.estimate_id === row.id);
+  assert.ok(rowBefore);
+  assert.strictEqual(rowBefore.has_baseline, false);
+  assert.strictEqual(rowBefore.current_revision_identifier, null);
+  assert.strictEqual(rowBefore.proposal_type, 'additional_work', 'Sold lead -> additional_work preview, even before enrollment');
+  assert.ok(reportBefore.pending_estimates_without_baseline >= 1);
+
+  // Sync establishes the baseline, then a genuine revision records a
+  // pending_enrollment event — the report must now show
+  // pending_sync_enrollment with a real qualifying_sync_timestamp.
+  const fp1 = revisionDetection.computeProposalFingerprint({ TotalAmt: 2500, CustomerMemo: {}, Line: [] });
+  await db.query(`UPDATE handoff_estimates SET proposal_fingerprint = $2 WHERE id = $1`, [row.id, fp1]);
+  await engine.recordRevisionIfQualifying({
+    leadId, handoffEstimateId: row.id, qbEstimateId, qbEstimateNumber: row.qb_estimate_number,
+    isNewRow: false, previousFingerprint: null, newFingerprint: fp1, previousAmount: 2500, newAmount: 2500,
+  });
+  // That first fingerprint write was itself the baseline-establishment
+  // event (previousFingerprint null) — never enrolled, never reported as
+  // pending. A SECOND, genuine content change is what actually qualifies.
+  const fp2 = revisionDetection.computeProposalFingerprint({ TotalAmt: 3200, CustomerMemo: {}, Line: [] });
+  await engine.recordRevisionIfQualifying({
+    leadId, handoffEstimateId: row.id, qbEstimateId, qbEstimateNumber: row.qb_estimate_number,
+    isNewRow: false, previousFingerprint: fp1, newFingerprint: fp2, previousAmount: 2500, newAmount: 3200,
+  });
+  await db.query(`UPDATE handoff_estimates SET proposal_fingerprint = $2 WHERE id = $1`, [row.id, fp2]);
+
+  const reportMid = await engine.getDryRunEligibilityReport();
+  const rowMid = reportMid.leads.find((l) => l.estimate_id === row.id);
+  assert.strictEqual(rowMid.state, 'pending_sync_enrollment');
+  assert.ok(rowMid.qualifying_sync_timestamp);
+  assert.strictEqual(rowMid.has_baseline, true);
+  assert.strictEqual(rowMid.current_revision_identifier, fp2.slice(0, 12));
+
+  // Never, anywhere in this report row, a field claiming verified email
+  // delivery for a sync-triggered event.
+  assert.strictEqual(JSON.stringify(rowMid).includes('verified_sent_at'), false);
+
+  // Once enrolled, the report shows the full enrollment detail.
+  await engine.runSyncRevisionEnrollmentScan({ triggeredBy: 'test' });
+  const reportAfter = await engine.getDryRunEligibilityReport();
+  const rowAfter = reportAfter.leads.find((l) => l.estimate_id === row.id);
+  assert.strictEqual(rowAfter.state, 'already_enrolled');
+  assert.strictEqual(rowAfter.enrollment_method, 'auto_qb_sync_revision');
+  assert.strictEqual(rowAfter.proposal_role, 'additional_work');
+  assert.ok(rowAfter.qualifying_sync_timestamp);
+});

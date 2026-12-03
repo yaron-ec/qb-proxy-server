@@ -19,10 +19,13 @@ const STATUS_LABEL = { active: "Active", paused: "Paused", completed: "Completed
 
 const DRY_RUN_STATE_LABEL = {
   eligible_awaiting_sent_confirmation: "Eligible — awaiting sent confirmation",
+  pending_sync_enrollment: "Pending — qualifying sync detected",
   not_eligible: "Not eligible",
   already_enrolled: "Already enrolled",
   historical_excluded_requires_manual_enrollment: "Historical — requires manual enrollment",
 };
+
+const PROPOSAL_TYPE_LABEL = { original_sale: "Original Sale", additional_work: "Change Order / Additional Work" };
 
 function fmtDate(v) {
   if (!v) return "—";
@@ -234,6 +237,13 @@ function DryRunReportTab({ isAdminOrManager, isAdmin }) {
             {" "}across <strong className="text-slate-700">{report.total ?? report.leads.length}</strong> individual estimate{(report.total ?? report.leads.length) === 1 ? "" : "s"}
             {rows.length !== report.leads.length && <> &middot; showing {rows.length} of {report.leads.length}</>}
           </div>
+          {report.pending_estimates_without_baseline > 0 && (
+            <div className="mb-3 p-2 bg-amber-50 border border-amber-200 rounded text-xs text-amber-800">
+              <strong>{report.pending_estimates_without_baseline}</strong> Pending estimate{report.pending_estimates_without_baseline === 1 ? "" : "s"} still
+              {" "}have no content-revision baseline on file yet — the automatic sync-based trigger only starts recognizing a NEW or REVISED proposal once a
+              {" "}baseline exists for it. Let at least one full sync cycle complete before approving an activation cutoff.
+            </div>
+          )}
           <div className="bg-white border border-slate-200 rounded-lg overflow-hidden max-h-[600px] overflow-y-auto">
             <table className="w-full text-xs">
               <thead className="bg-slate-50 text-slate-500 sticky top-0">
@@ -241,9 +251,10 @@ function DryRunReportTab({ isAdminOrManager, isAdmin }) {
                   <th className="text-left px-3 py-2 font-semibold">Customer</th>
                   <th className="text-left px-3 py-2 font-semibold">Sales Rep</th>
                   <th className="text-left px-3 py-2 font-semibold">Lead Status</th>
+                  <th className="text-left px-3 py-2 font-semibold">Proposal Type</th>
                   <th className="text-left px-3 py-2 font-semibold">Estimate #</th>
                   <th className="text-left px-3 py-2 font-semibold">Estimate Date</th>
-                  <th className="text-left px-3 py-2 font-semibold">Verified Sent</th>
+                  <th className="text-left px-3 py-2 font-semibold">Qualifying Sync</th>
                   <th className="text-left px-3 py-2 font-semibold">Eligibility</th>
                   <th className="text-left px-3 py-2 font-semibold">Reasons</th>
                   <th className="text-left px-3 py-2 font-semibold">Next Follow-Up</th>
@@ -251,7 +262,15 @@ function DryRunReportTab({ isAdminOrManager, isAdmin }) {
               </thead>
               <tbody>
                 {rows.map((l) => {
-                  const verifiedSent = l.verified_sent_at || l.qb_email_delivery_time || null;
+                  // Deliberately NEVER "verified sent" — the new sync-based
+                  // trigger's own timestamp is a SYNC EVENT, not proof of
+                  // email delivery (see this page's own disclaimer above
+                  // the table). The old qb_email_delivery_time, when
+                  // present, genuinely is QuickBooks-confirmed-sent
+                  // evidence from the separate, superseded trigger —
+                  // labeled identically here since both answer the same
+                  // "when did this qualify" question for this row.
+                  const qualifyingSync = l.qualifying_sync_timestamp || l.qb_email_delivery_time || null;
                   return (
                     <tr key={`${l.lead_id}-${l.estimate_id}`} className="border-t border-slate-100">
                       <td className="px-3 py-2">
@@ -261,15 +280,16 @@ function DryRunReportTab({ isAdminOrManager, isAdmin }) {
                       </td>
                       <td className="px-3 py-2 text-slate-500">{l.assigned_rep || "—"}</td>
                       <td className="px-3 py-2 text-slate-500">{l.lead_status || "—"}</td>
+                      <td className="px-3 py-2 text-slate-500">{PROPOSAL_TYPE_LABEL[l.proposal_role || l.proposal_type] || "—"}</td>
                       <td className="px-3 py-2">{l.qb_estimate_number || "—"}</td>
                       <td className="px-3 py-2 text-slate-500">{fmtDate(l.estimate_date)}</td>
                       <td className="px-3 py-2 text-slate-500">
-                        {verifiedSent ? fmtDateTime(verifiedSent) : <span className="text-slate-400">Not yet confirmed</span>}
+                        {qualifyingSync ? fmtDateTime(qualifyingSync) : <span className="text-slate-400">Not yet detected</span>}
                       </td>
                       <td className="px-3 py-2">
                         <span className={
                           l.state === "already_enrolled" ? "text-emerald-700 font-semibold"
-                            : l.state === "eligible_awaiting_sent_confirmation" ? "text-blue-700 font-semibold"
+                            : (l.state === "eligible_awaiting_sent_confirmation" || l.state === "pending_sync_enrollment") ? "text-blue-700 font-semibold"
                               : l.state === "historical_excluded_requires_manual_enrollment" ? "text-amber-700 font-semibold"
                                 : "text-slate-500"
                         }>
@@ -294,7 +314,7 @@ function DryRunReportTab({ isAdminOrManager, isAdmin }) {
                   );
                 })}
                 {rows.length === 0 && (
-                  <tr><td colSpan={9} className="px-3 py-6 text-center text-slate-400">No estimates match this filter.</td></tr>
+                  <tr><td colSpan={10} className="px-3 py-6 text-center text-slate-400">No estimates match this filter.</td></tr>
                 )}
               </tbody>
             </table>

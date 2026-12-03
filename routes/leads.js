@@ -729,7 +729,14 @@ router.put('/by-external/:externalRef', requireAuth, async (req, res) => {
       // blocking like the contacts sync below — a failure here must never
       // roll back or fail this request.
       try {
-        await require('../lib/estimateFollowupEngine').stopActiveSequencesForLead(fullRow.id, `lead_status_${fullRow.status}`);
+        await require('../lib/estimateFollowupEngine').stopActiveSequencesForLead(
+          fullRow.id, `lead_status_${fullRow.status}`,
+          // Sold stops only the ORIGINAL sales proposal's follow-up — an
+          // independent 'additional_work' proposal (change order/addendum
+          // issued after the sale) keeps running. Lost/DNQ/Cancelled stop
+          // every proposal regardless of role (onlyRole omitted below).
+          enteringSold ? { onlyRole: 'original_sale' } : {}
+        );
       } catch (e) { console.warn('[leads] estimate follow-up stop-on-status-change failed (non-fatal):', e.message); }
     }
     if (enteringSold) {
@@ -1858,7 +1865,14 @@ router.put('/:id', requireAuth, async (req, res) => {
       // comment on PUT /by-external/:externalRef's own copy of this step.
       // Fires for Sold too, independent of the terminal-lost block above.
       try {
-        await require('../lib/estimateFollowupEngine').stopActiveSequencesForLead(fullRow.id, `lead_status_${fullRow.status}`);
+        await require('../lib/estimateFollowupEngine').stopActiveSequencesForLead(
+          fullRow.id, `lead_status_${fullRow.status}`,
+          // Sold stops only the ORIGINAL sales proposal's follow-up — an
+          // independent 'additional_work' proposal (change order/addendum
+          // issued after the sale) keeps running. Lost/DNQ/Cancelled stop
+          // every proposal regardless of role (onlyRole omitted below).
+          enteringSold ? { onlyRole: 'original_sale' } : {}
+        );
       } catch (e) { console.warn('[leads] estimate follow-up stop-on-status-change failed (non-fatal):', e.message); }
     }
     if (enteringSold) {

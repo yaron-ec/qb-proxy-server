@@ -29,6 +29,15 @@ const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 // QB estimate sync (replaces Base44 scheduled syncEstimatesFromQBDirect)
 const qbMatch = require('./lib/qbMatch');
 const rda = require('./lib/railwayDataAccess'); // Railway Postgres CRUD (replaces b44)
+// December 2026 "Fully Automatic Estimate and Change Order Follow-Up"
+// business directive — the content-fingerprint revision detector (pure,
+// no DB/network, safe at top-level require). The engine's revision-event
+// recorder (lib/estimateFollowupEngine.js) is required lazily inside
+// runQbEstimateSyncInner instead, to avoid widening this file's already-
+// large top-level require surface with that module's own larger
+// dependency chain (db/client, email service, activation-cutoff, etc.)
+// for a narrowly-scoped feature.
+const estimateRevisionDetection = require('./lib/estimateRevisionDetection');
 const tokenStore = require('./lib/qbTokenStore'); // credential lifecycle metadata for /health
 const saleDb = require('./db/client'); // Railway Postgres pool (for sale-scoped invoice ownership)
 const saleMap = require('./lib/qbInvoiceSaleMap'); // qb_invoice_sale_map + qb_invoices_cache helpers
@@ -2373,6 +2382,15 @@ async function runQbEstimateSyncInner() {
         ? existingRows.slice().sort((a, b) => new Date(b.created_at) - new Date(a.created_at))[0]
         : null;
 
+      // December 2026 "Fully Automatic Estimate and Change Order Follow-Up"
+      // business directive — the new, approved automatic-enrollment trigger
+      // is a qualifying NEW or SUBSTANTIVELY REVISED proposal, detected via
+      // a content fingerprint (amount + line items + customer memo), never
+      // raw QuickBooks sync/modification timestamps alone. Zero new
+      // QuickBooks API calls — every field this needs is already present on
+      // `qbEst` from the `SELECT * FROM Estimate` this sync already issues.
+      const revisionEvidence = estimateRevisionDetection.extractRevisionEvidence(qbEst);
+
       const sharedBase = {
         qb_estimate_id: qbId,
         qb_estimate_number: qbNumber,
@@ -2385,20 +2403,56 @@ async function runQbEstimateSyncInner() {
         last_synced_at: new Date().toISOString(),
         sync_source: 'QuickBooks',
         qb_app_url: qbAppUrl,
-        // Persisted verbatim for the estimate follow-up sequence's
-        // automatic-enrollment path (lib/estimateFollowupEngine.js#runAutoEnrollmentScan)
-        // — zero new QuickBooks API calls, since `qbEst` already comes from
-        // the `SELECT * FROM Estimate` this sync already issues. Never used
-        // to derive/overwrite estimate_status above — see
-        // lib/estimateSentDetection.js's header for the pre-existing,
+        // Retained for the (now-superseded, never-deleted) EmailStatus-based
+        // scan — lib/estimateFollowupEngine.js#runAutoEnrollmentScan — and
+        // for display. Never used to derive/overwrite estimate_status above
+        // — see lib/estimateSentDetection.js's header for the pre-existing,
         // deliberately-untouched EmailStatus/TxnStatus conflation this
         // module does NOT fix.
         qb_email_status: qbEst.EmailStatus || null,
         qb_email_delivery_time: qbEst.DeliveryInfo?.DeliveryTime || null,
+        // The NEW trigger's own raw evidence — qb_sync_token/
+        // qb_last_updated_time are corroborating/diagnostic only, never the
+        // sole signal; proposal_fingerprint is the actual, reliable
+        // substantive-revision signal (lib/estimateRevisionDetection.js).
+        qb_sync_token: revisionEvidence.qbSyncToken,
+        qb_last_updated_time: revisionEvidence.qbLastUpdatedTime,
+        proposal_fingerprint: revisionEvidence.fingerprint,
+        proposal_fingerprint_computed_at: new Date().toISOString(),
       };
 
+      // A genuine content-fingerprint change ALWAYS forces this row to be
+      // written, regardless of what QuickBooks' own LastUpdatedTime says —
+      // the explicit requirement is to never rely on a raw timestamp alone
+      // to decide "is this new/changed." A row with no existing counterpart
+      // is, by definition, newer.
       const qbUpdatedAt = qbEst.MetaData?.LastUpdatedTime;
-      const isNewer = !existing?.last_synced_at || !qbUpdatedAt || new Date(qbUpdatedAt) > new Date(existing.last_synced_at);
+      const fingerprintChanged = !existing || existing.proposal_fingerprint !== revisionEvidence.fingerprint;
+      const isNewer = fingerprintChanged || !existing?.last_synced_at || !qbUpdatedAt || new Date(qbUpdatedAt) > new Date(existing.last_synced_at);
+      // Fires the new, approved automatic-enrollment trigger (lib/
+      // estimateFollowupEngine.js#recordRevisionIfQualifying) for a
+      // qualifying new/revised proposal, once the final lead_id and
+      // handoff_estimates row id for THIS estimate are known. Internally a
+      // complete no-op when the fingerprint is unchanged, when there is no
+      // leadId yet (unmatched), or on its own write failure — the sync loop
+      // itself must never fail or be slowed by this.
+      const recordRevision = async (leadId, handoffEstimateId) => {
+        try {
+          await require('./lib/estimateFollowupEngine').recordRevisionIfQualifying({
+            leadId,
+            handoffEstimateId,
+            qbEstimateId: qbId,
+            qbEstimateNumber: qbNumber,
+            isNewRow: !existing,
+            previousFingerprint: existing ? existing.proposal_fingerprint : null,
+            newFingerprint: revisionEvidence.fingerprint,
+            previousAmount: existing ? existing.estimate_amount : null,
+            newAmount: totalAmt,
+          });
+        } catch (e) {
+          console.warn(`[qb-sync] recordRevisionIfQualifying failed for estimate ${qbId} (non-blocking):`, e.message);
+        }
+      };
 
       // A human already confirmed this estimate's lead via
       // UnmatchedEstimatesPanel.jsx ("Save & Link") — never let automatic
@@ -2406,7 +2460,10 @@ async function runQbEstimateSyncInner() {
       // status) silently move it to a different lead or relabel it back to
       // 'qb_direct'. Only the non-matching business fields (amount/status/
       // date/etc.) are refreshed; lead_id/match_status/match_method are left
-      // exactly as the human set them.
+      // exactly as the human set them. A manually-matched lead's estimate
+      // can still qualify for automatic follow-up on a genuine revision —
+      // the human-confirmed LEAD doesn't change, only whether THIS content
+      // is new/changed.
       if (isManuallyMatched(existing)) {
         if (!isNewer) {
           stats.unchanged++;
@@ -2414,6 +2471,7 @@ async function runQbEstimateSyncInner() {
           await rda.update('HandoffEstimate', existing.id, { ...sharedBase });
           stats.manual_preserved++;
         }
+        await recordRevision(existing.lead_id, existing.id);
         continue;
       }
 
@@ -2422,6 +2480,7 @@ async function runQbEstimateSyncInner() {
       if (matchedLead) {
         stats.matched++;
         const matchedFields = { ...sharedBase, lead_id: matchedLead.id, match_status: 'matched', match_method: 'qb_direct' };
+        let handoffEstimateIdForRevision = existing ? existing.id : null;
 
         if (existing) {
           if (!isNewer) {
@@ -2432,7 +2491,8 @@ async function runQbEstimateSyncInner() {
             stats.updated++;
           }
         } else {
-          await rda.create('HandoffEstimate', { ...matchedFields, pdf_status: 'pending', pdf_retry_count: 0, source: 'QB Direct Sync' });
+          const createdRow = await rda.create('HandoffEstimate', { ...matchedFields, pdf_status: 'pending', pdf_retry_count: 0, source: 'QB Direct Sync' });
+          handoffEstimateIdForRevision = createdRow ? createdRow.id : null;
           stats.imported++;
           leads.push(matchedLead);
           const amtStr = totalAmt > 0 ? ` — $${Number(totalAmt).toLocaleString('en-US', { minimumFractionDigits: 0 })}` : '';
@@ -2471,8 +2531,11 @@ async function runQbEstimateSyncInner() {
           await rda.update('Lead', matchedLead.id, leadUpdate).catch(() => {});
         }
 
+        await recordRevision(matchedLead.id, handoffEstimateIdForRevision);
+
       } else {
         stats.unmatched++;
+        let handoffEstimateIdForRevision = existing ? existing.id : null;
         if (existing) {
           if (!isNewer) {
             stats.unchanged++;
@@ -2481,9 +2544,13 @@ async function runQbEstimateSyncInner() {
             stats.updated++;
           }
         } else {
-          await rda.create('HandoffEstimate', { ...sharedBase, match_status: 'unmatched', match_method: 'none', pdf_status: 'pending', pdf_retry_count: 0, source: 'QB Direct Sync - Unmatched' });
+          const createdRow = await rda.create('HandoffEstimate', { ...sharedBase, match_status: 'unmatched', match_method: 'none', pdf_status: 'pending', pdf_retry_count: 0, source: 'QB Direct Sync - Unmatched' });
+          handoffEstimateIdForRevision = createdRow ? createdRow.id : null;
           stats.imported++;
         }
+        // No matched lead yet — recordRevision no-ops on a null leadId
+        // (existing.lead_id, for an already-unmatched row, is always null).
+        await recordRevision(existing ? existing.lead_id : null, handoffEstimateIdForRevision);
       }
 
     } catch (e) {

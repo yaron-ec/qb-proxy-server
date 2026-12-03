@@ -82,8 +82,14 @@ function StepRow({ step }) {
 const ENROLLMENT_METHOD_LABEL = {
   manual_enroll: "Manual",
   confirm_sent: "Confirm Sent",
-  auto_qb_email_status: "Automatic (QuickBooks)",
+  auto_qb_email_status: "Automatic (QuickBooks EmailStatus)",
   auto_post_appointment_sync: "Automatic (Post-Appointment Sync)",
+  auto_qb_sync_revision: "Automatic (QuickBooks Sync)",
+};
+
+const PROPOSAL_ROLE_LABEL = {
+  original_sale: "Original Sale",
+  additional_work: "Change Order / Additional Work",
 };
 
 const SYNC_RESULT_LABEL = {
@@ -419,8 +425,12 @@ export default function EstimateFollowUpPanel({ lead, currentUser }) {
               <div><span className="text-slate-400">QuickBooks estimate:</span> {data.sequence.qbEstimateId || "—"}</div>
               <div><span className="text-slate-400">Recipient:</span> {data.sequence.recipientEmail}</div>
               <div><span className="text-slate-400">Sent as:</span> {data.sequence.salesRepName || "(no rep assigned)"}</div>
+              <div><span className="text-slate-400">Proposal type:</span> {PROPOSAL_ROLE_LABEL[data.sequence.proposalRole] || data.sequence.proposalRole}</div>
               <div><span className="text-slate-400">Enrollment:</span> {ENROLLMENT_METHOD_LABEL[data.sequence.enrollmentMethod] || data.sequence.enrollmentMethod}</div>
-              <div><span className="text-slate-400">Sent confirmed:</span> {fmtDate(data.sequence.estimateSentConfirmedAt)}</div>
+              {/* Deliberately NEVER labeled "verified sent"/"delivery confirmed"
+                  when the trigger was a QuickBooks sync event, not a proven
+                  email delivery — per the December 2026 directive §11. */}
+              <div><span className="text-slate-400">{data.sequence.isSyncDetectedTrigger ? "Qualifying sync detected:" : "Sent confirmed:"}</span> {fmtDate(data.sequence.estimateSentConfirmedAt)}</div>
               <div><span className="text-slate-400">By:</span> {data.sequence.estimateSentConfirmedBy}</div>
             </div>
             {data.sequence.pausedReason && (
