@@ -708,14 +708,14 @@ test('getDryRunEligibilityReport classifies leads correctly and never sends any 
   assert.ok('assigned_rep' in byLead[eligibleLead], 'assigned_rep must be reported (owner display name/email, or null)');
   assert.strictEqual(byLead[eligibleLead].lead_status, 'Appointment scheduled');
   assert.ok(byLead[eligibleLead].estimate_date !== undefined, 'estimate_date must be reported');
-  assert.strictEqual(byLead[eligibleLead].verified_sent_at, null, 'not yet confirmed sent — must be null, never fabricated');
+  assert.strictEqual(byLead[eligibleLead].qualifying_sync_timestamp, null, 'not yet confirmed sent — must be null, never fabricated');
   assert.strictEqual(byLead[eligibleLead].next_scheduled_step, null, 'no sequence exists yet — no next step');
 
   assert.strictEqual(byLead[disqualifiedLead].customer_name, `Jane ${RUN}`);
   assert.strictEqual(byLead[disqualifiedLead].lead_status, 'Lost');
 
   assert.strictEqual(byLead[alreadyEnrolledLead].enrollment_method, 'confirm_sent');
-  assert.ok(byLead[alreadyEnrolledLead].verified_sent_at, 'an already-enrolled sequence must report its real confirmed-sent timestamp');
+  assert.ok(byLead[alreadyEnrolledLead].qualifying_sync_timestamp, 'an already-enrolled sequence must report its real confirmed-sent timestamp');
   assert.ok(byLead[alreadyEnrolledLead].next_scheduled_step, 'an active sequence must report its next pending step');
   assert.strictEqual(byLead[alreadyEnrolledLead].next_scheduled_step.stepNumber, 1);
 

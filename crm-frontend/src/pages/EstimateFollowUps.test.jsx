@@ -115,12 +115,12 @@ describe('EstimateFollowUps page — dry-run report tab', () => {
         {
           lead_id: 'lead-1', estimate_id: 'est-1', qb_estimate_number: '101', state: 'eligible_awaiting_sent_confirmation',
           reasons: [], customer_name: 'Alex Eligible', assigned_rep: 'Jordan Smith', lead_status: 'Appointment scheduled',
-          estimate_date: '2026-11-01', verified_sent_at: null, qb_email_delivery_time: null, next_scheduled_step: null,
+          estimate_date: '2026-11-01', qualifying_sync_timestamp: null, qb_email_delivery_time: null, next_scheduled_step: null,
         },
         {
           lead_id: 'lead-2', estimate_id: 'est-2', qb_estimate_number: '102', state: 'not_eligible',
           reasons: ['lead_status_disqualifying:Lost'], customer_name: 'Sam Disqualified', assigned_rep: null,
-          lead_status: 'Lost', estimate_date: '2026-10-15', verified_sent_at: null, qb_email_delivery_time: null, next_scheduled_step: null,
+          lead_status: 'Lost', estimate_date: '2026-10-15', qualifying_sync_timestamp: null, qb_email_delivery_time: null, next_scheduled_step: null,
         },
       ],
     });
@@ -195,12 +195,12 @@ describe('EstimateFollowUps page — dry-run report tab', () => {
         {
           lead_id: 'lead-1', estimate_id: 'est-1', qb_estimate_number: '101', state: 'eligible_awaiting_sent_confirmation',
           reasons: [], customer_name: 'Alex Eligible', assigned_rep: null, lead_status: 'Appointment scheduled',
-          estimate_date: '2026-11-01', verified_sent_at: null, qb_email_delivery_time: null, next_scheduled_step: null,
+          estimate_date: '2026-11-01', qualifying_sync_timestamp: null, qb_email_delivery_time: null, next_scheduled_step: null,
         },
         {
           lead_id: 'lead-2', estimate_id: 'est-2', qb_estimate_number: '102', state: 'not_eligible',
           reasons: ['lead_status_disqualifying:Lost'], customer_name: 'Sam Disqualified', assigned_rep: null,
-          lead_status: 'Lost', estimate_date: '2026-10-15', verified_sent_at: null, qb_email_delivery_time: null, next_scheduled_step: null,
+          lead_status: 'Lost', estimate_date: '2026-10-15', qualifying_sync_timestamp: null, qb_email_delivery_time: null, next_scheduled_step: null,
         },
       ],
     });
