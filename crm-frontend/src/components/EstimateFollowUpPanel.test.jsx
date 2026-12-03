@@ -231,6 +231,37 @@ describe('EstimateFollowUpPanel', () => {
     expect(screen.queryByText('Stop')).not.toBeInTheDocument();
   });
 
+  it('active sequence: shows the no-automatic-approval-detection limitation note, prompting a manual Pause/Stop if signed outside QuickBooks', async () => {
+    getState.mockResolvedValue({
+      state: 'active', replyMonitoring: HEALTHY_MONITORING,
+      sequence: { id: 'seq-1', status: 'active', recipientEmail: 'jane@example.com', enrollmentMethod: 'confirm_sent', steps: [] },
+    });
+    render(<EstimateFollowUpPanel lead={lead()} currentUser={admin()} />);
+    await waitFor(() => expect(screen.getByText('Active')).toBeInTheDocument());
+    expect(screen.getByText(/No automatic approval\/signature detection/)).toBeInTheDocument();
+    expect(screen.getByText(/does NOT update QuickBooks' estimate status by itself/)).toBeInTheDocument();
+  });
+
+  it('paused sequence: also shows the approval-detection limitation note (still live, still sending once resumed)', async () => {
+    getState.mockResolvedValue({
+      state: 'paused', replyMonitoring: HEALTHY_MONITORING,
+      sequence: { id: 'seq-1', status: 'paused', recipientEmail: 'jane@example.com', enrollmentMethod: 'confirm_sent', pausedReason: 'manual_pause', pausedBy: 'rep@example.com', steps: [] },
+    });
+    render(<EstimateFollowUpPanel lead={lead()} currentUser={admin()} />);
+    await waitFor(() => expect(screen.getByText('Paused')).toBeInTheDocument());
+    expect(screen.getByText(/No automatic approval\/signature detection/)).toBeInTheDocument();
+  });
+
+  it('stopped sequence: the approval-detection limitation note is NOT shown (nothing left to pause/stop)', async () => {
+    getState.mockResolvedValue({
+      state: 'stopped', replyMonitoring: HEALTHY_MONITORING,
+      sequence: { id: 'seq-1', status: 'stopped', recipientEmail: 'jane@example.com', enrollmentMethod: 'confirm_sent', stoppedReason: 'customer_unsubscribed', stoppedBy: 'system:unsubscribe_link', steps: [] },
+    });
+    render(<EstimateFollowUpPanel lead={lead()} currentUser={admin()} />);
+    await waitFor(() => expect(screen.getByText('Stopped')).toBeInTheDocument());
+    expect(screen.queryByText(/No automatic approval\/signature detection/)).not.toBeInTheDocument();
+  });
+
   it('clicking Pause calls the API with a reason and reloads', async () => {
     getState.mockResolvedValueOnce({
       state: 'active', replyMonitoring: HEALTHY_MONITORING,

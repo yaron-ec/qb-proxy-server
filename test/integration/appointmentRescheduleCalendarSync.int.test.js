@@ -88,6 +88,7 @@ if (DB_URL) {
 }
 
 let base, server, db, token, outbox, crmRepository, pickDay;
+let googleModulesState;
 async function api(method, p, body) {
   const res = await fetch(base + p, {
     method,
@@ -133,7 +134,7 @@ test.before(async () => {
   pickDay = await require('./freeDays').loadFreeDayPicker(db);
   outbox = require('../../lib/booking/calendarOutbox');
   crmRepository = require('../../lib/crmRepository');
-  await require('./ensureGoogleModulesEnabled').ensureGoogleModulesEnabled(db);
+  googleModulesState = await require('./ensureGoogleModulesEnabled').ensureGoogleModulesEnabled(db);
   require('../../lib/companyConfig').invalidate();
   await db.query(`INSERT INTO owners (email, display_name) VALUES ('yaron@ecconstructiongroup.com', 'Yaron Drilevich') ON CONFLICT DO NOTHING`);
   token = require('../../lib/authService').issueAccessToken({ id: '00000000-0000-0000-0000-0000000000a2', email: 'yaron@ecconstructiongroup.com', role: 'admin' });
@@ -148,6 +149,7 @@ test.before(async () => {
 
 test.after(async () => {
   if (skip) return;
+  await require('./ensureGoogleModulesEnabled').restoreGoogleModules(db, googleModulesState);
   server.close();
   await db.pool.end();
 });

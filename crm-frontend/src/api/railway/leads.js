@@ -172,6 +172,20 @@ export function syncContact(externalRef) {
   return apiCall(`/api/v1/leads/by-external/${encodeURIComponent(externalRef)}/sync-contact`, { method: 'POST' });
 }
 
+/**
+ * Closing Reason — db/migrations/2026-90-lead-closing-reasons.sql,
+ * lib/leadClosingReasons.js. getClosingReasons returns the full history
+ * plus whether the lead's CURRENT closing episode is missing a reason;
+ * recordClosingReason records one for that current episode only (the
+ * backend refuses this with 400 for a lead that isn't currently closed).
+ */
+export function getClosingReasons(id) {
+  return apiCall(`/api/v1/leads/${id}/closing-reasons`, { method: 'GET' });
+}
+export function recordClosingReason(id, reason) {
+  return apiCall(`/api/v1/leads/${id}/closing-reasons`, { method: 'POST', body: { reason } });
+}
+
 // ── REMOVED: Base44 proxy functions ──────────────────────────────────────────
 // The following functions were REMOVED because they proxied to Base44 functions
 // via Railway, violating the architecture requirement:

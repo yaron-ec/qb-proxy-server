@@ -535,7 +535,21 @@ router.put('/estimate-followups/admin/activation-cutoff', requireAuth, requireRo
 router.get('/estimate-followups/admin/automation-status', requireAuth, requireRole('admin', 'manager'), async (req, res) => {
   try {
     const replyMonitoring = await replyDetection.getReplyMonitoringStatus();
-    res.json({ replyMonitoring: serializeReplyMonitoring(replyMonitoring) });
+    // The one place an admin can self-verify the live ESTIMATE_FOLLOWUP_DRY_RUN
+    // value without Railway access — reads the SAME env var the real send
+    // loop (processEstimateFollowups) checks, via the SAME exported helper,
+    // so this can never silently drift from what actually governs sending.
+    // dryRun: true is the safe default; dryRun: false means real customer
+    // emails CAN send for any step whose other eligibility checks pass.
+    const liveSendAllowlist = engine.getLiveSendAllowlist();
+    res.json({
+      replyMonitoring: serializeReplyMonitoring(replyMonitoring),
+      sendingConfig: {
+        dryRun: engine.isDryRunDefault(),
+        liveSendAllowlistActive: liveSendAllowlist !== null,
+        liveSendAllowlistSize: liveSendAllowlist ? liveSendAllowlist.size : 0,
+      },
+    });
   } catch (e) { logAndRespondUnexpectedError(e, res, 'automation status'); }
 });
 

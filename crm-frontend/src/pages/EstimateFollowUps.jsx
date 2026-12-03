@@ -328,6 +328,7 @@ function DryRunReportTab({ isAdminOrManager, isAdmin }) {
 
 function AutomationStatusTab() {
   const [status, setStatus] = useState(null);
+  const [sendingConfig, setSendingConfig] = useState(null);
   const [ambiguous, setAmbiguous] = useState(null);
   const [postAppointmentSync, setPostAppointmentSync] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -340,6 +341,7 @@ function AutomationStatusTab() {
     Promise.all([api.getAutomationStatus(), api.getAmbiguousReplies(), api.getPostAppointmentSyncStatus()])
       .then(([statusRes, ambiguousRes, syncRes]) => {
         setStatus(statusRes.replyMonitoring);
+        setSendingConfig(statusRes.sendingConfig);
         setAmbiguous(ambiguousRes.ambiguousReplies);
         setPostAppointmentSync(syncRes);
         setLoading(false);
@@ -368,6 +370,18 @@ function AutomationStatusTab() {
 
   return (
     <div>
+      {sendingConfig && (
+        <div className={`mb-4 p-3 rounded-lg border text-sm ${sendingConfig.dryRun ? "bg-slate-50 border-slate-200 text-slate-800" : "bg-red-50 border-red-300 text-red-800"}`}>
+          <div className="font-bold mb-1">
+            Sending mode: {sendingConfig.dryRun ? "DRY-RUN (no real customer emails are sent)" : "⚠ LIVE — real customer emails CAN send"}
+          </div>
+          <div className="text-xs">
+            This reads the live ESTIMATE_FOLLOWUP_DRY_RUN value directly from the running reminder-worker process — never cached, never stale.
+            {!sendingConfig.dryRun && sendingConfig.liveSendAllowlistActive && ` A live-send allowlist is also active, restricting real sends to ${sendingConfig.liveSendAllowlistSize} specific sequence/recipient entr${sendingConfig.liveSendAllowlistSize === 1 ? 'y' : 'ies'}.`}
+            {!sendingConfig.dryRun && !sendingConfig.liveSendAllowlistActive && " No live-send allowlist is active — every eligible due step across every lead can send."}
+          </div>
+        </div>
+      )}
       <div className={`mb-4 p-3 rounded-lg border text-sm ${healthy ? "bg-emerald-50 border-emerald-200 text-emerald-800" : "bg-amber-50 border-amber-200 text-amber-800"}`}>
         <div className="font-bold mb-1">
           Reply monitoring: {status.enabled ? (healthy ? "Healthy" : `Enabled but ${status.status || "unhealthy"}`) : "Disabled"}

@@ -82,6 +82,23 @@
 --    concurrency-safe backstop against ever creating two sequences for
 --    the IDENTICAL content snapshot of the same estimate, even across a
 --    completed/stopped one from a worker restart or duplicate sync tick.
+--    CORRECTED by migration 2026-89: "regardless of status" was a
+--    confirmed bug, not a deliberate design choice — it silently blocked
+--    a genuine A -> B -> A revision sequence (e.g. $20,000 -> $18,000 ->
+--    $20,000 again) from ever re-enrolling once content returned to a
+--    PREVIOUSLY-SEEN fingerprint, even long after the first sequence for
+--    that fingerprint had stopped/superseded. 2026-89 rescopes this index
+--    to WHERE status IN ('active','paused') — a terminal sequence no
+--    longer occupies this identity — and additionally re-keys
+--    estimate_revision_events' own duplicate protection on
+--    (qb_estimate_id, qb_sync_token) rather than content fingerprint
+--    alone, for the same reason. See 2026-89's own header and
+--    lib/estimateRevisionDetection.js's "DURABLE REVISION-EVENT IDENTITY"
+--    section for the full fix. Concurrency safety for the common case
+--    (two workers racing on the SAME estimate) was never solely carried
+--    by this index anyway — estimate_followup_sequences_one_live_per_estimate
+--    (migration 2026-74), scoped to qb_estimate_id alone, already blocks
+--    any second LIVE sequence for the same estimate regardless of content.
 --    Existing rows all have proposal_fingerprint NULL, and Postgres never
 --    treats two NULLs as equal in a unique index, so this is safe to add
 --    with zero backfill.

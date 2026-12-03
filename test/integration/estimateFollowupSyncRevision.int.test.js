@@ -301,20 +301,119 @@ test('two genuinely different qb_estimate_ids for the same lead both enroll thei
 });
 
 // ── #9 Duplicate/concurrent sync events never double-enroll ───────────────
-test('the SAME (qb_estimate_id, fingerprint) pair recorded twice (a duplicate/concurrent sync) is idempotent — one event, one enrollment', { skip }, async () => {
+// Updated for migration 2026-89: identity is now (qb_estimate_id,
+// qb_sync_token) — QuickBooks' own optimistic-concurrency counter — never
+// content fingerprint alone. A real duplicate/concurrent/retried sync of
+// the exact SAME QuickBooks state reports the exact SAME SyncToken, which
+// is the scenario this test reproduces (all three concurrent calls carry
+// the identical qbSyncToken, exactly as three racing workers processing
+// the same webhook/cron tick would observe for one unchanged estimate).
+test('the SAME (qb_estimate_id, qb_sync_token) pair recorded concurrently (a duplicate/retried sync) is idempotent — one event, one enrollment', { skip }, async () => {
   const leadId = await makeLead({ email: `${RUN}.dupe@example.com` });
   const qbEstimateId = `QBID-dupe-${RUN}`;
   const row = await makeHandoffEstimateRow({ leadId, qbEstimateId, amount: 4000 });
   const fp = revisionDetection.computeProposalFingerprint({ TotalAmt: 4000, CustomerMemo: {}, Line: [] });
 
-  const args = { leadId, handoffEstimateId: row.id, qbEstimateId, qbEstimateNumber: row.qb_estimate_number, isNewRow: true, previousFingerprint: null, newFingerprint: fp, previousAmount: null, newAmount: 4000 };
+  const args = { leadId, handoffEstimateId: row.id, qbEstimateId, qbEstimateNumber: row.qb_estimate_number, isNewRow: true, previousFingerprint: null, newFingerprint: fp, previousAmount: null, newAmount: 4000, qbSyncToken: '3' };
   await Promise.all([engine.recordRevisionIfQualifying(args), engine.recordRevisionIfQualifying(args), engine.recordRevisionIfQualifying(args)]);
 
   const { rows: evRows } = await db.query(`SELECT * FROM estimate_revision_events WHERE qb_estimate_id = $1`, [qbEstimateId]);
-  assert.strictEqual(evRows.length, 1, 'ON CONFLICT (qb_estimate_id, new_fingerprint) DO NOTHING — never a duplicate event row');
+  assert.strictEqual(evRows.length, 1, 'ON CONFLICT (qb_estimate_id, qb_sync_token) DO NOTHING — never a duplicate event row for the same real sync observation');
 
   await engine.runSyncRevisionEnrollmentScan({ triggeredBy: 'test' });
   assert.strictEqual(await countSequencesForLead(leadId), 1);
+});
+
+// ── #9b A -> B -> A revision sequence: all three genuinely re-issued
+// proposal versions must independently qualify (the exact bug migration
+// 2026-89 fixes — previously, returning to a PREVIOUSLY-SEEN fingerprint
+// was silently suppressed because BOTH of migration 2026-87's uniqueness
+// mechanisms keyed off content alone) ──────────────────────────────────
+test('a genuine A -> B -> A revision sequence (three distinct QuickBooks SyncTokens) records THREE qualifying events and enrolls a sequence for the third, not just the first', { skip }, async () => {
+  const leadId = await makeLead({ email: `${RUN}.abaRevision@example.com` });
+  const qbEstimateId = `QBID-aba-${RUN}`;
+  const fpA = revisionDetection.computeProposalFingerprint({ TotalAmt: 20000, CustomerMemo: {}, Line: [] });
+  const fpB = revisionDetection.computeProposalFingerprint({ TotalAmt: 18000, CustomerMemo: {}, Line: [] });
+  const row = await makeHandoffEstimateRow({ leadId, qbEstimateId, amount: 20000 });
+
+  // Event 1: baseline -> A ($20,000), SyncToken "1".
+  await engine.recordRevisionIfQualifying({
+    leadId, handoffEstimateId: row.id, qbEstimateId, qbEstimateNumber: row.qb_estimate_number,
+    isNewRow: true, previousFingerprint: null, newFingerprint: fpA, previousAmount: null, newAmount: 20000,
+    qbSyncToken: '1',
+  });
+  // Event 2: A -> B ($18,000), SyncToken "2".
+  await db.query(`UPDATE handoff_estimates SET proposal_fingerprint = $2, estimate_amount = $3 WHERE id = $1`, [row.id, fpA, 20000]);
+  await engine.recordRevisionIfQualifying({
+    leadId, handoffEstimateId: row.id, qbEstimateId, qbEstimateNumber: row.qb_estimate_number,
+    isNewRow: false, previousFingerprint: fpA, newFingerprint: fpB, previousAmount: 20000, newAmount: 18000,
+    qbSyncToken: '2',
+  });
+  // Event 3: B -> A again ($20,000 restored), SyncToken "3" — the exact
+  // transition migration 2026-87's old constraints silently swallowed.
+  await db.query(`UPDATE handoff_estimates SET proposal_fingerprint = $2, estimate_amount = $3 WHERE id = $1`, [row.id, fpB, 18000]);
+  await engine.recordRevisionIfQualifying({
+    leadId, handoffEstimateId: row.id, qbEstimateId, qbEstimateNumber: row.qb_estimate_number,
+    isNewRow: false, previousFingerprint: fpB, newFingerprint: fpA, previousAmount: 18000, newAmount: 20000,
+    qbSyncToken: '3',
+  });
+
+  const { rows: evRows } = await db.query(
+    `SELECT outcome, new_fingerprint, qb_sync_token FROM estimate_revision_events WHERE qb_estimate_id = $1 ORDER BY qb_sync_token::int ASC`,
+    [qbEstimateId]
+  );
+  assert.strictEqual(evRows.length, 3, 'all three genuinely re-issued versions must be recorded — the third (a return to fingerprint A) must NOT be silently discarded');
+  // Event 1 is isNewRow=true -> 'first_proposal' transition, which already
+  // qualifies for immediate enrollment (same as test #1 above) — the
+  // original $20,000 proposal is itself a real, follow-up-worthy event,
+  // not merely a silent baseline.
+  assert.strictEqual(evRows[0].outcome, 'pending_enrollment');
+  assert.strictEqual(evRows[1].outcome, 'pending_enrollment');
+  assert.strictEqual(evRows[2].outcome, 'pending_enrollment');
+  assert.strictEqual(evRows[2].new_fingerprint, fpA, 'the third event correctly reports a return to fingerprint A');
+
+  const summary = await engine.runSyncRevisionEnrollmentScan({ triggeredBy: 'test' });
+  assert.strictEqual(summary.enrolled, 3, 'the original $20,000 proposal, the $18,000 revision, and the return-to-$20,000 revision must each get their own qualifying enrollment');
+
+  const { rows: seqRows } = await db.query(
+    `SELECT status, proposal_fingerprint FROM estimate_followup_sequences WHERE lead_id = $1 ORDER BY created_at ASC`,
+    [leadId]
+  );
+  assert.strictEqual(seqRows.length, 3, 'three independent sequences must exist — A, then B, then the return to A — the third must not be blocked by a stale fingerprint-level index entry from the first time A was seen');
+  assert.strictEqual(seqRows[0].status, 'stopped');
+  assert.strictEqual(seqRows[1].status, 'stopped');
+  assert.strictEqual(seqRows[2].status, 'active', 'the most recent (return-to-A) sequence must be active, not silently discarded');
+  assert.strictEqual(seqRows[2].proposal_fingerprint, fpA);
+});
+
+// ── #9c the SAME qb_sync_token for a GENUINE revision (not merely an
+// unchanged resync) observed concurrently via two racing code paths (e.g.
+// the 15-minute cron and a webhook-triggered sync both processing the
+// same Intuit notification for the same underlying change) is still
+// correctly deduplicated to exactly one event/enrollment ──────────────
+test('two concurrent workers racing on the SAME genuine revision (identical qb_sync_token, previous->new fingerprint) record exactly one event and one enrollment', { skip }, async () => {
+  const leadId = await makeLead({ email: `${RUN}.raceSameToken@example.com` });
+  const qbEstimateId = `QBID-race-${RUN}`;
+  const fpA = revisionDetection.computeProposalFingerprint({ TotalAmt: 5000, CustomerMemo: {}, Line: [] });
+  const fpB = revisionDetection.computeProposalFingerprint({ TotalAmt: 5500, CustomerMemo: {}, Line: [] });
+  const row = await makeHandoffEstimateRow({ leadId, qbEstimateId, amount: 5000, fingerprint: fpA });
+
+  const raceArgs = {
+    leadId, handoffEstimateId: row.id, qbEstimateId, qbEstimateNumber: row.qb_estimate_number,
+    isNewRow: false, previousFingerprint: fpA, newFingerprint: fpB, previousAmount: 5000, newAmount: 5500,
+    qbSyncToken: '9',
+  };
+  await Promise.all([
+    engine.recordRevisionIfQualifying(raceArgs),
+    engine.recordRevisionIfQualifying(raceArgs),
+    engine.recordRevisionIfQualifying(raceArgs),
+  ]);
+
+  const { rows: evRows } = await db.query(`SELECT * FROM estimate_revision_events WHERE qb_estimate_id = $1`, [qbEstimateId]);
+  assert.strictEqual(evRows.length, 1, 'three racing workers reporting the identical SyncToken for the SAME genuine revision must produce exactly one event row');
+
+  await engine.runSyncRevisionEnrollmentScan({ triggeredBy: 'test' });
+  assert.strictEqual(await countSequencesForLead(leadId), 1, 'and exactly one enrolled sequence, never three');
 });
 
 // ── #13 Sold customer change order: independent additional_work sequence ──
@@ -515,4 +614,68 @@ test('getDryRunEligibilityReport surfaces proposal_type, revision identifier, ba
   assert.strictEqual(rowAfter.enrollment_method, 'auto_qb_sync_revision');
   assert.strictEqual(rowAfter.proposal_role, 'additional_work');
   assert.ok(rowAfter.qualifying_sync_timestamp);
+});
+
+// ── #14b "original-sale proposal revised after the lead already became
+// Sold" must NOT be misclassified as a change order — end-to-end through
+// the real sync-revision engine + a genuine leads.status DB update, not
+// just the eligibility module's own unit coverage. ───────────────────────
+test('a REVISION of the ORIGINAL proposal that only syncs/enrolls AFTER the lead has become Sold still inherits proposal_role="original_sale" from its own earlier history, and is correctly stopped by Sold — never misclassified as additional_work', { skip }, async () => {
+  const leadId = await makeLead({ email: `${RUN}.lateRevisionSold@example.com` });
+  const qbEstimateId = `QBID-laterevsold-${RUN}`;
+  const fpOriginal = revisionDetection.computeProposalFingerprint({ TotalAmt: 20000, CustomerMemo: {}, Line: [] });
+  const row = await makeHandoffEstimateRow({ leadId, qbEstimateId, amount: 20000 });
+
+  // Step 1: the ORIGINAL proposal is synced and enrolled while the lead is
+  // still an ordinary open lead — correctly 'original_sale'.
+  await engine.recordRevisionIfQualifying({
+    leadId, handoffEstimateId: row.id, qbEstimateId, qbEstimateNumber: row.qb_estimate_number,
+    isNewRow: true, previousFingerprint: null, newFingerprint: fpOriginal, previousAmount: null, newAmount: 20000,
+    qbSyncToken: '1',
+  });
+  await engine.runSyncRevisionEnrollmentScan({ triggeredBy: 'test' });
+  const seq1 = await engine.getSequenceForLead(leadId);
+  assert.strictEqual(seq1.proposal_role, 'original_sale');
+
+  // Step 2: the customer signs — the lead becomes Sold on the strength of
+  // this exact proposal. The real stop hook (routes/leads.js's Sold-entry
+  // handler) calls stopActiveSequencesForLead(leadId, reason, {onlyRole:
+  // 'original_sale'}) — exercised directly here, matching that call site
+  // exactly (same args, same order).
+  await db.query(`UPDATE leads SET status = 'Sold' WHERE id = $1`, [leadId]);
+  await engine.stopActiveSequencesForLead(leadId, 'lead_status_Sold', { onlyRole: 'original_sale' });
+  const { rows: seq1AfterStop } = await db.query('SELECT status FROM estimate_followup_sequences WHERE id = $1', [seq1.id]);
+  assert.strictEqual(seq1AfterStop[0].status, 'stopped');
+
+  // Step 3: days later, QuickBooks/Handoff issues a genuine REVISION of
+  // THAT SAME original estimate (same qb_estimate_id, new SyncToken) —
+  // e.g. a scope/price correction before final invoicing. This is NOT a
+  // new change order; it is the same proposal continuing. Before the fix,
+  // proposalRole would have been re-derived from the lead's CURRENT status
+  // (now Sold) and wrongly classified as 'additional_work'.
+  await db.query(`UPDATE handoff_estimates SET proposal_fingerprint = $2, estimate_amount = $3 WHERE id = $1`, [row.id, fpOriginal, 20000]);
+  const fpRevised = revisionDetection.computeProposalFingerprint({ TotalAmt: 20500, CustomerMemo: {}, Line: [] });
+  await engine.recordRevisionIfQualifying({
+    leadId, handoffEstimateId: row.id, qbEstimateId, qbEstimateNumber: row.qb_estimate_number,
+    isNewRow: false, previousFingerprint: fpOriginal, newFingerprint: fpRevised, previousAmount: 20000, newAmount: 20500,
+    qbSyncToken: '2',
+  });
+  const summary = await engine.runSyncRevisionEnrollmentScan({ triggeredBy: 'test' });
+
+  // Correctly classified 'original_sale' (inherited from qb_estimate_id's
+  // own history) means it is immediately disqualified by the lead's
+  // CURRENT Sold status — never silently enrolled as a live, sending
+  // change-order sequence for a customer who has already signed and
+  // whose original contract is simply being corrected.
+  assert.strictEqual(summary.enrolled, 0, 'a revision of the ORIGINAL proposal must never enroll a live sequence once the lead is Sold — it is not a change order');
+  const { rows: seq2Rows } = await db.query(
+    `SELECT proposal_role, status FROM estimate_followup_sequences WHERE lead_id = $1 ORDER BY created_at DESC LIMIT 1`,
+    [leadId]
+  );
+  // No second sequence was ever created for this correctly-disqualified
+  // revision — the pre-existing, now-stopped seq1 remains the only row.
+  const { rows: countRows } = await db.query('SELECT COUNT(*)::int AS n FROM estimate_followup_sequences WHERE lead_id = $1', [leadId]);
+  assert.strictEqual(countRows[0].n, 1, 'the disqualified revision never created a second sequence row');
+  assert.strictEqual(seq2Rows[0].status, 'stopped');
+  assert.strictEqual(seq2Rows[0].proposal_role, 'original_sale');
 });

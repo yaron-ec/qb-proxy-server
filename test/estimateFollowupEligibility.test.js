@@ -31,11 +31,18 @@ const DEFAULT_LEAD = {
 };
 const DEFAULT_ESTIMATE = { id: 'est-1', lead_id: 'lead-1', estimate_status: 'Pending', qb_estimate_id: 'QBE-1', customer_email: 'jane@example.com' };
 
-function makeDb({ lead = DEFAULT_LEAD, estimate = DEFAULT_ESTIMATE, suppressed = false, liveSequences = [], liveSequencesForEstimate = [] } = {}) {
+function makeDb({ lead = DEFAULT_LEAD, estimate = DEFAULT_ESTIMATE, suppressed = false, liveSequences = [], liveSequencesForEstimate = [], priorProposalRole = null } = {}) {
   return {
     query: async (sql, params) => {
       if (/FROM leads WHERE id = \$1/.test(sql)) return { rows: lead ? [lead] : [] };
       if (/FROM estimate_followup_suppressions/.test(sql)) return { rows: suppressed ? [{ x: 1 }] : [] };
+      // Most specific first: resolveProposalRole's own inheritance lookup
+      // (SELECT proposal_role ... ORDER BY created_at ASC LIMIT 1) must
+      // never fall into hasLiveSequenceForEstimate's broader
+      // "WHERE qb_estimate_id ... AND status IN" branch below it.
+      if (/SELECT proposal_role FROM estimate_followup_sequences/.test(sql)) {
+        return { rows: priorProposalRole ? [{ proposal_role: priorProposalRole }] : [] };
+      }
       if (/FROM estimate_followup_sequences\s+WHERE qb_estimate_id/.test(sql)) return { rows: liveSequencesForEstimate.map((id) => ({ id })) };
       if (/FROM estimate_followup_sequences\s+WHERE lead_id/.test(sql)) return { rows: liveSequences.map((id) => ({ id })) };
       if (/FROM handoff_estimates WHERE id = \$1/.test(sql)) return { rows: estimate ? [estimate] : [] };
@@ -175,6 +182,49 @@ test('checkEligibilityForEnrollment: proposalRole is derived as "additional_work
     const result = await m.checkEligibilityForEnrollment({ leadId: 'lead-1', handoffEstimateId: 'est-1' });
     assert.strictEqual(result.proposalRole, 'original_sale');
   } finally { normalRestore(); }
+});
+
+// ── A->B->A / "revision of an already-Sold lead's ORIGINAL proposal"
+// misclassification risk — confirmed and fixed via resolveProposalRole's
+// history-based inheritance, not the current lead.status snapshot. ───────
+test('resolveProposalRole: with no prior sequence for this qb_estimate_id, falls back to the lead-status derivation (unchanged default behavior)', async () => {
+  const restore = stub('../db/client', makeDb({ priorProposalRole: null }));
+  try {
+    const m = freshModule();
+    assert.strictEqual(await m.resolveProposalRole('QBE-1', 'Sold'), 'additional_work');
+    assert.strictEqual(await m.resolveProposalRole('QBE-1', 'Appointment scheduled'), 'original_sale');
+    assert.strictEqual(await m.resolveProposalRole(null, 'Sold'), 'additional_work', 'a missing qb_estimate_id never queries the DB — falls back immediately');
+  } finally { restore(); }
+});
+
+test('resolveProposalRole: a prior sequence already exists for this SAME qb_estimate_id as "original_sale" — inherited even though the lead is now Sold (closes the A->B->A / late-revision misclassification bug)', async () => {
+  const restore = stub('../db/client', makeDb({ priorProposalRole: 'original_sale' }));
+  try {
+    const m = freshModule();
+    // The lead has since become Sold, but this estimate's REVISION must
+    // still be classified as the original sale proposal continuing, never
+    // reclassified as a change order just because of when this particular
+    // revision happened to sync/enroll.
+    assert.strictEqual(await m.resolveProposalRole('QBE-1', 'Sold'), 'original_sale');
+  } finally { restore(); }
+});
+
+test('resolveProposalRole: a prior sequence already exists for this SAME qb_estimate_id as "additional_work" — inherited regardless of the lead\'s current status', async () => {
+  const restore = stub('../db/client', makeDb({ priorProposalRole: 'additional_work' }));
+  try {
+    const m = freshModule();
+    assert.strictEqual(await m.resolveProposalRole('QBE-1', 'Appointment scheduled'), 'additional_work');
+  } finally { restore(); }
+});
+
+test('checkEligibilityForEnrollment: a REVISION of an ORIGINAL proposal that first qualified before Sold inherits proposal_role="original_sale" on re-enrollment, even though the lead is now Sold — and IS correctly disqualified by Sold, unlike a genuine additional_work proposal', async () => {
+  const restore = stub('../db/client', makeDb({ lead: { ...DEFAULT_LEAD, status: 'Sold' }, priorProposalRole: 'original_sale' }));
+  try {
+    const m = freshModule();
+    const result = await m.checkEligibilityForEnrollment({ leadId: 'lead-1', handoffEstimateId: 'est-1' });
+    assert.strictEqual(result.proposalRole, 'original_sale');
+    assert.ok(result.reasons.some((r) => r.startsWith('lead_status_disqualifying')), 'an original-sale proposal must still be stopped by Sold, exactly as before this fix');
+  } finally { restore(); }
 });
 
 test('disqualifyingStatusesForRole: Lost/DNQ/Cancelled still disqualify an additional_work proposal; only Sold is exempted', async () => {

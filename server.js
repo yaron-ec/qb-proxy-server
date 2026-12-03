@@ -2451,6 +2451,7 @@ async function runQbEstimateSyncInner() {
             newFingerprint: revisionEvidence.fingerprint,
             previousAmount: existing ? existing.estimate_amount : null,
             newAmount: totalAmt,
+            qbSyncToken: revisionEvidence.qbSyncToken,
           });
         } catch (e) {
           console.warn(`[qb-sync] recordRevisionIfQualifying failed for estimate ${qbId} (non-blocking):`, e.message);

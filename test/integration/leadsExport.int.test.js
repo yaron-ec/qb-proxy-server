@@ -87,10 +87,28 @@ async function makeLead(opts = {}) {
   return r[0].id;
 }
 
+let sheetsCreateCalls;
 test.before(async () => {
   if (skip) return;
   const express = require('express');
   db = require(path.join(ROOT, 'db/client'));
+  // Stub the actual Google Sheets write — this test suite's authorization
+  // coverage for POST /leads/export/sheets only needs to prove the SAME
+  // owner-scope is enforced before any Sheets call is made, never a real
+  // spreadsheet. Installed BEFORE requiring routes/leadsExport below, since
+  // that router requires lib/leadsExportSheets at module-load time.
+  sheetsCreateCalls = [];
+  const sheetsModulePath = require.resolve(path.join(ROOT, 'lib/leadsExportSheets'));
+  require.cache[sheetsModulePath] = {
+    id: sheetsModulePath, filename: sheetsModulePath, loaded: true,
+    exports: {
+      createLeadsExportSheet: async (rows, title) => {
+        sheetsCreateCalls.push({ rows, title });
+        return { spreadsheetId: 'fake-id', url: 'https://docs.google.com/spreadsheets/d/fake-id/edit' };
+      },
+      resolveSub: () => 'fake@example.com',
+    },
+  };
   await db.query(`INSERT INTO owners (email, display_name, is_active) VALUES ($1, 'Owner A', true) ON CONFLICT DO NOTHING`, [`${RUN}.ownerA@example.com`]);
   await db.query(`INSERT INTO owners (email, display_name, is_active) VALUES ($1, 'Owner B', true) ON CONFLICT DO NOTHING`, [`${RUN}.ownerB@example.com`]);
   ownerEmail = `${RUN}.ownerA@example.com`;
@@ -101,7 +119,12 @@ test.before(async () => {
   const app = express();
   app.set('trust proxy', true);
   app.use(express.json());
+  // Mirrors server.js's own mount order/paths exactly (leadsExport at
+  // /api/v1, leads at /api/v1/leads) — needed so the Closing Reason tests
+  // below can exercise the real PUT /:id and GET/POST /:id/closing-reasons
+  // routes, not just the export endpoint itself.
   app.use('/api/v1', require(path.join(ROOT, 'routes/leadsExport')));
+  app.use('/api/v1/leads', require(path.join(ROOT, 'routes/leads')));
   await new Promise(r => { server = app.listen(0, '127.0.0.1', r); });
   base = `http://127.0.0.1:${server.address().port}`;
 });
@@ -181,6 +204,118 @@ test('Closing info: a Lost lead reports the "Lead marked Lost" system-note times
   assert.strictEqual(reopenedRow[h.indexOf('Closing Status')], '');
 });
 
+// ── Closing Reason (db/migrations/2026-90-lead-closing-reasons.sql) ─────────
+test('Closing Reason: recording a real reason via PUT /:id with closingReason surfaces it in the export, with its own recorded date', { skip }, async () => {
+  const leadId = await makeLead({ status: 'New' });
+  const put = await fetch(`${base}/api/v1/leads/${leadId}`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token('admin', 'yaron@ecconstructiongroup.com') },
+    body: JSON.stringify({ status: 'Lost', closingReason: 'Customer went with a competitor on price.' }),
+  });
+  assert.strictEqual(put.status, 200);
+
+  const { rows: crRows } = await db.query(`SELECT * FROM lead_closing_reasons WHERE lead_id = $1`, [leadId]);
+  assert.strictEqual(crRows.length, 1);
+  assert.strictEqual(crRows[0].reason, 'Customer went with a competitor on price.');
+  assert.strictEqual(crRows[0].closing_status, 'Lost');
+  assert.strictEqual(crRows[0].author, 'yaron@ecconstructiongroup.com');
+
+  const r = await api('admin', 'yaron@ecconstructiongroup.com', `/api/v1/leads/export?leadIds=${leadId}`);
+  const table = parseCsv(r.text);
+  const h = table[0];
+  assert.strictEqual(table[1][h.indexOf('Closing Reason')], 'Customer went with a competitor on price.');
+  assert.ok(table[1][h.indexOf('Closing Reason Date')], 'a real reason has its own recorded date, never blank');
+});
+
+test('Closing Reason: omitting closingReason on a status-change request is a complete no-op — no row, export stays blank, existing behavior unchanged', { skip }, async () => {
+  const leadId = await makeLead({ status: 'New' });
+  const put = await fetch(`${base}/api/v1/leads/${leadId}`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token('admin', 'yaron@ecconstructiongroup.com') },
+    body: JSON.stringify({ status: 'DNQ' }),
+  });
+  assert.strictEqual(put.status, 200);
+  const { rows: crRows } = await db.query(`SELECT * FROM lead_closing_reasons WHERE lead_id = $1`, [leadId]);
+  assert.strictEqual(crRows.length, 0);
+
+  const r = await api('admin', 'yaron@ecconstructiongroup.com', `/api/v1/leads/export?leadIds=${leadId}`);
+  const table = parseCsv(r.text);
+  const h = table[0];
+  assert.strictEqual(table[1][h.indexOf('Closing Reason')], '');
+});
+
+test('Closing Reason: GET/POST /:id/closing-reasons — records a missing reason for the CURRENT episode, lists full history, and refuses when the lead is not currently closed', { skip }, async () => {
+  const leadId = await makeLead({ status: 'Cancelled' });
+  // Not yet recorded — the GET surface must say so.
+  const before = await api('admin', 'yaron@ecconstructiongroup.com', `/api/v1/leads/${leadId}/closing-reasons`);
+  const beforeBody = JSON.parse(before.text);
+  assert.strictEqual(beforeBody.currentlyClosed, true);
+  assert.strictEqual(beforeBody.missingReasonForCurrentEpisode, true);
+  assert.deepStrictEqual(beforeBody.closingReasons, []);
+
+  const post = await fetch(`${base}/api/v1/leads/${leadId}/closing-reasons`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token('admin', 'yaron@ecconstructiongroup.com') },
+    body: JSON.stringify({ reason: 'Project scope changed; customer no longer qualifies.' }),
+  });
+  assert.strictEqual(post.status, 200);
+  const postBody = JSON.parse(await post.text());
+  assert.strictEqual(postBody.closingReason.closing_status, 'Cancelled');
+
+  const after = await api('admin', 'yaron@ecconstructiongroup.com', `/api/v1/leads/${leadId}/closing-reasons`);
+  const afterBody = JSON.parse(after.text);
+  assert.strictEqual(afterBody.missingReasonForCurrentEpisode, false);
+  assert.strictEqual(afterBody.closingReasons.length, 1);
+
+  // An OPEN lead can never have a reason recorded for it.
+  const openLeadId = await makeLead({ status: 'New' });
+  const refused = await fetch(`${base}/api/v1/leads/${openLeadId}/closing-reasons`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token('admin', 'yaron@ecconstructiongroup.com') },
+    body: JSON.stringify({ reason: 'Should never be allowed.' }),
+  });
+  assert.strictEqual(refused.status, 400);
+  const { rows: openCheck } = await db.query(`SELECT * FROM lead_closing_reasons WHERE lead_id = $1`, [openLeadId]);
+  assert.strictEqual(openCheck.length, 0);
+});
+
+test('Closing Reason: preserved across a reopen/re-close cycle — an EARLIER episode\'s reason never bleeds into a LATER one with none recorded', { skip }, async () => {
+  const leadId = await makeLead({ status: 'New' });
+  // Episode 1: closed Lost, with a reason.
+  await fetch(`${base}/api/v1/leads/${leadId}`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token('admin', 'yaron@ecconstructiongroup.com') },
+    body: JSON.stringify({ status: 'Lost', closingReason: 'Budget fell through.' }),
+  });
+  // Reopen.
+  await fetch(`${base}/api/v1/leads/${leadId}`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token('admin', 'yaron@ecconstructiongroup.com') },
+    body: JSON.stringify({ status: 'Appointment scheduled' }),
+  });
+  // Episode 2: closed DNQ, with NO reason given this time.
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const put2 = await fetch(`${base}/api/v1/leads/${leadId}`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token('admin', 'yaron@ecconstructiongroup.com') },
+    body: JSON.stringify({ status: 'DNQ' }),
+  });
+  assert.strictEqual(put2.status, 200);
+
+  // Both episodes' rows exist — history is preserved, never overwritten.
+  const { rows: history } = await db.query(`SELECT * FROM lead_closing_reasons WHERE lead_id = $1 ORDER BY recorded_at ASC`, [leadId]);
+  assert.strictEqual(history.length, 1, 'only episode 1 ever recorded a reason — episode 2 recorded none');
+  assert.strictEqual(history[0].reason, 'Budget fell through.');
+
+  // The export must NOT show episode 1's reason for episode 2's closing —
+  // episode 1's reason predates episode 2's own closing_date.
+  const r = await api('admin', 'yaron@ecconstructiongroup.com', `/api/v1/leads/export?leadIds=${leadId}`);
+  const table = parseCsv(r.text);
+  const h = table[0];
+  assert.strictEqual(table[1][h.indexOf('Closing Status')], 'DNQ');
+  assert.strictEqual(table[1][h.indexOf('Closing Reason')], '', 'episode 1\'s reason must never bleed into episode 2, which recorded none');
+});
+
 test('Latest Note: only the most recent HUMAN-authored note is shown — automated/system notes are excluded', { skip }, async () => {
   const leadId = await makeLead({});
   await db.query(`INSERT INTO activities (lead_id, type, content, author, source) VALUES ($1, 'note', 'human note one', $2, 'manual')`, [leadId, `${RUN}rep@example.com`]);
@@ -216,6 +351,77 @@ test('Authorization: admin/manager export is company-wide — sees leads from mu
   const names = table.slice(1).map(row => row[0]);
   assert.ok(names.includes('OwnerALead'));
   assert.ok(names.includes('OwnerBLead'));
+});
+
+test('Authorization: office role is company-wide, read-only (export is a read — never denied)', { skip }, async () => {
+  const leadA = await makeLead({ owner: ownerId, firstName: 'OfficeSeesA' });
+  const leadB = await makeLead({ owner: otherOwnerId, firstName: 'OfficeSeesB' });
+  const r = await api('office', 'office@example.com', `/api/v1/leads/export?leadIds=${leadA},${leadB}`);
+  assert.strictEqual(r.status, 200);
+  const table = parseCsv(r.text);
+  const names = table.slice(1).map(row => row[0]);
+  assert.ok(names.includes('OfficeSeesA'));
+  assert.ok(names.includes('OfficeSeesB'));
+});
+
+test('Authorization: an unrecognized/garbage role is denied with 403, never falls through to unrestricted access', { skip }, async () => {
+  const leadId = await makeLead({ owner: ownerId, firstName: 'ShouldNeverBeVisible' });
+  const r = await api('contractor', 'nobody@example.com', `/api/v1/leads/export?leadIds=${leadId}`);
+  assert.strictEqual(r.status, 403);
+});
+
+test('Authorization: a sales_rep with NO matching active owners row gets 200 with zero rows, never 403-bypassed into seeing everything', { skip }, async () => {
+  const leadId = await makeLead({ owner: ownerId, firstName: 'UnmatchedRepNeverSeesThis' });
+  const r = await api('sales_rep', `${RUN}.nomatch@example.com`, `/api/v1/leads/export?leadIds=${leadId}`);
+  assert.strictEqual(r.status, 200);
+  const table = parseCsv(r.text);
+  assert.strictEqual(table.length, 1, 'header row only — zero data rows for an unmatched sales_rep');
+});
+
+test('Authorization: a sales_rep passing another rep\'s ownerEmail as a filter still sees only their own leads — the owner-scope AND is never bypassed by a manipulated filter', { skip }, async () => {
+  await db.query(`INSERT INTO owners (email, display_name, is_active) VALUES ($1, 'Rep Filter Test', true) ON CONFLICT DO NOTHING`, [`${RUN}.repfilter@example.com`]);
+  const repId = (await rows(`SELECT id FROM owners WHERE email = $1`, [`${RUN}.repfilter@example.com`]))[0].id;
+  const ownLeadId = await makeLead({ owner: repId, firstName: 'MineFilterTest' });
+  const otherLeadId = await makeLead({ owner: otherOwnerId, firstName: 'NotMineFilterTest' });
+
+  const r = await api('sales_rep', `${RUN}.repfilter@example.com`,
+    `/api/v1/leads/export?leadIds=${ownLeadId},${otherLeadId}&ownerEmail=${otherOwnerEmail}`);
+  assert.strictEqual(r.status, 200);
+  const table = parseCsv(r.text);
+  const names = table.slice(1).map(row => row[0]);
+  assert.ok(!names.includes('NotMineFilterTest'), 'ownerEmail is ANDed with the real owner-scope — it can never widen a sales_rep\'s own scope to another owner');
+  assert.ok(!names.includes('MineFilterTest'), 'and it correctly narrows the rep\'s own results too, since their own email never matches the other owner\'s');
+});
+
+test('Authorization: POST /leads/export/sheets enforces the SAME owner-scope as CSV export before ever calling Google Sheets', { skip }, async () => {
+  sheetsCreateCalls.length = 0;
+  await db.query(`INSERT INTO owners (email, display_name, is_active) VALUES ($1, 'Rep Sheets Test', true) ON CONFLICT DO NOTHING`, [`${RUN}.repsheets@example.com`]);
+  const repId = (await rows(`SELECT id FROM owners WHERE email = $1`, [`${RUN}.repsheets@example.com`]))[0].id;
+  const ownLeadId = await makeLead({ owner: repId, firstName: 'MineSheets' });
+  const otherLeadId = await makeLead({ owner: otherOwnerId, firstName: 'NotMineSheets' });
+
+  const postRes = await fetch(`${base}/api/v1/leads/export/sheets`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token('sales_rep', `${RUN}.repsheets@example.com`) },
+    body: JSON.stringify({ leadIds: [ownLeadId, otherLeadId] }),
+  });
+  assert.strictEqual(postRes.status, 200);
+  assert.strictEqual(sheetsCreateCalls.length, 1, 'the stubbed Sheets writer was called exactly once, with already-scoped rows');
+  const writtenRows = sheetsCreateCalls[0].rows;
+  const firstNameColIdx = writtenRows[0].indexOf('First Name');
+  const writtenNames = writtenRows.slice(1).map((r) => r[firstNameColIdx]);
+  assert.ok(writtenNames.includes('MineSheets'));
+  assert.ok(!writtenNames.includes('NotMineSheets'), 'a sales_rep\'s Sheets export must never include another owner\'s lead, even though both land in the same impersonated Drive mailbox');
+
+  // An unrecognized role is still denied BEFORE any Sheets call is made.
+  sheetsCreateCalls.length = 0;
+  const deniedRes = await fetch(`${base}/api/v1/leads/export/sheets`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token('contractor', 'nobody@example.com') },
+    body: JSON.stringify({ leadIds: [ownLeadId] }),
+  });
+  assert.strictEqual(deniedRes.status, 403);
+  assert.strictEqual(sheetsCreateCalls.length, 0, 'a denied caller must never reach the Google Sheets write at all');
 });
 
 test('Filters: status filter excludes leads not matching, source/projectType/date-range filters combine correctly', { skip }, async () => {

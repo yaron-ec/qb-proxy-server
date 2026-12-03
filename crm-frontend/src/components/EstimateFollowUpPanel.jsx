@@ -444,6 +444,12 @@ export default function EstimateFollowUpPanel({ lead, currentUser }) {
               </div>
             )}
 
+            {(data.sequence.status === "active" || data.sequence.status === "paused") && (
+              <div className="mb-2 p-2 bg-slate-50 border border-slate-200 rounded text-[10px] text-slate-500">
+                <strong>No automatic approval/signature detection:</strong> this sequence stops automatically only when QuickBooks' own estimate status leaves "Pending" (Accepted/Closed/Rejected) or a customer reply/unsubscribe is detected. A signature collected via SignNow or another channel does NOT update QuickBooks' estimate status by itself — if this proposal was approved or signed outside QuickBooks, Pause or Stop it here manually so no further automated emails go out.
+              </div>
+            )}
+
             <div className="mb-2">
               {data.sequence.steps.map((s) => <StepRow key={s.id} step={s} />)}
             </div>

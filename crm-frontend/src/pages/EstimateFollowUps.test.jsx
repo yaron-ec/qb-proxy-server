@@ -21,6 +21,9 @@ const setActivationCutoff = vi.fn();
 const listTemplates = vi.fn();
 const getTemplateHistory = vi.fn();
 const saveTemplate = vi.fn();
+const getAutomationStatus = vi.fn();
+const getAmbiguousReplies = vi.fn();
+const getPostAppointmentSyncStatus = vi.fn();
 vi.mock('@/api/railway/estimateFollowups', () => ({
   getAdminOverview: (...a) => getAdminOverview(...a),
   getDryRunReport: (...a) => getDryRunReport(...a),
@@ -29,6 +32,9 @@ vi.mock('@/api/railway/estimateFollowups', () => ({
   listTemplates: (...a) => listTemplates(...a),
   getTemplateHistory: (...a) => getTemplateHistory(...a),
   saveTemplate: (...a) => saveTemplate(...a),
+  getAutomationStatus: (...a) => getAutomationStatus(...a),
+  getAmbiguousReplies: (...a) => getAmbiguousReplies(...a),
+  getPostAppointmentSyncStatus: (...a) => getPostAppointmentSyncStatus(...a),
 }));
 
 beforeEach(() => {
@@ -40,6 +46,9 @@ beforeEach(() => {
   listTemplates.mockReset();
   getTemplateHistory.mockReset();
   saveTemplate.mockReset();
+  getAutomationStatus.mockReset();
+  getAmbiguousReplies.mockReset();
+  getPostAppointmentSyncStatus.mockReset();
   getAdminOverview.mockResolvedValue({ counts: { active: 2, paused: 1, completed: 0, stopped: 1 }, total: 4, sequences: [] });
   getDryRunReport.mockResolvedValue({ generated_at: '2026-11-10T00:00:00Z', by_state: {}, total: 0, leads: [] });
   getActivationCutoff.mockResolvedValue({ cutoffAt: null, maxAgeDays: 14, setBy: null, setAt: null });
@@ -49,6 +58,12 @@ beforeEach(() => {
       { stepNumber: 2, dayOffset: 3, templateKey: 'day3', template: { version: 1, subject: 'Any questions about your project?', body_html: '<p>Hi again</p>' } },
     ],
   });
+  getAutomationStatus.mockResolvedValue({
+    replyMonitoring: { enabled: true, healthyForSending: true, status: 'healthy', lastSuccessAt: null, lastError: null },
+    sendingConfig: { dryRun: true, liveSendAllowlistActive: false, liveSendAllowlistSize: 0 },
+  });
+  getAmbiguousReplies.mockResolvedValue({ ambiguousReplies: [] });
+  getPostAppointmentSyncStatus.mockResolvedValue({ counts: {}, overdue: [], failed: [] });
 });
 
 describe('EstimateFollowUps page — role gating', () => {
@@ -286,5 +301,43 @@ describe('EstimateFollowUps page — template editor tab', () => {
     expect(screen.getByDisplayValue('Just checking in about your estimate')).toBeDisabled();
     expect(screen.queryByText('Save as New Version')).not.toBeInTheDocument();
     expect(screen.getByText(/Template editing is admin-only/)).toBeInTheDocument();
+  });
+});
+
+describe('EstimateFollowUps page — Automation Status tab: sending-mode banner (ESTIMATE_FOLLOWUP_DRY_RUN self-verification)', () => {
+  it('dry-run (default/safe) reads from the live reminder-worker process and never shows the LIVE warning', async () => {
+    renderPage();
+    await waitFor(() => expect(getAdminOverview).toHaveBeenCalled());
+    fireEvent.click(screen.getByText('Automation Status'));
+    await waitFor(() => expect(getAutomationStatus).toHaveBeenCalled());
+    await waitFor(() => expect(screen.getByText(/Sending mode:/)).toBeInTheDocument());
+    expect(screen.getByText(/DRY-RUN \(no real customer emails are sent\)/)).toBeInTheDocument();
+    expect(screen.queryByText(/LIVE — real customer emails CAN send/)).not.toBeInTheDocument();
+    expect(screen.getByText(/reads the live ESTIMATE_FOLLOWUP_DRY_RUN value directly from the running reminder-worker process — never cached, never stale/)).toBeInTheDocument();
+  });
+
+  it('live sending with no allowlist shows the unrestricted warning', async () => {
+    getAutomationStatus.mockResolvedValue({
+      replyMonitoring: { enabled: true, healthyForSending: true, status: 'healthy', lastSuccessAt: null, lastError: null },
+      sendingConfig: { dryRun: false, liveSendAllowlistActive: false, liveSendAllowlistSize: 0 },
+    });
+    renderPage();
+    await waitFor(() => expect(getAdminOverview).toHaveBeenCalled());
+    fireEvent.click(screen.getByText('Automation Status'));
+    await waitFor(() => expect(screen.getByText(/⚠ LIVE — real customer emails CAN send/)).toBeInTheDocument());
+    expect(screen.getByText(/No live-send allowlist is active — every eligible due step across every lead can send/)).toBeInTheDocument();
+  });
+
+  it('live sending with an active allowlist reports the exact restricted count, never the unrestricted warning', async () => {
+    getAutomationStatus.mockResolvedValue({
+      replyMonitoring: { enabled: true, healthyForSending: true, status: 'healthy', lastSuccessAt: null, lastError: null },
+      sendingConfig: { dryRun: false, liveSendAllowlistActive: true, liveSendAllowlistSize: 1 },
+    });
+    renderPage();
+    await waitFor(() => expect(getAdminOverview).toHaveBeenCalled());
+    fireEvent.click(screen.getByText('Automation Status'));
+    await waitFor(() => expect(screen.getByText(/⚠ LIVE — real customer emails CAN send/)).toBeInTheDocument());
+    expect(screen.getByText(/restricting real sends to 1 specific sequence\/recipient entry/)).toBeInTheDocument();
+    expect(screen.queryByText(/No live-send allowlist is active/)).not.toBeInTheDocument();
   });
 });
