@@ -700,14 +700,18 @@ test('getDryRunEligibilityReport classifies leads correctly and never sends any 
   // December 2026 Dry-Run Report enrichment (customer name/rep/status/
   // estimate date/verified-sent evidence/next step, plus unique_customers) —
   // read-only enrichment only, no new QuickBooks calls, no schema change.
-  assert.strictEqual(byLead[eligibleLead].customer_name, 'Jane Test', 'customer_name must come from the real lead row, never a truncated id');
+  // customer_name resolves from the LEAD's own first_name/last_name
+  // (never from handoff_estimates.customer_name, a QB/Handoff-side display
+  // string that can be stale or differently formatted) — makeLead's own
+  // default last_name is the per-file RUN id, not a fixed literal.
+  assert.strictEqual(byLead[eligibleLead].customer_name, `Jane ${RUN}`, 'customer_name must come from the real lead row, never a truncated id');
   assert.ok('assigned_rep' in byLead[eligibleLead], 'assigned_rep must be reported (owner display name/email, or null)');
   assert.strictEqual(byLead[eligibleLead].lead_status, 'Appointment scheduled');
   assert.ok(byLead[eligibleLead].estimate_date !== undefined, 'estimate_date must be reported');
   assert.strictEqual(byLead[eligibleLead].verified_sent_at, null, 'not yet confirmed sent — must be null, never fabricated');
   assert.strictEqual(byLead[eligibleLead].next_scheduled_step, null, 'no sequence exists yet — no next step');
 
-  assert.strictEqual(byLead[disqualifiedLead].customer_name, 'Jane Test');
+  assert.strictEqual(byLead[disqualifiedLead].customer_name, `Jane ${RUN}`);
   assert.strictEqual(byLead[disqualifiedLead].lead_status, 'Lost');
 
   assert.strictEqual(byLead[alreadyEnrolledLead].enrollment_method, 'confirm_sent');
