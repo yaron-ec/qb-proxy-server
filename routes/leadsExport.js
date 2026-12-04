@@ -29,7 +29,8 @@
 'use strict';
 
 const express = require('express');
-const { requireAuth } = require('../lib/rbac');
+const { requireAuth, requireAdmin } = require('../lib/rbac');
+const { query } = require('../db/client');
 const leadsRoute = require('./leads');
 const leadsExport = require('../lib/leadsExport');
 const leadsExportSheets = require('../lib/leadsExportSheets');
@@ -147,6 +148,40 @@ router.post('/leads/export/sheets', requireAuth, async (req, res) => {
       return res.status(501).json({ error: e.code, message: e.message });
     }
     logAndRespondUnexpectedError(e, res, 'Google Sheets export');
+  }
+});
+
+// ── GET /leads/export/audit — admin-only, read-only review of export attempts ──
+// December 2026: added specifically so a real Sheets-export success (or
+// failure) can be independently confirmed after the Domain-Wide Delegation
+// drive.file scope fix, without needing direct database access — reads the
+// SAME append-only leads_export_audit table every export attempt already
+// writes to (db/migrations/2026-88-leads-export-audit.sql). Purely a
+// SELECT — never deletes/modifies a row, never re-runs an export, never
+// re-exposes a spreadsheet to anyone but the admin viewing their own
+// already-authorized System Health / admin surface.
+router.get('/leads/export/audit', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const limit = Math.min(parseInt(req.query.limit, 10) || 25, 100);
+    const { userEmail } = req.query;
+    const params = [];
+    let where = '';
+    if (userEmail) {
+      params.push(userEmail.toLowerCase());
+      where = `WHERE lower(user_email) = $${params.length}`;
+    }
+    params.push(limit);
+    const { rows } = await query(
+      `SELECT id, user_email, format, filters_json, row_count, success, error_message, sheet_url, created_at
+       FROM leads_export_audit
+       ${where}
+       ORDER BY created_at DESC
+       LIMIT $${params.length}`,
+      params
+    );
+    res.json({ items: rows });
+  } catch (e) {
+    logAndRespondUnexpectedError(e, res, 'export audit read');
   }
 });
 

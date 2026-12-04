@@ -467,3 +467,22 @@ test('Unsupported format is rejected with 400, never silently falls back to CSV'
   const r = await api('admin', 'yaron@ecconstructiongroup.com', `/api/v1/leads/export?format=xlsx`);
   assert.strictEqual(r.status, 400);
 });
+
+test('GET /leads/export/audit: admin-only, read-only view of the leads_export_audit table — a recent export is visible with its real user/format/success/url', { skip }, async () => {
+  const leadId = await makeLead({ firstName: 'AuditView' });
+  await api('admin', 'yaron@ecconstructiongroup.com', `/api/v1/leads/export?leadIds=${leadId}&status=all`);
+  const r = await api('admin', 'yaron@ecconstructiongroup.com', `/api/v1/leads/export/audit?userEmail=yaron@ecconstructiongroup.com&limit=5`);
+  assert.strictEqual(r.status, 200);
+  const body = JSON.parse(r.text);
+  assert.ok(Array.isArray(body.items) && body.items.length > 0, 'expected at least one recorded export');
+  const match = body.items.find(i => i.format === 'csv' && i.success === true);
+  assert.ok(match, 'expected a successful csv export row');
+  assert.strictEqual(match.user_email, 'yaron@ecconstructiongroup.com');
+});
+
+test('GET /leads/export/audit: a non-admin role (sales_rep, manager, office) is denied — never exposes another user\'s export history', { skip }, async () => {
+  for (const role of ['sales_rep', 'manager', 'office']) {
+    const r = await api(role, `${RUN}.${role}@example.com`, `/api/v1/leads/export/audit`);
+    assert.strictEqual(r.status, 403, `${role} must be denied`);
+  }
+});
