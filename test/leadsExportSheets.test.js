@@ -31,10 +31,55 @@ test('getAccessToken: throws SHEETS_SUB_NOT_CONFIGURED when no impersonation mai
   });
 });
 
-test('getAccessToken: falls back to GOOGLE_CONTACTS_SUB when GOOGLE_SHEETS_EXPORT_SUB is unset', () => {
+test('getAccessToken: falls back to GOOGLE_CONTACTS_SUB when GOOGLE_SHEETS_EXPORT_SUB is unset and no requestedBySub is given', () => {
   withEnv({ GOOGLE_SHEETS_EXPORT_SUB: '', GOOGLE_CONTACTS_SUB: 'sub@example.com' }, () => {
     const m = freshModule();
     assert.strictEqual(m.resolveSub(), 'sub@example.com');
+  });
+});
+
+test('resolveSub: prefers the requesting user\'s own email over BOTH shared fallback env vars — the per-user-ownership fix', () => {
+  withEnv({ GOOGLE_SHEETS_EXPORT_SUB: 'shared1@example.com', GOOGLE_CONTACTS_SUB: 'shared2@example.com' }, () => {
+    const m = freshModule();
+    assert.strictEqual(m.resolveSub('rep@ecconstructiongroup.com'), 'rep@ecconstructiongroup.com');
+  });
+});
+
+test('resolveSub: still falls back to the shared mailboxes when no requesting user email is given (explicit opt-in only)', () => {
+  withEnv({ GOOGLE_SHEETS_EXPORT_SUB: 'shared1@example.com', GOOGLE_CONTACTS_SUB: 'shared2@example.com' }, () => {
+    const m = freshModule();
+    assert.strictEqual(m.resolveSub(undefined), 'shared1@example.com');
+    assert.strictEqual(m.resolveSub(null), 'shared1@example.com');
+    assert.strictEqual(m.resolveSub(''), 'shared1@example.com');
+  });
+});
+
+test('createLeadsExportSheet: the JWT assertion\'s "sub" claim is the REQUESTING user\'s own email, not a shared fallback mailbox — proves each export is actually owned per-user', async () => {
+  const fakeKey = JSON.stringify({ client_email: 'sa@example.iam.gserviceaccount.com', private_key: generateTestKey() });
+  await withEnv({ GOOGLE_SHEETS_EXPORT_SUB: 'shared-mailbox@example.com', GOOGLE_SERVICE_ACCOUNT_KEY: fakeKey }, async () => {
+    const m = freshModule();
+    let seenAssertionSub = null;
+    const originalFetch = global.fetch;
+    global.fetch = async (url, opts) => {
+      if (String(url).includes('oauth2.googleapis.com')) {
+        const body = new URLSearchParams(opts.body);
+        const assertion = body.get('assertion');
+        const claimPart = assertion.split('.')[1];
+        const claim = JSON.parse(Buffer.from(claimPart, 'base64url').toString('utf8'));
+        seenAssertionSub = claim.sub;
+        return { ok: true, json: async () => ({ access_token: 'fake-token', expires_in: 3600 }) };
+      }
+      if (String(url) === 'https://sheets.googleapis.com/v4/spreadsheets') {
+        return { ok: true, json: async () => ({ spreadsheetId: 'SPREADSHEET123', sheets: [{ properties: { sheetId: 0 } }] }) };
+      }
+      if (String(url).includes('/values/Leads!A1')) return { ok: true, json: async () => ({}) };
+      if (String(url).includes(':batchUpdate')) return { ok: true, json: async () => ({}) };
+      throw new Error('unexpected fetch call: ' + url);
+    };
+    try {
+      await m.createLeadsExportSheet([['First Name'], ['Jane']], 'Leads Export 2026-12-03', 'rep@ecconstructiongroup.com');
+      assert.strictEqual(seenAssertionSub, 'rep@ecconstructiongroup.com', 'the spreadsheet must be created under the REQUESTING user\'s own identity, never the shared fallback mailbox');
+    } finally { global.fetch = originalFetch; }
   });
 });
 

@@ -322,6 +322,46 @@ describe('EstimateFollowUpPanel', () => {
     expect(screen.queryByText(/^Paused:/)).not.toBeInTheDocument();
   });
 
+  it('a change-order sequence automatically stopped by the SignNow-aware check renders a friendly, honestly-caveated reason', async () => {
+    getState.mockResolvedValue({
+      state: 'stopped', replyMonitoring: HEALTHY_MONITORING,
+      sequence: {
+        id: 'seq-1', status: 'stopped', recipientEmail: 'jane@example.com', enrollmentMethod: 'auto_qb_sync_revision',
+        proposalRole: 'additional_work',
+        stoppedReason: 'signnow_signed_externally', stoppedBy: 'system:auto', steps: [],
+      },
+    });
+    render(<EstimateFollowUpPanel lead={lead()} currentUser={admin()} />);
+    await waitFor(() => expect(screen.getByText(/a SignNow document for this lead was signed\/completed after this proposal was sent/)).toBeInTheDocument());
+    expect(screen.getByText(/lead-level signal, not confirmation this exact proposal was signed/)).toBeInTheDocument();
+  });
+
+  it('an active additional_work sequence shows the SignNow-partial-detection notice, not the "no detection at all" notice', async () => {
+    getState.mockResolvedValue({
+      state: 'active', replyMonitoring: HEALTHY_MONITORING,
+      sequence: {
+        id: 'seq-1', status: 'active', recipientEmail: 'jane@example.com', enrollmentMethod: 'auto_qb_sync_revision',
+        proposalRole: 'additional_work', steps: [],
+      },
+    });
+    render(<EstimateFollowUpPanel lead={lead()} currentUser={admin()} />);
+    await waitFor(() => expect(screen.getByText(/Partial, best-effort approval\/signature detection only/)).toBeInTheDocument());
+    expect(screen.queryByText(/^No automatic approval\/signature detection:/)).not.toBeInTheDocument();
+  });
+
+  it('an active original_sale sequence still shows the "no automatic detection at all" notice, unaffected by the SignNow check', async () => {
+    getState.mockResolvedValue({
+      state: 'active', replyMonitoring: HEALTHY_MONITORING,
+      sequence: {
+        id: 'seq-1', status: 'active', recipientEmail: 'jane@example.com', enrollmentMethod: 'confirm_sent',
+        proposalRole: 'original_sale', steps: [],
+      },
+    });
+    render(<EstimateFollowUpPanel lead={lead()} currentUser={admin()} />);
+    await waitFor(() => expect(screen.getByText(/No automatic approval\/signature detection:/)).toBeInTheDocument());
+    expect(screen.queryByText(/Partial, best-effort approval\/signature detection only/)).not.toBeInTheDocument();
+  });
+
   it('a load error renders a visible error message, not a crash', async () => {
     getState.mockRejectedValue({ data: { message: 'boom' }, message: 'request_failed' });
     render(<EstimateFollowUpPanel lead={lead()} currentUser={admin()} />);

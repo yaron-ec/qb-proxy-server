@@ -1484,8 +1484,19 @@ app.use('/api/v1/platform/companies', require('./routes/platformCompanies'));
 app.use('/api/v1/platform/releases', require('./routes/platformReleases'));
 // Daily Appointment Routing — traffic-aware Google Routes API + geocoding + departure times
 app.use('/api/v1/routing', require('./routes/routing'));
-// Diagnostic endpoint (X-Proxy-Secret, no JWT) for verifying geocoding pipeline
-app.use('/routing', requireProxySecret, require('./routes/routingDiagnostic'));
+// Diagnostic endpoint (X-Proxy-Secret, OR admin/manager JWT) for verifying
+// the geocoding pipeline. December 2026 safety-review finding: this was
+// requireProxySecret, which also accepts ANY valid Railway JWT with no
+// role check (same gap QB's own legacy proxy routes had — see
+// lib/qbRouteAuth.js's header) — meaning any authenticated role, including
+// sales_rep, could call GET /routing/lead-search?name=... and bulk-dump
+// any lead's name/address/phone/geocode data by substring match, bypassing
+// resolveOwnerScope entirely. Fixed with the SAME requireProxySecretOrRole
+// pattern already proven for the QB proxy routes: the X-Proxy-Secret path
+// is unchanged (unconditional, for the trusted server-to-server/ops case);
+// the JWT path now requires admin or manager, since every route here is a
+// diagnostic/ops tool, never a routine sales_rep-facing feature.
+app.use('/routing', requireProxySecretOrRole('admin', 'manager'), require('./routes/routingDiagnostic'));
 // Stage 2: Railway CRM Deal CRUD (mounted before dealFinancials so /:id/financials still resolves)
 app.use('/api/v1/deals', require('./routes/deals')); // CRUD (mounted first: /:id matches one segment only)
 // Sale-scoped QuickBooks invoice ownership (read-only financials + mapping contract)

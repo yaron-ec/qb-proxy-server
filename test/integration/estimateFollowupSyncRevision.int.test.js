@@ -48,7 +48,7 @@ function stubModule(relPath, exportsObj) {
   require.cache[p] = { id: p, filename: p, loaded: true, exports: exportsObj };
 }
 
-let db, engine, revisionDetection, activationCutoff, owner;
+let db, engine, revisionDetection, activationCutoff, owner, eligibility;
 let companySettingsRestore = null;
 let companySettingsIdToCleanUp = null;
 const sentEmails = [];
@@ -105,6 +105,7 @@ test.before(async () => {
   engine = require(path.join(ROOT, 'lib/estimateFollowupEngine'));
   revisionDetection = require(path.join(ROOT, 'lib/estimateRevisionDetection'));
   activationCutoff = require(path.join(ROOT, 'lib/estimateFollowupActivationCutoff'));
+  eligibility = require(path.join(ROOT, 'lib/estimateFollowupEligibility'));
 
   await db.query('TRUNCATE estimate_followup_steps, estimate_followup_sequences, estimate_followup_suppressions, estimate_revision_events CASCADE');
   await db.query(`DELETE FROM handoff_estimates WHERE customer_name = 'Jane Test'`);
@@ -158,6 +159,15 @@ test.after(async () => {
   delete process.env.ESTIMATE_FOLLOWUP_REPLY_DETECTION_ENABLED;
   delete process.env.GMAIL_FROM_ADDRESS;
   await db.query(`DELETE FROM app_settings WHERE key = 'estimate_followup_activation_cutoff'`);
+  // The "co_day* template set" test (above) saves a REAL active co_day1
+  // template via saveTemplateVersion — confirmed, via a December 2026
+  // test-pollution audit, to otherwise leak into any later run of this
+  // same file (or any other file/admin view that checks for an absence
+  // of active co_day* content) sharing this disposable database. Delete
+  // every version this file ever wrote, not just deactivate the latest,
+  // so a later fresh run starts from the same "no active template" state
+  // this file's own tests assume.
+  await db.query(`DELETE FROM estimate_followup_templates WHERE template_key LIKE 'co_day%'`);
   await db.pool.end();
 });
 
@@ -210,6 +220,74 @@ test('an existing row re-synced with the IDENTICAL fingerprint is a complete no-
 
   await engine.runSyncRevisionEnrollmentScan({ triggeredBy: 'test' });
   assert.strictEqual(await engine.getSequenceForLead(leadId), null);
+});
+
+// ── December 2026 safety-review item: a historical/missing-SyncToken
+// record (should not occur in practice — QuickBooks always returns one —
+// but migration 2026-89's own design explicitly defends against it)
+// must still be recorded and still enroll correctly, honestly WITHOUT
+// duplicate protection for that one write, exactly as documented in that
+// migration's header and in recordRevisionIfQualifying's own comment.
+test('a qualifying revision with a MISSING (null) qb_sync_token is still recorded and enrolled — never silently dropped, and honestly has no duplicate protection for that one write', { skip }, async () => {
+  const leadId = await makeLead({ email: `${RUN}.nullsync@example.com` });
+  const qbEstimateId = `QBID-nullsync-${RUN}`;
+  const fpA = revisionDetection.computeProposalFingerprint({ TotalAmt: 5000, CustomerMemo: {}, Line: [] });
+  const row = await makeHandoffEstimateRow({ leadId, qbEstimateId, amount: 5000, fingerprint: null });
+
+  // A genuine new-row transition, but with no SyncToken available (the
+  // defended-against edge case) — must not throw, must still record a
+  // pending_enrollment event.
+  await engine.recordRevisionIfQualifying({
+    leadId, handoffEstimateId: row.id, qbEstimateId, qbEstimateNumber: row.qb_estimate_number,
+    isNewRow: true, previousFingerprint: null, newFingerprint: fpA, previousAmount: null, newAmount: 5000,
+    qbSyncToken: null,
+  });
+  let evRows = (await db.query(`SELECT * FROM estimate_revision_events WHERE qb_estimate_id = $1`, [qbEstimateId])).rows;
+  assert.strictEqual(evRows.length, 1, 'a missing SyncToken must never cause the event to be silently dropped');
+  assert.strictEqual(evRows[0].qb_sync_token, null);
+  assert.strictEqual(evRows[0].outcome, 'pending_enrollment');
+
+  // Honest limitation, exercised directly: calling it again with the
+  // SAME content and the SAME null SyncToken is NOT deduped (there is no
+  // partial-index entry for a null value), unlike a real SyncToken, which
+  // IS deduped (covered by the earlier "concurrent/duplicate sync" test
+  // above). This is deliberate, documented behavior, not a bug — a
+  // second row is expected here specifically because no SyncToken was
+  // available to dedupe on.
+  await engine.recordRevisionIfQualifying({
+    leadId, handoffEstimateId: row.id, qbEstimateId, qbEstimateNumber: row.qb_estimate_number,
+    isNewRow: true, previousFingerprint: null, newFingerprint: fpA, previousAmount: null, newAmount: 5000,
+    qbSyncToken: null,
+  });
+  evRows = (await db.query(`SELECT * FROM estimate_revision_events WHERE qb_estimate_id = $1`, [qbEstimateId])).rows;
+  assert.strictEqual(evRows.length, 2, 'without a SyncToken, a repeated call is NOT deduped — the documented, honest tradeoff');
+
+  // Enrollment-time safety (the "one LIVE sequence per lead/estimate"
+  // indexes — unaffected by this gap) still holds: there is never more
+  // than ONE active/paused sequence at the end. But a REAL, honestly-
+  // documented consequence of having no SyncToken to dedupe the events
+  // on: the engine has no way to tell "this is the same duplicate event
+  // again" from "this is a genuinely new revision that happens to match
+  // old content," so it treats the second event exactly like a fresh
+  // revision — superseding (stopping) the sequence the first event just
+  // created and enrolling a brand-new one in its place. The customer's
+  // 6-email schedule restarts from Day 1 rather than continuing
+  // uninterrupted; no duplicate send and no two competing live sequences
+  // occur, but the reset itself is the real, accepted cost of a missing
+  // SyncToken (never observed in practice, since QuickBooks always
+  // returns one). This is exactly why item 6 of the December 2026 safety
+  // review calls this out explicitly rather than claiming full safety.
+  await engine.runSyncRevisionEnrollmentScan({ triggeredBy: 'test' });
+  const seqRows = (await db.query(
+    `SELECT status FROM estimate_followup_sequences WHERE lead_id = $1 ORDER BY created_at ASC`, [leadId]
+  )).rows;
+  assert.strictEqual(seqRows.length, 2, 'the missing-SyncToken duplicate is treated as a fresh revision — a schedule restart, not a crash or a silently-dropped event');
+  assert.strictEqual(seqRows[0].status, 'stopped');
+  assert.strictEqual(seqRows[1].status, 'active');
+  const liveCount = (await db.query(
+    `SELECT COUNT(*)::int AS n FROM estimate_followup_sequences WHERE lead_id = $1 AND status IN ('active','paused')`, [leadId]
+  )).rows[0].n;
+  assert.strictEqual(liveCount, 1, 'never two competing LIVE sequences, even with the missing-SyncToken gap');
 });
 
 // ── #6 Historical import / baseline establishment ─────────────────────────
@@ -548,6 +626,74 @@ test('an additional_work sequence is given co_day* step keys, never sends with n
   const customerSends = sentEmails.filter((m) => (Array.isArray(m.to) ? m.to : [m.to]).includes(leadEmail));
   assert.strictEqual(customerSends.length, 1);
   assert.ok(customerSends[0].subject.includes('Approved change order follow-up'));
+});
+
+// ── December 2026 safety review item 3: SignNow-aware final eligibility
+// check, additional_work (change-order) sequences only — real Postgres,
+// a genuine signnow_documents row, end to end through
+// processEstimateFollowups' own stop-on-ineligible path. ──────────────
+test('an additional_work sequence is automatically stopped once a SignNow document for the lead is signed/completed after the proposal was sent — the new final eligibility check', { skip }, async () => {
+  const leadId = await makeLead({ email: `${RUN}.signnowstop@example.com`, status: 'Sold' });
+  const qbEstimateId = `QBID-signnowstop-${RUN}`;
+  const row = await makeHandoffEstimateRow({ leadId, qbEstimateId, amount: 2500 });
+  const fp = revisionDetection.computeProposalFingerprint({ TotalAmt: 2500, CustomerMemo: {}, Line: [] });
+
+  await engine.recordRevisionIfQualifying({
+    leadId, handoffEstimateId: row.id, qbEstimateId, qbEstimateNumber: row.qb_estimate_number,
+    isNewRow: true, previousFingerprint: null, newFingerprint: fp, previousAmount: null, newAmount: 2500,
+  });
+  await engine.runSyncRevisionEnrollmentScan({ triggeredBy: 'test' });
+  const sequence = await engine.getSequenceForLead(leadId);
+  assert.strictEqual(sequence.proposal_role, 'additional_work');
+  assert.strictEqual(sequence.status, 'active');
+
+  // A real SignNow document for this SAME lead, signed AFTER the
+  // proposal's own confirmed-sent instant — the exact signal this check
+  // reacts to. document_name/template_id deliberately carry no reference
+  // to this specific estimate — signnow_documents has no such column, by
+  // design (the honest limitation this check documents).
+  await db.query(
+    `INSERT INTO signnow_documents (lead_id, document_name, status, signed_at)
+     VALUES ($1, 'Change Order Agreement', 'completed', NOW())`,
+    [leadId]
+  );
+
+  const steps = (await engine.getStepsForSequence(sequence.id)).sort((a, b) => a.step_number - b.step_number);
+  await db.query(`UPDATE estimate_followup_steps SET due_at = NOW() - INTERVAL '1 hour' WHERE id = $1`, [steps[0].id]);
+
+  const summary = await engine.processEstimateFollowups({ dryRun: false, triggeredBy: 'test' });
+  assert.strictEqual(summary.stopped, 1, 'the due step must be caught by the eligibility re-check and stop the sequence, never send');
+  assert.strictEqual(summary.sent, 0);
+
+  const after = await engine.getSequenceForLead(leadId);
+  assert.strictEqual(after.status, 'stopped');
+  assert.strictEqual(after.stopped_reason, 'signnow_signed_externally');
+});
+
+test('an additional_work sequence is NOT stopped by a SignNow document signed BEFORE the proposal was sent (the original contract, not this change order)', { skip }, async () => {
+  const leadId = await makeLead({ email: `${RUN}.signnowbefore@example.com`, status: 'Sold' });
+  // The lead's ORIGINAL contract was signed well before this change-order
+  // proposal even existed — must never be mistaken for approval of the
+  // change order itself.
+  await db.query(
+    `INSERT INTO signnow_documents (lead_id, document_name, status, signed_at)
+     VALUES ($1, 'Home Improvement Contract', 'completed', NOW() - INTERVAL '30 days')`,
+    [leadId]
+  );
+  const qbEstimateId = `QBID-signnowbefore-${RUN}`;
+  const row = await makeHandoffEstimateRow({ leadId, qbEstimateId, amount: 1800 });
+  const fp = revisionDetection.computeProposalFingerprint({ TotalAmt: 1800, CustomerMemo: {}, Line: [] });
+
+  await engine.recordRevisionIfQualifying({
+    leadId, handoffEstimateId: row.id, qbEstimateId, qbEstimateNumber: row.qb_estimate_number,
+    isNewRow: true, previousFingerprint: null, newFingerprint: fp, previousAmount: null, newAmount: 1800,
+  });
+  await engine.runSyncRevisionEnrollmentScan({ triggeredBy: 'test' });
+  const sequence = await engine.getSequenceForLead(leadId);
+  assert.strictEqual(sequence.proposal_role, 'additional_work');
+
+  const elig = await eligibility.checkEligibilityForSend(sequence);
+  assert.strictEqual(elig.eligible, true, 'a signature that predates this proposal must never be treated as approving it');
 });
 
 // ── recordRevisionIfQualifying: no leadId means no event at all ──────────

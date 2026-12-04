@@ -125,7 +125,12 @@ router.post('/leads/export/sheets', requireAuth, async (req, res) => {
 
     const dateStr = new Date().toISOString().slice(0, 10);
     const title = `Leads Export ${dateStr}`;
-    const { url } = await leadsExportSheets.createLeadsExportSheet(sheetRows, title);
+    // Owned by the REQUESTING user's own email by default (never a shared
+    // fallback mailbox) — see lib/leadsExportSheets.js's header for why:
+    // a shared owner would let one fixed mailbox see every export from
+    // every CRM user, and would usually leave the requester unable to
+    // even open their own export's link.
+    const { url } = await leadsExportSheets.createLeadsExportSheet(sheetRows, title, req.user && req.user.email);
 
     await leadsExport.recordExportAudit({
       userId: req.user && req.user.id,

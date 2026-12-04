@@ -31,7 +31,7 @@ const DEFAULT_LEAD = {
 };
 const DEFAULT_ESTIMATE = { id: 'est-1', lead_id: 'lead-1', estimate_status: 'Pending', qb_estimate_id: 'QBE-1', customer_email: 'jane@example.com' };
 
-function makeDb({ lead = DEFAULT_LEAD, estimate = DEFAULT_ESTIMATE, suppressed = false, liveSequences = [], liveSequencesForEstimate = [], priorProposalRole = null } = {}) {
+function makeDb({ lead = DEFAULT_LEAD, estimate = DEFAULT_ESTIMATE, suppressed = false, liveSequences = [], liveSequencesForEstimate = [], priorProposalRole = null, signnowSigned = false } = {}) {
   return {
     query: async (sql, params) => {
       if (/FROM leads WHERE id = \$1/.test(sql)) return { rows: lead ? [lead] : [] };
@@ -46,6 +46,7 @@ function makeDb({ lead = DEFAULT_LEAD, estimate = DEFAULT_ESTIMATE, suppressed =
       if (/FROM estimate_followup_sequences\s+WHERE qb_estimate_id/.test(sql)) return { rows: liveSequencesForEstimate.map((id) => ({ id })) };
       if (/FROM estimate_followup_sequences\s+WHERE lead_id/.test(sql)) return { rows: liveSequences.map((id) => ({ id })) };
       if (/FROM handoff_estimates WHERE id = \$1/.test(sql)) return { rows: estimate ? [estimate] : [] };
+      if (/FROM signnow_documents/.test(sql)) return { rows: signnowSigned ? [{ id: 'doc-1' }] : [] };
       throw new Error(`unexpected query: ${sql}`);
     },
   };
@@ -361,6 +362,43 @@ test('checkEligibilityForSend: an "additional_work" sequence IS still stopped by
     const result = await m.checkEligibilityForSend({ lead_id: 'lead-1', handoff_estimate_id: 'est-1', proposal_role: 'additional_work' });
     assert.strictEqual(result.eligible, false);
     assert.match(result.reason, /^lead_status_disqualifying:Lost$/);
+  } finally { restore(); }
+});
+
+test('checkEligibilityForSend: an "additional_work" sequence is stopped when a SignNow document for this lead was signed/completed AFTER the proposal was sent — the honest, lead-level safety check', async () => {
+  const restore = stub('../db/client', makeDb({ signnowSigned: true }));
+  try {
+    const m = freshModule();
+    const result = await m.checkEligibilityForSend({
+      lead_id: 'lead-1', handoff_estimate_id: 'est-1', proposal_role: 'additional_work',
+      estimate_sent_confirmed_at: '2026-11-01T00:00:00Z',
+    });
+    assert.strictEqual(result.eligible, false);
+    assert.strictEqual(result.reason, 'signnow_signed_externally');
+  } finally { restore(); }
+});
+
+test('checkEligibilityForSend: an "additional_work" sequence with no matching signed SignNow document stays eligible', async () => {
+  const restore = stub('../db/client', makeDb({ signnowSigned: false }));
+  try {
+    const m = freshModule();
+    const result = await m.checkEligibilityForSend({
+      lead_id: 'lead-1', handoff_estimate_id: 'est-1', proposal_role: 'additional_work',
+      estimate_sent_confirmed_at: '2026-11-01T00:00:00Z',
+    });
+    assert.strictEqual(result.eligible, true);
+  } finally { restore(); }
+});
+
+test('checkEligibilityForSend: an "original_sale" sequence is NEVER affected by the SignNow check, even with a matching signed document — the check is additional_work-only by design', async () => {
+  const restore = stub('../db/client', makeDb({ signnowSigned: true }));
+  try {
+    const m = freshModule();
+    const result = await m.checkEligibilityForSend({
+      lead_id: 'lead-1', handoff_estimate_id: 'est-1', proposal_role: 'original_sale',
+      estimate_sent_confirmed_at: '2026-11-01T00:00:00Z',
+    });
+    assert.strictEqual(result.eligible, true, 'original_sale sequences are governed only by QuickBooks\' own estimate_status, never by this heuristic');
   } finally { restore(); }
 });
 
