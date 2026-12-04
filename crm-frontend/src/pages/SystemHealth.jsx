@@ -43,13 +43,14 @@ function StateBadge({ state }) {
 
 const MODULE_LABELS = {
   quickbooks: "QuickBooks", gmail: "Gmail", google_calendar: "Google Calendar",
-  google_contacts: "Google Contacts", signnow: "SignNow", handoff: "Handoff (Direct API)",
+  google_contacts: "Google Contacts", google_sheets_export: "Google Sheets Export (Leads)",
+  signnow: "SignNow", handoff: "Handoff (Direct API)",
   handoff_estimates_sync: "Handoff Estimates (via QuickBooks)",
   meta: "Meta / Facebook Lead Ads", sms: "Twilio (SMS)", website_intake: "Website Lead Intake",
 };
 
 const MODULE_ORDER = [
-  "quickbooks", "gmail", "google_calendar", "google_contacts",
+  "quickbooks", "gmail", "google_calendar", "google_contacts", "google_sheets_export",
   "signnow", "handoff", "handoff_estimates_sync", "meta", "sms", "website_intake",
 ];
 
@@ -103,6 +104,29 @@ function IntegrationCard({ moduleKey, data }) {
                 No successful sync has ever been recorded for this installation. This could mean no lead has needed syncing yet, or that sync is failing — check a specific lead's Google Contact sync status to confirm.
               </div>
             )}
+          </div>
+        )}
+        {moduleKey === "google_sheets_export" && data.service_account && data.state !== "CONNECTED" && (
+          <div className="text-xs rounded-md px-2.5 py-2 leading-snug bg-amber-50 text-amber-900 space-y-1.5 border border-amber-200">
+            <div className="font-semibold">Google Workspace admin action needed</div>
+            <div>
+              A Workspace super-admin must add the scope below to this service account's EXISTING Domain-Wide Delegation entry (never replacing its Calendar/Contacts scopes — add alongside them):
+            </div>
+            <div>
+              Client ID:{" "}
+              <code className="font-mono bg-white/70 px-1 rounded">{data.service_account.client_id || "unavailable — see client_email below"}</code>
+            </div>
+            {data.service_account.client_email && (
+              <div>
+                Service account email: <code className="font-mono bg-white/70 px-1 rounded">{data.service_account.client_email}</code>
+              </div>
+            )}
+            <div>
+              Scope to add: <code className="font-mono bg-white/70 px-1 rounded">{data.required_scope}</code>
+            </div>
+            <div>
+              Steps: admin.google.com → Security → Access and data control → API controls → Domain-wide delegation → find the entry with this Client ID → add the scope above to its existing comma-separated OAuth Scopes list → Authorize. CSV export is completely unaffected either way.
+            </div>
           </div>
         )}
         {data.recency && moduleKey === "handoff_estimates_sync" && (

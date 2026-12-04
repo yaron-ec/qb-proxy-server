@@ -41,7 +41,7 @@ require.cache[companyConfigPath] = {
 delete require.cache[require.resolve('../lib/systemHealthChecks')];
 const {
   deriveState, getIntegrationHealth, MODULE_FLAG_ENFORCED,
-  checkQuickBooks, checkGmail, checkGoogleCalendar, checkGoogleContacts,
+  checkQuickBooks, checkGmail, checkGoogleCalendar, checkGoogleContacts, checkGoogleSheetsExport,
   checkSignNow, checkHandoff, checkHandoffEstimatesSync, checkTwilio, checkMeta, checkWebsiteIntake,
 } = require('../lib/systemHealthChecks');
 
@@ -545,6 +545,95 @@ test('checkGoogleContacts: the live check never calls findContact() directly -- 
   const nextFn = source.indexOf('// ── SignNow', idx);
   const block = source.slice(idx, nextFn);
   assert.ok(!/contactsClient\.findContact\(/.test(block), 'checkGoogleContacts must not delegate to findContact(), which returns null instead of throwing on a non-ok response');
+});
+
+// ── checkGoogleSheetsExport — the December 2026 "Export to Sheets" authorization-failure incident ──
+test('checkGoogleSheetsExport: GOOGLE_SERVICE_ACCOUNT_KEY missing -> not configured, required_scope still reported', async () => {
+  await withEnv({ GOOGLE_SERVICE_ACCOUNT_KEY: undefined }, async () => {
+    delete process.env.GOOGLE_SERVICE_ACCOUNT_KEY;
+    const result = await checkGoogleSheetsExport({ verify: true });
+    assert.strictEqual(result.credential_present, false);
+    assert.deepStrictEqual(result.missing_env, ['GOOGLE_SERVICE_ACCOUNT_KEY']);
+    assert.strictEqual(result.service_account, null);
+    assert.strictEqual(result.required_scope, 'https://www.googleapis.com/auth/drive.file');
+  });
+});
+
+test('checkGoogleSheetsExport: key present -> surfaces client_email/client_id (never private_key) regardless of verify', async () => {
+  await withEnv({
+    GOOGLE_SERVICE_ACCOUNT_KEY: JSON.stringify({ client_email: 'sa@project.iam.gserviceaccount.com', client_id: '123456789012345678901', private_key: 'SHOULD-NEVER-APPEAR-ANYWHERE' }),
+    GOOGLE_CONTACTS_SUB: undefined,
+    GOOGLE_SHEETS_EXPORT_SUB: undefined,
+  }, async () => {
+    delete process.env.GOOGLE_CONTACTS_SUB;
+    delete process.env.GOOGLE_SHEETS_EXPORT_SUB;
+    const result = await checkGoogleSheetsExport({ verify: false });
+    assert.strictEqual(result.credential_present, true);
+    assert.deepStrictEqual(result.service_account, { client_email: 'sa@project.iam.gserviceaccount.com', client_id: '123456789012345678901' });
+    assert.ok(!JSON.stringify(result).includes('SHOULD-NEVER-APPEAR-ANYWHERE'), 'private_key must never be surfaced by this check');
+  });
+});
+
+test('checkGoogleSheetsExport: no GOOGLE_SHEETS_EXPORT_SUB/GOOGLE_CONTACTS_SUB -> live check degrades gracefully, never claims exports are broken', async () => {
+  await withEnv({
+    GOOGLE_SERVICE_ACCOUNT_KEY: JSON.stringify({ client_email: 'sa@project.iam.gserviceaccount.com', client_id: '1' }),
+    GOOGLE_CONTACTS_SUB: undefined,
+    GOOGLE_SHEETS_EXPORT_SUB: undefined,
+  }, async () => {
+    delete process.env.GOOGLE_CONTACTS_SUB;
+    delete process.env.GOOGLE_SHEETS_EXPORT_SUB;
+    const result = await checkGoogleSheetsExport({ verify: true });
+    assert.strictEqual(result.live_check.ok, false);
+    assert.strictEqual(result.live_check.degraded, true);
+    assert.match(result.live_check.message, /does not mean exports are broken/);
+  });
+});
+
+test('checkGoogleSheetsExport: verify:true + sub configured -> calls leadsExportSheets.getAccessToken(sub), reports CONNECTED on success', async () => {
+  const restore = stub('../lib/leadsExportSheets', { getAccessToken: async (sub) => `tok-for-${sub}` });
+  try {
+    await withEnv({
+      GOOGLE_SERVICE_ACCOUNT_KEY: JSON.stringify({ client_email: 'sa@project.iam.gserviceaccount.com', client_id: '1' }),
+      GOOGLE_CONTACTS_SUB: 'ops@example.com',
+    }, async () => {
+      const result = await checkGoogleSheetsExport({ verify: true });
+      assert.strictEqual(result.live_check.ok, true);
+      assert.strictEqual(deriveState({ moduleEnabled: true, flagEnforced: false, result }), 'CONNECTED');
+    });
+  } finally { restore(); }
+});
+
+test('checkGoogleSheetsExport: verify:true + the real SHEETS_SCOPE_NOT_CONFIGURED failure -> reported as a genuine (not degraded/transient) failure, with the exact remediation message intact', async () => {
+  const err = new Error('Google Sheets export failed to authorize for "ops@example.com". This means EITHER (1) a Google Workspace admin has not yet added "https://www.googleapis.com/auth/drive.file"...');
+  err.code = 'SHEETS_SCOPE_NOT_CONFIGURED';
+  const restore = stub('../lib/leadsExportSheets', { getAccessToken: async () => { throw err; } });
+  try {
+    await withEnv({
+      GOOGLE_SERVICE_ACCOUNT_KEY: JSON.stringify({ client_email: 'sa@project.iam.gserviceaccount.com', client_id: '987654321' }),
+      GOOGLE_CONTACTS_SUB: 'ops@example.com',
+    }, async () => {
+      const result = await checkGoogleSheetsExport({ verify: true });
+      assert.strictEqual(result.live_check.ok, false);
+      assert.strictEqual(result.live_check.degraded, false, 'a missing DWD scope grant is not transient — it will never self-resolve, so it must not be reported DEGRADED');
+      assert.strictEqual(result.live_check.detail.code, 'SHEETS_SCOPE_NOT_CONFIGURED');
+      assert.match(result.live_check.message, /drive\.file/);
+      assert.strictEqual(deriveState({ moduleEnabled: true, flagEnforced: false, result }), 'DISCONNECTED');
+    });
+  } finally { restore(); }
+});
+
+test('checkGoogleSheetsExport: wired into getIntegrationHealth under the "google_sheets_export" key with service_account/required_scope passed through', async () => {
+  await withEnv({
+    GOOGLE_SERVICE_ACCOUNT_KEY: JSON.stringify({ client_email: 'sa@project.iam.gserviceaccount.com', client_id: '42' }),
+  }, async () => {
+    const all = await getIntegrationHealth({ verify: false });
+    assert.ok(all.google_sheets_export, 'google_sheets_export must be present in the integration health map');
+    assert.strictEqual(all.google_sheets_export.service_account.client_id, '42');
+    assert.strictEqual(all.google_sheets_export.required_scope, 'https://www.googleapis.com/auth/drive.file');
+    // Every OTHER integration must never suddenly carry these two new fields.
+    assert.strictEqual(all.quickbooks.service_account, null);
+    assert.strictEqual(all.google_contacts.service_account, null);
+  });
 });
 
 test('checkGoogleContacts: GOOGLE_SERVICE_ACCOUNT_KEY missing entirely -> sub_configured is still false (never undefined)', async () => {

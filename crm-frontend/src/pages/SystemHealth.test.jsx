@@ -425,6 +425,43 @@ describe('SystemHealth', () => {
     expect(screen.queryByText(/real, historical proof/)).toBeFalsy();
   });
 
+  it('Google Sheets Export DISCONNECTED (missing DWD scope) shows the exact Client ID, service account email and scope to add, never Connected', async () => {
+    get.mockResolvedValue(fixture({
+      integrations: {
+        google_sheets_export: integration({
+          module_enabled: true, flag_enforced: false, state: 'DISCONNECTED',
+          credential_source: 'service_account', missing_env: [], supports_live_check: true,
+          live_check: { ok: false, degraded: false, message: 'Google Sheets export failed to authorize for "ops@example.com"...', checked_at: new Date().toISOString() },
+          service_account: { client_email: 'sa-123@acme-project.iam.gserviceaccount.com', client_id: '109876543210987654321' },
+          required_scope: 'https://www.googleapis.com/auth/drive.file',
+        }),
+      },
+    }));
+    render(<SystemHealth />);
+    await waitFor(() => expect(screen.getByText(/Workspace admin action needed/)).toBeTruthy());
+    expect(screen.getByText(/109876543210987654321/)).toBeTruthy();
+    expect(screen.getByText(/sa-123@acme-project\.iam\.gserviceaccount\.com/)).toBeTruthy();
+    expect(screen.getByText(/drive\.file/)).toBeTruthy();
+    expect(screen.queryByText('Connected')).toBeFalsy();
+  });
+
+  it('Google Sheets Export CONNECTED never shows the admin-action remediation block', async () => {
+    get.mockResolvedValue(fixture({
+      integrations: {
+        google_sheets_export: integration({
+          module_enabled: true, flag_enforced: false, state: 'CONNECTED',
+          credential_source: 'service_account', missing_env: [], supports_live_check: true,
+          live_check: { ok: true, degraded: false, message: 'Verified.', checked_at: new Date().toISOString() },
+          service_account: { client_email: 'sa-123@acme-project.iam.gserviceaccount.com', client_id: '109876543210987654321' },
+          required_scope: 'https://www.googleapis.com/auth/drive.file',
+        }),
+      },
+    }));
+    render(<SystemHealth />);
+    await waitFor(() => expect(screen.getByText('Google Sheets Export (Leads)')).toBeTruthy());
+    expect(screen.queryByText(/Workspace admin action needed/)).toBeFalsy();
+  });
+
   it('Google Contacts with GOOGLE_CONTACTS_SUB configured never shows the explanatory gap note', async () => {
     get.mockResolvedValue(fixture({
       integrations: {
