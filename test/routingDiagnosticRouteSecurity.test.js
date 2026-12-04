@@ -4,8 +4,12 @@
 /**
  * routingDiagnosticRouteSecurity.test.js — source-level proof that
  * server.js mounts the /routing diagnostic router (routes/routingDiagnostic.js)
- * behind requireProxySecretOrRole('admin', 'manager'), not the unrestricted
- * requireProxySecret it used before the December 2026 safety-review fix.
+ * behind requireProxySecretOrRole('admin'), not the unrestricted
+ * requireProxySecret it used before the December 2026 safety-review fix,
+ * and not the ('admin', 'manager') variant that same fix originally used
+ * (narrowed to admin-only once the ownership policy made manager's access
+ * scoped, not unrestricted — this router's own searches/dumps have no
+ * ownership scoping of any kind, by design).
  *
  * December 2026 finding: requireProxySecret accepts EITHER the
  * server-to-server X-Proxy-Secret header OR any valid Railway JWT, with no
@@ -32,11 +36,11 @@ const path = require('path');
 
 const SOURCE = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
 
-test('/routing diagnostic mount uses requireProxySecretOrRole(\'admin\', \'manager\'), never the unrestricted requireProxySecret', () => {
+test('/routing diagnostic mount uses requireProxySecretOrRole(\'admin\'), never the unrestricted requireProxySecret and never a broader role list', () => {
   const re = /app\.use\('\/routing',\s*(.+?),\s*require\('\.\/routes\/routingDiagnostic'\)\)/;
   const m = SOURCE.match(re);
   assert.ok(m, 'expected to find the /routing diagnostic mount in server.js');
-  assert.match(m[1], /^requireProxySecretOrRole\('admin',\s*'manager'\)$/, 'must use the role-gated variant, not bare requireProxySecret');
+  assert.match(m[1], /^requireProxySecretOrRole\('admin'\)$/, 'must be admin-only — this router has no per-lead ownership scoping of its own, so any broader role would bypass the manager-scoped ownership policy');
 });
 
 test('/api/v1/routing (the real, sales-rep-facing Daily Map feature) is NOT behind requireProxySecretOrRole — it stays reachable by every authenticated role, scoped internally instead', () => {

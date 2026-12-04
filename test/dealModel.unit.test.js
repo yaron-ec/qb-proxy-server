@@ -76,11 +76,15 @@ test('validateDealPayload: invalid payment_status / revenue_source / lead_cost_t
 });
 
 // ── RBAC (target business rules) ────────────────────────────────────────────
-test('canAccessDeal: admin/manager true; office false', () => {
+// December 2026 ownership-policy correction: manager was previously
+// unconditionally true here, same as admin — now scoped exactly like
+// sales_rep (assigned_rep/created_by match), never a blanket exception.
+test('canAccessDeal: admin true unconditionally; office false; manager scoped like sales_rep (no longer unconditional)', () => {
   const deal = { assigned_rep: 'Yaron', created_by: 'a@x.com' };
   return m.canAccessDeal({ role: 'admin', email: 'a@x.com' }, deal) === true
-    && m.canAccessDeal({ role: 'manager', email: 'b@x.com' }, deal) === true
-    && m.canAccessDeal({ role: 'office', email: 'c@x.com' }, deal) === false;
+    && m.canAccessDeal({ role: 'office', email: 'c@x.com' }, deal) === false
+    && m.canAccessDeal({ role: 'manager', email: 'b@x.com' }, deal) === false
+    && m.canAccessDeal({ role: 'manager', email: 'other@x.com', full_name: 'Yaron' }, deal) === true;
 });
 
 test('canAccessDeal: sales_rep by assigned_rep email match (case-insensitive)', () => {
@@ -110,10 +114,14 @@ test('canWriteDeal: create allowed for admin/manager/sales_rep; office denied', 
     && m.canWriteDeal({ role: 'office' }, null, 'create') === false;
 });
 
-test('canWriteDeal: update — admin yes, manager YES (target rule), sales_rep own yes, office no', () => {
+// December 2026 ownership-policy correction: manager's "update" permission
+// was previously unconditional (admin-equivalent) — now scoped exactly
+// like sales_rep (own deals only, via canAccessDeal).
+test('canWriteDeal: update — admin yes (any deal), manager/sales_rep own deal only (no longer unconditional for manager), office no', () => {
   const deal = { assigned_rep: 'yaron@ecconstructiongroup.com', created_by: 'y@x.com' };
   return m.canWriteDeal({ role: 'admin' }, deal, 'update') === true
-    && m.canWriteDeal({ role: 'manager' }, deal, 'update') === true
+    && m.canWriteDeal({ role: 'manager', email: 'yaron@ecconstructiongroup.com', id: 'u' }, deal, 'update') === true
+    && m.canWriteDeal({ role: 'manager', email: 'someone-else@x.com', id: 'u2' }, deal, 'update') === false
     && m.canWriteDeal({ role: 'sales_rep', email: 'yaron@ecconstructiongroup.com', id: 'u' }, deal, 'update') === true
     && m.canWriteDeal({ role: 'office' }, deal, 'update') === false;
 });

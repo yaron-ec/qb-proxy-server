@@ -41,9 +41,9 @@ require.cache[rbacPath] = {
   exports: {
     requireAuth: (req, res, next) => {
       const auth = req.headers.authorization || '';
-      if (!auth.startsWith('Bearer admin') && !auth.startsWith('Bearer rep')) return res.status(401).json({ error: 'unauthorized' });
-      req.user = auth.startsWith('Bearer rep')
-        ? { sub: 'u2', email: 'rep@ecconstructiongroup.com', role: 'sales_rep' }
+      if (!auth.startsWith('Bearer admin') && !auth.startsWith('Bearer rep') && !auth.startsWith('Bearer manager')) return res.status(401).json({ error: 'unauthorized' });
+      req.user = auth.startsWith('Bearer rep') ? { sub: 'u2', email: 'rep@ecconstructiongroup.com', role: 'sales_rep' }
+        : auth.startsWith('Bearer manager') ? { sub: 'u3', email: 'mgr@ecconstructiongroup.com', role: 'manager' }
         : { sub: 'u1', email: 'yaron@ecconstructiongroup.com', role: 'admin' };
       next();
     },
@@ -145,6 +145,7 @@ require.cache[dbPath] = { id: dbPath, filename: dbPath, loaded: true, exports: {
 
 const ADMIN = { Authorization: 'Bearer admin' };
 const REP = { Authorization: 'Bearer rep' };
+const MANAGER = { Authorization: 'Bearer manager' };
 
 function req(server, method, pathStr, { headers = {}, body } = {}) {
   return new Promise((resolve, reject) => {
@@ -270,6 +271,27 @@ function startServer(routerPath, mountPath) {
     } finally { s.close(); }
   });
 
+  // December 2026 ownership-policy audit finding: this DELETE route
+  // previously had NO deal-ownership scoping at all — it passed the role
+  // gate (requireRole('admin','manager')) and then deleted unconditionally,
+  // never calling checkDealScope. Proves the fix: a manager who passes the
+  // role gate is STILL denied when checkDealScope reports the deal isn't
+  // theirs (dealScopeResult:false here simulates exactly that), and the
+  // row is confirmed untouched.
+  test('deal_expenses: a manager who passes the role gate is still denied delete when checkDealScope denies the specific deal (the ownership gap this pass fixed)', async () => {
+    resetTables();
+    dealScopeResult = { allowed: true };
+    const s = await startServer('../routes/dealExpenses', '/api/v1/deal-expenses');
+    try {
+      const create = await req(s, 'POST', '/api/v1/deal-expenses', { headers: ADMIN, body: { deal_id: 'deal-1', vendor_name: 'V', amount: 100 } });
+      const id = create.body.expense.id;
+      dealScopeResult = { allowed: false }; // simulate: this deal is NOT the manager's own
+      const del = await req(s, 'DELETE', `/api/v1/deal-expenses/${id}`, { headers: MANAGER });
+      assert.strictEqual(del.status, 403);
+      assert.strictEqual(tables.deal_expenses.length, 1, 'the row must still exist — the delete must never reach the database when ownership is denied');
+    } finally { s.close(); }
+  });
+
   test('deal_expenses: forbidden deal scope blocks create/edit', async () => {
     resetTables();
     dealScopeResult = { allowed: false };
@@ -299,6 +321,25 @@ function startServer(routerPath, mountPath) {
       const del = await req(s, 'DELETE', `/api/v1/deal-expense-payments/${id}`, { headers: ADMIN });
       assert.strictEqual(del.status, 200);
       assert.strictEqual(tables.deal_expense_payments.length, 0);
+    } finally { s.close(); }
+  });
+
+  // December 2026 ownership-policy audit finding — same gap as
+  // deal_expenses above: this DELETE route previously had NO
+  // deal-ownership scoping at all.
+  test('deal_expense_payments: a manager who passes the role gate is still denied delete when checkDealScope denies the specific deal (the ownership gap this pass fixed)', async () => {
+    resetTables();
+    dealScopeResult = { allowed: true };
+    const s = await startServer('../routes/dealExpensePayments', '/api/v1/deal-expense-payments');
+    try {
+      const create = await req(s, 'POST', '/api/v1/deal-expense-payments', {
+        headers: ADMIN, body: { deal_id: 'deal-1', expense_id: 'exp-1', amount: 400, payment_method: 'Zelle', reference_number: 'JPM99cwk7fh5' },
+      });
+      const id = create.body.payment.id;
+      dealScopeResult = { allowed: false }; // simulate: this deal is NOT the manager's own
+      const del = await req(s, 'DELETE', `/api/v1/deal-expense-payments/${id}`, { headers: MANAGER });
+      assert.strictEqual(del.status, 403);
+      assert.strictEqual(tables.deal_expense_payments.length, 1, 'the row must still exist — the delete must never reach the database when ownership is denied');
     } finally { s.close(); }
   });
 

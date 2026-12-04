@@ -159,8 +159,19 @@ router.put('/:id', async (req, res) => {
 });
 
 // ── DELETE /:id ──────────────────────────────────────────────────────────────
+// December 2026 ownership-policy audit finding: this route previously had
+// NO deal-ownership scoping at all — any admin/manager could delete ANY
+// deal's expense row by id, regardless of whose deal it was. Fixed to
+// match the GET/PUT routes above: look up the row's own deal_id first,
+// then apply the SAME checkDealScope every other route in this file uses
+// (a manager is now scoped to their own deals, never a blanket exception).
 router.delete('/:id', requireRole('admin', 'manager'), async (req, res) => {
   try {
+    const existing = await query('SELECT id, deal_id FROM deal_expenses WHERE id = $1', [req.params.id]);
+    if (!existing.rows[0]) return res.status(404).json({ error: 'not_found' });
+    const access = await checkDealScope(req.user, existing.rows[0].deal_id);
+    if (!access.allowed) return res.status(403).json({ error: 'forbidden' });
+
     await query('DELETE FROM deal_expenses WHERE id = $1', [req.params.id]);
     res.json({ success: true, id: req.params.id });
   } catch (e) {

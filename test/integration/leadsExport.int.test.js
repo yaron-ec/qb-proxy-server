@@ -342,10 +342,10 @@ test('Authorization: a sales_rep can only export their OWN owned leads, never an
   assert.ok(!names.includes('NotMine'), 'a sales_rep must never see another rep\'s lead in the export, even when explicitly requested by id');
 });
 
-test('Authorization: admin/manager export is company-wide — sees leads from multiple owners', { skip }, async () => {
+test('Authorization: admin export is company-wide — sees leads from multiple owners', { skip }, async () => {
   const leadA = await makeLead({ owner: ownerId, firstName: 'OwnerALead' });
   const leadB = await makeLead({ owner: otherOwnerId, firstName: 'OwnerBLead' });
-  const r = await api('manager', 'manager@example.com', `/api/v1/leads/export?leadIds=${leadA},${leadB}`);
+  const r = await api('admin', 'admin@example.com', `/api/v1/leads/export?leadIds=${leadA},${leadB}`);
   assert.strictEqual(r.status, 200);
   const table = parseCsv(r.text);
   const names = table.slice(1).map(row => row[0]);
@@ -353,15 +353,30 @@ test('Authorization: admin/manager export is company-wide — sees leads from mu
   assert.ok(names.includes('OwnerBLead'));
 });
 
-test('Authorization: office role is company-wide, read-only (export is a read — never denied)', { skip }, async () => {
-  const leadA = await makeLead({ owner: ownerId, firstName: 'OfficeSeesA' });
-  const leadB = await makeLead({ owner: otherOwnerId, firstName: 'OfficeSeesB' });
-  const r = await api('office', 'office@example.com', `/api/v1/leads/export?leadIds=${leadA},${leadB}`);
+// December 2026 ownership-policy correction: manager is now scoped to
+// their own assigned leads only, exactly like sales_rep — no longer
+// company-wide (the policy this test previously asserted was reversed).
+test('Authorization: manager export is scoped to their OWN owned leads only, never another owner\'s (no longer company-wide)', { skip }, async () => {
+  const leadA = await makeLead({ owner: ownerId, firstName: 'ManagerOwnLead' });
+  const leadB = await makeLead({ owner: otherOwnerId, firstName: 'ManagerNotOwnLead' });
+  const r = await api('manager', ownerEmail, `/api/v1/leads/export?leadIds=${leadA},${leadB}`);
   assert.strictEqual(r.status, 200);
   const table = parseCsv(r.text);
   const names = table.slice(1).map(row => row[0]);
-  assert.ok(names.includes('OfficeSeesA'));
-  assert.ok(names.includes('OfficeSeesB'));
+  assert.ok(names.includes('ManagerOwnLead'), 'a manager must still see their own leads');
+  assert.ok(!names.includes('ManagerNotOwnLead'), 'a manager must never see another owner\'s lead in the export, even when explicitly requested by id');
+});
+
+// December 2026 ownership-policy correction: "no unrestricted company-wide
+// lead access unless explicitly authorized" — office is now denied by
+// default for lead export, matching lib/recordAccess.js's own corrected
+// resolveOwnerScope (previously office={ownerFilter:null,readOnly:true},
+// which this test used to assert as "never denied for reads").
+test('Authorization: office is denied (no unrestricted company-wide lead export by default)', { skip }, async () => {
+  const leadA = await makeLead({ owner: ownerId, firstName: 'OfficeShouldNotSeeA' });
+  const leadB = await makeLead({ owner: otherOwnerId, firstName: 'OfficeShouldNotSeeB' });
+  const r = await api('office', 'office@example.com', `/api/v1/leads/export?leadIds=${leadA},${leadB}`);
+  assert.strictEqual(r.status, 403);
 });
 
 test('Authorization: an unrecognized/garbage role is denied with 403, never falls through to unrestricted access', { skip }, async () => {

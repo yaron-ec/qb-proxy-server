@@ -8,7 +8,8 @@
  *   PUT    /api/v1/invoices/:id         update an invoice
  *   DELETE /api/v1/invoices/:id         delete an invoice
  *
- * Auth: Railway JWT (requireAuth). Admin/manager/office read+write; sales_rep own leads only.
+ * Auth: Railway JWT (requireAuth). Admin: all. manager/sales_rep: own
+ * leads/deals only. office: denied — see checkInvoiceAccess below.
  */
 'use strict';
 
@@ -24,11 +25,19 @@ const router = express.Router();
 // An invoice may carry both lead_id and deal_id, or just lead_id. Resolve
 // ownership via lead_id when present (the more common case), falling back
 // to deal_id — mirrors routes/tasks.js#checkTaskAccess. An invoice with
-// neither is only visible to admin/manager (no ownership signal to check a
-// sales_rep against — fail closed, not open).
+// neither is only visible to admin (no ownership signal to check a
+// manager/sales_rep against — fail closed, not open).
+//
+// December 2026 ownership-policy correction: manager previously short-
+// circuited to { allowed: true } here, unconditionally — the SAME gap as
+// routes/tasks.js#checkTaskAccess, granting a manager unrestricted access
+// to every invoice regardless of lead/deal ownership. Removed; manager now
+// falls through to the SAME checkLeadScope/checkDealScope check as
+// sales_rep, which already correctly scopes manager (lib/recordAccess.js,
+// lib/dealModel.js).
 async function checkInvoiceAccess(user, invoice, { allowReadOnly = true } = {}) {
   const role = String((user && user.role) || '').toLowerCase();
-  if (role === 'admin' || role === 'manager') return { allowed: true };
+  if (role === 'admin') return { allowed: true };
   if (invoice.lead_id) {
     const r = await checkLeadScope(user, invoice.lead_id);
     if (r.allowed && r.readOnly && !allowReadOnly) return { allowed: false, reason: 'read_only_role' };

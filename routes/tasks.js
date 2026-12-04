@@ -8,7 +8,8 @@
  *   PUT    /api/v1/tasks/:id            update a task
  *   DELETE /api/v1/tasks/:id            delete a task
  *
- * Auth: Railway JWT (requireAuth). Owner-scoped via lead_id.
+ * Auth: Railway JWT (requireAuth). Owner-scoped via lead_id/deal_id.
+ * Admin: all. manager/sales_rep: own leads/deals only.
  */
 'use strict';
 
@@ -21,11 +22,18 @@ const router = express.Router();
 
 // A task may be scoped by lead_id, by deal_id, or (rarely) neither. Resolve
 // ownership via whichever scope the row actually carries; a task with
-// neither is only visible to admin/manager (no ownership signal to check a
-// sales_rep against — fail closed, not open).
+// neither is only visible to admin (no ownership signal to check a
+// manager/sales_rep against — fail closed, not open).
+//
+// December 2026 ownership-policy correction: manager previously short-
+// circuited to { allowed: true } here, unconditionally — granting a
+// manager unrestricted access to every task regardless of lead/deal
+// ownership. Removed; manager now falls through to the SAME
+// checkLeadScope/checkDealScope check as sales_rep, which already
+// correctly scopes manager (lib/recordAccess.js, lib/dealModel.js).
 async function checkTaskAccess(user, task, { allowReadOnly = true } = {}) {
   const role = String((user && user.role) || '').toLowerCase();
-  if (role === 'admin' || role === 'manager') return { allowed: true };
+  if (role === 'admin') return { allowed: true };
   if (task.lead_id) {
     const r = await checkLeadScope(user, task.lead_id);
     if (r.allowed && r.readOnly && !allowReadOnly) return { allowed: false, reason: 'read_only_role' };
