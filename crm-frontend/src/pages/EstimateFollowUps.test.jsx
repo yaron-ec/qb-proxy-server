@@ -21,6 +21,9 @@ const setActivationCutoff = vi.fn();
 const listTemplates = vi.fn();
 const getTemplateHistory = vi.fn();
 const saveTemplate = vi.fn();
+const getAutomationStatus = vi.fn();
+const getAmbiguousReplies = vi.fn();
+const getPostAppointmentSyncStatus = vi.fn();
 vi.mock('@/api/railway/estimateFollowups', () => ({
   getAdminOverview: (...a) => getAdminOverview(...a),
   getDryRunReport: (...a) => getDryRunReport(...a),
@@ -29,6 +32,9 @@ vi.mock('@/api/railway/estimateFollowups', () => ({
   listTemplates: (...a) => listTemplates(...a),
   getTemplateHistory: (...a) => getTemplateHistory(...a),
   saveTemplate: (...a) => saveTemplate(...a),
+  getAutomationStatus: (...a) => getAutomationStatus(...a),
+  getAmbiguousReplies: (...a) => getAmbiguousReplies(...a),
+  getPostAppointmentSyncStatus: (...a) => getPostAppointmentSyncStatus(...a),
 }));
 
 beforeEach(() => {
@@ -40,6 +46,9 @@ beforeEach(() => {
   listTemplates.mockReset();
   getTemplateHistory.mockReset();
   saveTemplate.mockReset();
+  getAutomationStatus.mockReset();
+  getAmbiguousReplies.mockReset();
+  getPostAppointmentSyncStatus.mockReset();
   getAdminOverview.mockResolvedValue({ counts: { active: 2, paused: 1, completed: 0, stopped: 1 }, total: 4, sequences: [] });
   getDryRunReport.mockResolvedValue({ generated_at: '2026-11-10T00:00:00Z', by_state: {}, total: 0, leads: [] });
   getActivationCutoff.mockResolvedValue({ cutoffAt: null, maxAgeDays: 14, setBy: null, setAt: null });
@@ -49,6 +58,12 @@ beforeEach(() => {
       { stepNumber: 2, dayOffset: 3, templateKey: 'day3', template: { version: 1, subject: 'Any questions about your project?', body_html: '<p>Hi again</p>' } },
     ],
   });
+  getAutomationStatus.mockResolvedValue({
+    replyMonitoring: { enabled: true, healthyForSending: true, status: 'healthy', lastSuccessAt: null, lastError: null },
+    sendingConfig: { dryRun: true, liveSendAllowlistActive: false, liveSendAllowlistSize: 0 },
+  });
+  getAmbiguousReplies.mockResolvedValue({ ambiguousReplies: [] });
+  getPostAppointmentSyncStatus.mockResolvedValue({ counts: {}, overdue: [], failed: [] });
 });
 
 describe('EstimateFollowUps page — role gating', () => {
@@ -115,12 +130,12 @@ describe('EstimateFollowUps page — dry-run report tab', () => {
         {
           lead_id: 'lead-1', estimate_id: 'est-1', qb_estimate_number: '101', state: 'eligible_awaiting_sent_confirmation',
           reasons: [], customer_name: 'Alex Eligible', assigned_rep: 'Jordan Smith', lead_status: 'Appointment scheduled',
-          estimate_date: '2026-11-01', verified_sent_at: null, qb_email_delivery_time: null, next_scheduled_step: null,
+          estimate_date: '2026-11-01', qualifying_sync_timestamp: null, qb_email_delivery_time: null, next_scheduled_step: null,
         },
         {
           lead_id: 'lead-2', estimate_id: 'est-2', qb_estimate_number: '102', state: 'not_eligible',
           reasons: ['lead_status_disqualifying:Lost'], customer_name: 'Sam Disqualified', assigned_rep: null,
-          lead_status: 'Lost', estimate_date: '2026-10-15', verified_sent_at: null, qb_email_delivery_time: null, next_scheduled_step: null,
+          lead_status: 'Lost', estimate_date: '2026-10-15', qualifying_sync_timestamp: null, qb_email_delivery_time: null, next_scheduled_step: null,
         },
       ],
     });
@@ -141,6 +156,50 @@ describe('EstimateFollowUps page — dry-run report tab', () => {
     expect(screen.getAllByText('2', { selector: 'strong' }).length).toBe(2);
   });
 
+  it('surfaces proposal_type, the baseline warning banner, and pending_sync_enrollment — never labels a row "Verified Sent"', async () => {
+    getDryRunReport.mockResolvedValue({
+      generated_at: '2026-12-01T00:00:00Z',
+      by_state: { pending_sync_enrollment: 1, already_enrolled: 1 },
+      total: 2,
+      unique_customers: 2,
+      pending_estimates_without_baseline: 3,
+      leads: [
+        {
+          lead_id: 'lead-3', estimate_id: 'est-3', qb_estimate_number: '103', state: 'pending_sync_enrollment',
+          reasons: [], customer_name: 'Pat Pending', assigned_rep: 'Jordan Smith', lead_status: 'Appointment scheduled',
+          proposal_type: 'original_sale', estimate_date: '2026-11-20',
+          qualifying_sync_timestamp: '2026-11-21T10:00:00Z', next_scheduled_step: null,
+        },
+        {
+          lead_id: 'lead-4', estimate_id: 'est-4', qb_estimate_number: '104', state: 'already_enrolled',
+          reasons: [], customer_name: 'Chris Sold', assigned_rep: null, lead_status: 'Sold',
+          proposal_role: 'additional_work', estimate_date: '2026-11-18',
+          qualifying_sync_timestamp: '2026-11-19T10:00:00Z', enrollment_method: 'auto_qb_sync_revision',
+          sequence_status: 'active', next_scheduled_step: null,
+        },
+      ],
+    });
+    renderPage();
+    await waitFor(() => expect(getAdminOverview).toHaveBeenCalled());
+    fireEvent.click(screen.getByText('Dry-Run Report'));
+    fireEvent.click(screen.getByText('Run Report'));
+    await waitFor(() => expect(screen.getByText('103')).toBeInTheDocument());
+
+    // Proposal-type column renders the human label for both roles.
+    expect(screen.getByText('Original Sale')).toBeInTheDocument();
+    expect(screen.getByText('Change Order / Additional Work')).toBeInTheDocument();
+
+    // The baseline-establishment warning banner shows the real count.
+    expect(screen.getByText('3')).toBeInTheDocument();
+    expect(screen.getByText(/no content-revision baseline on file yet/)).toBeInTheDocument();
+
+    // Never the old "Verified Sent" header — a sync event is never
+    // described as a verified email delivery.
+    expect(screen.queryByText('Verified Sent')).not.toBeInTheDocument();
+    expect(screen.getByText('Qualifying Sync')).toBeInTheDocument();
+    expect(screen.queryByText('Not yet confirmed')).not.toBeInTheDocument();
+  });
+
   it('the "Eligible / enrolled only" filter hides not_eligible rows', async () => {
     getDryRunReport.mockResolvedValue({
       generated_at: '2026-11-10T00:00:00Z',
@@ -151,12 +210,12 @@ describe('EstimateFollowUps page — dry-run report tab', () => {
         {
           lead_id: 'lead-1', estimate_id: 'est-1', qb_estimate_number: '101', state: 'eligible_awaiting_sent_confirmation',
           reasons: [], customer_name: 'Alex Eligible', assigned_rep: null, lead_status: 'Appointment scheduled',
-          estimate_date: '2026-11-01', verified_sent_at: null, qb_email_delivery_time: null, next_scheduled_step: null,
+          estimate_date: '2026-11-01', qualifying_sync_timestamp: null, qb_email_delivery_time: null, next_scheduled_step: null,
         },
         {
           lead_id: 'lead-2', estimate_id: 'est-2', qb_estimate_number: '102', state: 'not_eligible',
           reasons: ['lead_status_disqualifying:Lost'], customer_name: 'Sam Disqualified', assigned_rep: null,
-          lead_status: 'Lost', estimate_date: '2026-10-15', verified_sent_at: null, qb_email_delivery_time: null, next_scheduled_step: null,
+          lead_status: 'Lost', estimate_date: '2026-10-15', qualifying_sync_timestamp: null, qb_email_delivery_time: null, next_scheduled_step: null,
         },
       ],
     });
@@ -242,5 +301,43 @@ describe('EstimateFollowUps page — template editor tab', () => {
     expect(screen.getByDisplayValue('Just checking in about your estimate')).toBeDisabled();
     expect(screen.queryByText('Save as New Version')).not.toBeInTheDocument();
     expect(screen.getByText(/Template editing is admin-only/)).toBeInTheDocument();
+  });
+});
+
+describe('EstimateFollowUps page — Automation Status tab: sending-mode banner (ESTIMATE_FOLLOWUP_DRY_RUN self-verification)', () => {
+  it('dry-run (default/safe) reads from the live reminder-worker process and never shows the LIVE warning', async () => {
+    renderPage();
+    await waitFor(() => expect(getAdminOverview).toHaveBeenCalled());
+    fireEvent.click(screen.getByText('Automation Status'));
+    await waitFor(() => expect(getAutomationStatus).toHaveBeenCalled());
+    await waitFor(() => expect(screen.getByText(/Sending mode:/)).toBeInTheDocument());
+    expect(screen.getByText(/DRY-RUN \(no real customer emails are sent\)/)).toBeInTheDocument();
+    expect(screen.queryByText(/LIVE — real customer emails CAN send/)).not.toBeInTheDocument();
+    expect(screen.getByText(/reads the live ESTIMATE_FOLLOWUP_DRY_RUN value directly from the running reminder-worker process — never cached, never stale/)).toBeInTheDocument();
+  });
+
+  it('live sending with no allowlist shows the unrestricted warning', async () => {
+    getAutomationStatus.mockResolvedValue({
+      replyMonitoring: { enabled: true, healthyForSending: true, status: 'healthy', lastSuccessAt: null, lastError: null },
+      sendingConfig: { dryRun: false, liveSendAllowlistActive: false, liveSendAllowlistSize: 0 },
+    });
+    renderPage();
+    await waitFor(() => expect(getAdminOverview).toHaveBeenCalled());
+    fireEvent.click(screen.getByText('Automation Status'));
+    await waitFor(() => expect(screen.getByText(/⚠ LIVE — real customer emails CAN send/)).toBeInTheDocument());
+    expect(screen.getByText(/No live-send allowlist is active — every eligible due step across every lead can send/)).toBeInTheDocument();
+  });
+
+  it('live sending with an active allowlist reports the exact restricted count, never the unrestricted warning', async () => {
+    getAutomationStatus.mockResolvedValue({
+      replyMonitoring: { enabled: true, healthyForSending: true, status: 'healthy', lastSuccessAt: null, lastError: null },
+      sendingConfig: { dryRun: false, liveSendAllowlistActive: true, liveSendAllowlistSize: 1 },
+    });
+    renderPage();
+    await waitFor(() => expect(getAdminOverview).toHaveBeenCalled());
+    fireEvent.click(screen.getByText('Automation Status'));
+    await waitFor(() => expect(screen.getByText(/⚠ LIVE — real customer emails CAN send/)).toBeInTheDocument());
+    expect(screen.getByText(/restricting real sends to 1 specific sequence\/recipient entry/)).toBeInTheDocument();
+    expect(screen.queryByText(/No live-send allowlist is active/)).not.toBeInTheDocument();
   });
 });

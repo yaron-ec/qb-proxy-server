@@ -231,6 +231,37 @@ describe('EstimateFollowUpPanel', () => {
     expect(screen.queryByText('Stop')).not.toBeInTheDocument();
   });
 
+  it('active sequence: shows the no-automatic-approval-detection limitation note, prompting a manual Pause/Stop if signed outside QuickBooks', async () => {
+    getState.mockResolvedValue({
+      state: 'active', replyMonitoring: HEALTHY_MONITORING,
+      sequence: { id: 'seq-1', status: 'active', recipientEmail: 'jane@example.com', enrollmentMethod: 'confirm_sent', steps: [] },
+    });
+    render(<EstimateFollowUpPanel lead={lead()} currentUser={admin()} />);
+    await waitFor(() => expect(screen.getByText('Active')).toBeInTheDocument());
+    expect(screen.getByText(/No automatic approval\/signature detection/)).toBeInTheDocument();
+    expect(screen.getByText(/does NOT update QuickBooks' estimate status by itself/)).toBeInTheDocument();
+  });
+
+  it('paused sequence: also shows the approval-detection limitation note (still live, still sending once resumed)', async () => {
+    getState.mockResolvedValue({
+      state: 'paused', replyMonitoring: HEALTHY_MONITORING,
+      sequence: { id: 'seq-1', status: 'paused', recipientEmail: 'jane@example.com', enrollmentMethod: 'confirm_sent', pausedReason: 'manual_pause', pausedBy: 'rep@example.com', steps: [] },
+    });
+    render(<EstimateFollowUpPanel lead={lead()} currentUser={admin()} />);
+    await waitFor(() => expect(screen.getByText('Paused')).toBeInTheDocument());
+    expect(screen.getByText(/No automatic approval\/signature detection/)).toBeInTheDocument();
+  });
+
+  it('stopped sequence: the approval-detection limitation note is NOT shown (nothing left to pause/stop)', async () => {
+    getState.mockResolvedValue({
+      state: 'stopped', replyMonitoring: HEALTHY_MONITORING,
+      sequence: { id: 'seq-1', status: 'stopped', recipientEmail: 'jane@example.com', enrollmentMethod: 'confirm_sent', stoppedReason: 'customer_unsubscribed', stoppedBy: 'system:unsubscribe_link', steps: [] },
+    });
+    render(<EstimateFollowUpPanel lead={lead()} currentUser={admin()} />);
+    await waitFor(() => expect(screen.getByText('Stopped')).toBeInTheDocument());
+    expect(screen.queryByText(/No automatic approval\/signature detection/)).not.toBeInTheDocument();
+  });
+
   it('clicking Pause calls the API with a reason and reloads', async () => {
     getState.mockResolvedValueOnce({
       state: 'active', replyMonitoring: HEALTHY_MONITORING,
@@ -248,13 +279,30 @@ describe('EstimateFollowUpPanel', () => {
     await waitFor(() => expect(screen.getByText('Paused')).toBeInTheDocument());
   });
 
-  it('auto_qb_email_status enrollment renders the Automatic (QuickBooks) label', async () => {
+  it('auto_qb_email_status enrollment renders the Automatic (QuickBooks EmailStatus) label', async () => {
     getState.mockResolvedValue({
       state: 'active', replyMonitoring: HEALTHY_MONITORING,
       sequence: { id: 'seq-1', status: 'active', recipientEmail: 'jane@example.com', enrollmentMethod: 'auto_qb_email_status', steps: [] },
     });
     render(<EstimateFollowUpPanel lead={lead()} currentUser={admin()} />);
-    await waitFor(() => expect(screen.getByText('Automatic (QuickBooks)')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText('Automatic (QuickBooks EmailStatus)')).toBeInTheDocument());
+  });
+
+  it('auto_qb_sync_revision enrollment renders the Automatic (QuickBooks Sync) label, the proposal type, and "Qualifying sync detected" — never "Sent confirmed"', async () => {
+    getState.mockResolvedValue({
+      state: 'active', replyMonitoring: HEALTHY_MONITORING,
+      sequence: {
+        id: 'seq-1', status: 'active', recipientEmail: 'jane@example.com',
+        enrollmentMethod: 'auto_qb_sync_revision', isSyncDetectedTrigger: true,
+        proposalRole: 'additional_work', estimateSentConfirmedAt: '2026-12-01T10:00:00Z',
+        estimateSentConfirmedBy: 'system:qb_sync_revision', steps: [],
+      },
+    });
+    render(<EstimateFollowUpPanel lead={lead()} currentUser={admin()} />);
+    await waitFor(() => expect(screen.getByText('Automatic (QuickBooks Sync)')).toBeInTheDocument());
+    expect(screen.getByText('Change Order / Additional Work')).toBeInTheDocument();
+    expect(screen.getByText('Qualifying sync detected:')).toBeInTheDocument();
+    expect(screen.queryByText('Sent confirmed:')).not.toBeInTheDocument();
   });
 
   it('a sequence permanently stopped by a detected customer reply renders a friendly "customer replied" reason — never shown as merely paused', async () => {
@@ -272,6 +320,46 @@ describe('EstimateFollowUpPanel', () => {
     await waitFor(() => expect(screen.getByText(/customer replied/)).toBeInTheDocument());
     expect(screen.getByText(/system:gmail_reply_detected/)).toBeInTheDocument();
     expect(screen.queryByText(/^Paused:/)).not.toBeInTheDocument();
+  });
+
+  it('a change-order sequence automatically stopped by the SignNow-aware check renders a friendly, honestly-caveated reason', async () => {
+    getState.mockResolvedValue({
+      state: 'stopped', replyMonitoring: HEALTHY_MONITORING,
+      sequence: {
+        id: 'seq-1', status: 'stopped', recipientEmail: 'jane@example.com', enrollmentMethod: 'auto_qb_sync_revision',
+        proposalRole: 'additional_work',
+        stoppedReason: 'signnow_signed_externally', stoppedBy: 'system:auto', steps: [],
+      },
+    });
+    render(<EstimateFollowUpPanel lead={lead()} currentUser={admin()} />);
+    await waitFor(() => expect(screen.getByText(/a SignNow document for this lead was signed\/completed after this proposal was sent/)).toBeInTheDocument());
+    expect(screen.getByText(/lead-level signal, not confirmation this exact proposal was signed/)).toBeInTheDocument();
+  });
+
+  it('an active additional_work sequence shows the SignNow-partial-detection notice, not the "no detection at all" notice', async () => {
+    getState.mockResolvedValue({
+      state: 'active', replyMonitoring: HEALTHY_MONITORING,
+      sequence: {
+        id: 'seq-1', status: 'active', recipientEmail: 'jane@example.com', enrollmentMethod: 'auto_qb_sync_revision',
+        proposalRole: 'additional_work', steps: [],
+      },
+    });
+    render(<EstimateFollowUpPanel lead={lead()} currentUser={admin()} />);
+    await waitFor(() => expect(screen.getByText(/Partial, best-effort approval\/signature detection only/)).toBeInTheDocument());
+    expect(screen.queryByText(/^No automatic approval\/signature detection:/)).not.toBeInTheDocument();
+  });
+
+  it('an active original_sale sequence still shows the "no automatic detection at all" notice, unaffected by the SignNow check', async () => {
+    getState.mockResolvedValue({
+      state: 'active', replyMonitoring: HEALTHY_MONITORING,
+      sequence: {
+        id: 'seq-1', status: 'active', recipientEmail: 'jane@example.com', enrollmentMethod: 'confirm_sent',
+        proposalRole: 'original_sale', steps: [],
+      },
+    });
+    render(<EstimateFollowUpPanel lead={lead()} currentUser={admin()} />);
+    await waitFor(() => expect(screen.getByText(/No automatic approval\/signature detection:/)).toBeInTheDocument());
+    expect(screen.queryByText(/Partial, best-effort approval\/signature detection only/)).not.toBeInTheDocument();
   });
 
   it('a load error renders a visible error message, not a crash', async () => {

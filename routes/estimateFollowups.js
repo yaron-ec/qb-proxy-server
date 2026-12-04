@@ -46,6 +46,7 @@ const { query } = require('../db/client');
 const engine = require('../lib/estimateFollowupEngine');
 const eligibility = require('../lib/estimateFollowupEligibility');
 const templates = require('../lib/estimateFollowupTemplates');
+const changeOrderTemplates = require('../lib/changeOrderFollowupTemplates');
 const replyDetection = require('../lib/estimateFollowupReplyDetection');
 const activationCutoff = require('../lib/estimateFollowupActivationCutoff');
 const estimateSentDetection = require('../lib/estimateSentDetection');
@@ -229,10 +230,28 @@ function serializeSequence(sequence, steps, salesRepName) {
     salesRepName: salesRepName || null,
     handoffEstimateId: sequence.handoff_estimate_id,
     qbEstimateId: sequence.qb_estimate_id,
+    // December 2026 "Fully Automatic Estimate and Change Order Follow-Up"
+    // directive §11: whether this proposal's follow-up is subject to the
+    // lead's overall Sold/Lost status ('original_sale') or runs
+    // independently of it ('additional_work' — a change order/addendum
+    // issued after the lead was already Sold). Pre-existing sequences
+    // default to 'original_sale' at the DB level (migration 2026-87).
+    proposalRole: sequence.proposal_role || 'original_sale',
+    // The OLD sequence this one superseded, if a genuine revision replaced
+    // it (the migration's own superseded_by_sequence_id is the forward
+    // pointer on the OLD row; here we report it on the row that HAS one,
+    // i.e. the old row looking at its own replacement — see the dry-run
+    // report's reverse lookup for "what superseded ME").
+    supersededBySequenceId: sequence.superseded_by_sequence_id || null,
     estimateSentConfirmedAt: sequence.estimate_sent_confirmed_at,
     estimateSentConfirmedBy: sequence.estimate_sent_confirmed_by,
     estimateSentConfirmationNote: sequence.estimate_sent_confirmation_note,
     enrollmentMethod: sequence.enrollment_method,
+    // Per §11's explicit requirement: the UI must never describe this
+    // field as "verified email delivery" when it is a sync-detected
+    // event (enrollmentMethod === 'auto_qb_sync_revision') — the frontend
+    // label is adjusted based on this flag, never the raw timestamp alone.
+    isSyncDetectedTrigger: sequence.enrollment_method === 'auto_qb_sync_revision',
     pausedReason: sequence.paused_reason,
     pausedAt: sequence.paused_at,
     pausedBy: sequence.paused_by,
@@ -516,7 +535,21 @@ router.put('/estimate-followups/admin/activation-cutoff', requireAuth, requireRo
 router.get('/estimate-followups/admin/automation-status', requireAuth, requireRole('admin', 'manager'), async (req, res) => {
   try {
     const replyMonitoring = await replyDetection.getReplyMonitoringStatus();
-    res.json({ replyMonitoring: serializeReplyMonitoring(replyMonitoring) });
+    // The one place an admin can self-verify the live ESTIMATE_FOLLOWUP_DRY_RUN
+    // value without Railway access — reads the SAME env var the real send
+    // loop (processEstimateFollowups) checks, via the SAME exported helper,
+    // so this can never silently drift from what actually governs sending.
+    // dryRun: true is the safe default; dryRun: false means real customer
+    // emails CAN send for any step whose other eligibility checks pass.
+    const liveSendAllowlist = engine.getLiveSendAllowlist();
+    res.json({
+      replyMonitoring: serializeReplyMonitoring(replyMonitoring),
+      sendingConfig: {
+        dryRun: engine.isDryRunDefault(),
+        liveSendAllowlistActive: liveSendAllowlist !== null,
+        liveSendAllowlistSize: liveSendAllowlist ? liveSendAllowlist.size : 0,
+      },
+    });
   } catch (e) { logAndRespondUnexpectedError(e, res, 'automation status'); }
 });
 
@@ -596,6 +629,18 @@ router.post('/estimate-followups/admin/ambiguous-replies/:id/resolve', requireAu
     if (!rows.length) return res.status(409).json({ error: 'not_found_or_already_resolved' });
     res.json({ ambiguousReply: rows[0] });
   } catch (e) { logAndRespondUnexpectedError(e, res, 'resolve ambiguous reply'); }
+});
+
+// December 2026 directive §8 — read-only preview of the DRAFT change-order
+// / additional-work email set, for owner review before approving real
+// content via the existing template editor (PUT .../templates/:key). Never
+// writes anything, never sends anything — purely a rendering of
+// lib/changeOrderFollowupTemplates.js's own draft constants.
+router.get('/estimate-followups/admin/change-order-templates/preview', requireAuth, requireRole('admin', 'manager'), async (req, res) => {
+  try {
+    const previews = await changeOrderTemplates.renderAllDraftPreviews();
+    res.json({ previews, source: changeOrderTemplates.DRAFT_SOURCE });
+  } catch (e) { logAndRespondUnexpectedError(e, res, 'change-order template preview'); }
 });
 
 router.get('/estimate-followups/templates', requireAuth, requireRole('admin', 'manager'), async (req, res) => {

@@ -82,8 +82,14 @@ function StepRow({ step }) {
 const ENROLLMENT_METHOD_LABEL = {
   manual_enroll: "Manual",
   confirm_sent: "Confirm Sent",
-  auto_qb_email_status: "Automatic (QuickBooks)",
+  auto_qb_email_status: "Automatic (QuickBooks EmailStatus)",
   auto_post_appointment_sync: "Automatic (Post-Appointment Sync)",
+  auto_qb_sync_revision: "Automatic (QuickBooks Sync)",
+};
+
+const PROPOSAL_ROLE_LABEL = {
+  original_sale: "Original Sale",
+  additional_work: "Change Order / Additional Work",
 };
 
 const SYNC_RESULT_LABEL = {
@@ -419,8 +425,12 @@ export default function EstimateFollowUpPanel({ lead, currentUser }) {
               <div><span className="text-slate-400">QuickBooks estimate:</span> {data.sequence.qbEstimateId || "—"}</div>
               <div><span className="text-slate-400">Recipient:</span> {data.sequence.recipientEmail}</div>
               <div><span className="text-slate-400">Sent as:</span> {data.sequence.salesRepName || "(no rep assigned)"}</div>
+              <div><span className="text-slate-400">Proposal type:</span> {PROPOSAL_ROLE_LABEL[data.sequence.proposalRole] || data.sequence.proposalRole}</div>
               <div><span className="text-slate-400">Enrollment:</span> {ENROLLMENT_METHOD_LABEL[data.sequence.enrollmentMethod] || data.sequence.enrollmentMethod}</div>
-              <div><span className="text-slate-400">Sent confirmed:</span> {fmtDate(data.sequence.estimateSentConfirmedAt)}</div>
+              {/* Deliberately NEVER labeled "verified sent"/"delivery confirmed"
+                  when the trigger was a QuickBooks sync event, not a proven
+                  email delivery — per the December 2026 directive §11. */}
+              <div><span className="text-slate-400">{data.sequence.isSyncDetectedTrigger ? "Qualifying sync detected:" : "Sent confirmed:"}</span> {fmtDate(data.sequence.estimateSentConfirmedAt)}</div>
               <div><span className="text-slate-400">By:</span> {data.sequence.estimateSentConfirmedBy}</div>
             </div>
             {data.sequence.pausedReason && (
@@ -430,7 +440,22 @@ export default function EstimateFollowUpPanel({ lead, currentUser }) {
             )}
             {data.sequence.stoppedReason && (
               <div className="mb-2 text-[11px] text-red-700">
-                Stopped: {data.sequence.stoppedReason === "customer_replied" ? "customer replied — no further automated emails will be sent" : data.sequence.stoppedReason} ({data.sequence.stoppedBy})
+                Stopped: {
+                  data.sequence.stoppedReason === "customer_replied" ? "customer replied — no further automated emails will be sent"
+                  : data.sequence.stoppedReason === "signnow_signed_externally" ? "a SignNow document for this lead was signed/completed after this proposal was sent — no further automated emails will be sent (lead-level signal, not confirmation this exact proposal was signed; review the lead's SignNow documents to confirm)"
+                  : data.sequence.stoppedReason
+                } ({data.sequence.stoppedBy})
+              </div>
+            )}
+
+            {(data.sequence.status === "active" || data.sequence.status === "paused") && data.sequence.proposalRole === "additional_work" && (
+              <div className="mb-2 p-2 bg-slate-50 border border-slate-200 rounded text-[10px] text-slate-500">
+                <strong>Partial, best-effort approval/signature detection only:</strong> this sequence stops automatically when QuickBooks' own estimate status leaves "Pending", a customer reply/unsubscribe is detected, OR a SignNow document for this lead is signed/completed after this proposal was sent. That SignNow check is LEAD-LEVEL, not tied to this specific proposal/revision (SignNow has no structured link to a QuickBooks estimate or revision) — it is a precaution, not a confirmation. If this proposal was approved or signed outside QuickBooks and the sequence is still active, Pause or Stop it here manually to be certain.
+              </div>
+            )}
+            {(data.sequence.status === "active" || data.sequence.status === "paused") && data.sequence.proposalRole !== "additional_work" && (
+              <div className="mb-2 p-2 bg-slate-50 border border-slate-200 rounded text-[10px] text-slate-500">
+                <strong>No automatic approval/signature detection:</strong> this sequence stops automatically only when QuickBooks' own estimate status leaves "Pending" (Accepted/Closed/Rejected) or a customer reply/unsubscribe is detected. A signature collected via SignNow or another channel does NOT update QuickBooks' estimate status by itself — if this proposal was approved or signed outside QuickBooks, Pause or Stop it here manually so no further automated emails go out.
               </div>
             )}
 

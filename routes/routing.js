@@ -258,7 +258,29 @@ router.get('/daily-schedule', async (req, res) => {
     await ensureGeocodeTable();
     await ensureLeadsGeocodeColumns();
 
-    const { owner, date, city, project_type } = req.query;
+    // December 2026 safety-review fix: this route previously applied NO
+    // ownership scoping at all — any authenticated role (including
+    // sales_rep) could pass owner=all or another rep's name/email and
+    // pull every lead's name/address/phone/email/project type for a given
+    // date, system-wide. Confirmed via code read AND live production
+    // traffic (a mobile client calling this route with no owner-based
+    // restriction). This now reuses the SAME resolveOwnerScope every
+    // other lead-reading route already enforces (routes/leads.js) —
+    // never a second permission model. admin/manager/office keep full
+    // owner=all / owner=<any> capability, unchanged. A sales_rep's own
+    // `owner` query param is IGNORED and forced to their own identity —
+    // narrower only, exactly like the Leads Export's own manipulated-
+    // filter protection — so a raw API call can never see another rep's
+    // day regardless of what the client sends.
+    const { resolveOwnerScope } = require('./leads');
+    const scope = await resolveOwnerScope(req.user);
+    if (scope.denied) return res.status(403).json({ error: 'forbidden' });
+
+    let { owner, date, city, project_type } = req.query;
+    if (scope.ownerFilter) {
+      const { rows: ownerRows } = await query(`SELECT display_name, email FROM owners WHERE id = $1`, [scope.ownerFilter]);
+      owner = ownerRows[0] ? (ownerRows[0].display_name || ownerRows[0].email) : 'Unassigned';
+    }
     if (!date) return res.status(400).json({ error: 'date required (YYYY-MM-DD)' });
 
     // Check Google Maps configuration

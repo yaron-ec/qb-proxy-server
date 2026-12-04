@@ -27,6 +27,10 @@ export const ELIGIBILITY_REASON_LABEL = {
   activation_cutoff_not_configured: "No activation cutoff has been approved yet — automatic enrollment is held until an admin sets one",
   before_activation_cutoff: "This estimate's verified-sent date is before the approved activation cutoff",
   verified_send_evidence_exceeds_max_age: "This estimate's verified-sent date is older than the configured maximum age",
+  // SignNow-aware safety check for change-order (additional_work)
+  // sequences only — see lib/estimateFollowupEligibility.js's own comment
+  // for the honest limitation (lead-level correlation, not revision-level).
+  signnow_signed_externally: "A SignNow document for this lead was signed/completed after this proposal was sent — stopped automatically as a precaution. This is a lead-level signal, not confirmation this exact proposal was the one signed; review the lead's SignNow documents to confirm.",
 };
 
 export function reasonLabel(reason) {

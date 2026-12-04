@@ -31,14 +31,22 @@ const DEFAULT_LEAD = {
 };
 const DEFAULT_ESTIMATE = { id: 'est-1', lead_id: 'lead-1', estimate_status: 'Pending', qb_estimate_id: 'QBE-1', customer_email: 'jane@example.com' };
 
-function makeDb({ lead = DEFAULT_LEAD, estimate = DEFAULT_ESTIMATE, suppressed = false, liveSequences = [], liveSequencesForEstimate = [] } = {}) {
+function makeDb({ lead = DEFAULT_LEAD, estimate = DEFAULT_ESTIMATE, suppressed = false, liveSequences = [], liveSequencesForEstimate = [], priorProposalRole = null, signnowSigned = false } = {}) {
   return {
     query: async (sql, params) => {
       if (/FROM leads WHERE id = \$1/.test(sql)) return { rows: lead ? [lead] : [] };
       if (/FROM estimate_followup_suppressions/.test(sql)) return { rows: suppressed ? [{ x: 1 }] : [] };
+      // Most specific first: resolveProposalRole's own inheritance lookup
+      // (SELECT proposal_role ... ORDER BY created_at ASC LIMIT 1) must
+      // never fall into hasLiveSequenceForEstimate's broader
+      // "WHERE qb_estimate_id ... AND status IN" branch below it.
+      if (/SELECT proposal_role FROM estimate_followup_sequences/.test(sql)) {
+        return { rows: priorProposalRole ? [{ proposal_role: priorProposalRole }] : [] };
+      }
       if (/FROM estimate_followup_sequences\s+WHERE qb_estimate_id/.test(sql)) return { rows: liveSequencesForEstimate.map((id) => ({ id })) };
       if (/FROM estimate_followup_sequences\s+WHERE lead_id/.test(sql)) return { rows: liveSequences.map((id) => ({ id })) };
       if (/FROM handoff_estimates WHERE id = \$1/.test(sql)) return { rows: estimate ? [estimate] : [] };
+      if (/FROM signnow_documents/.test(sql)) return { rows: signnowSigned ? [{ id: 'doc-1' }] : [] };
       throw new Error(`unexpected query: ${sql}`);
     },
   };
@@ -87,7 +95,14 @@ test('checkEligibilityForEnrollment: lead not found -> not eligible, single reas
   } finally { restore(); }
 });
 
-for (const status of ['Lost', 'Closed Lost', 'DNQ', 'Cancelled', 'Sold']) {
+// 'Sold' is deliberately excluded from this loop — per the December 2026
+// "Fully Automatic Estimate and Change Order Follow-Up" requirement, a
+// Pending proposal first qualifying while the lead is ALREADY Sold is
+// classified proposal_role='additional_work' and is explicitly NOT
+// disqualified by Sold (see the dedicated proposalRole/disqualifyingStatusesForRole
+// tests below). Lost/Closed Lost/DNQ/Cancelled remain disqualifying for
+// EVERY proposal regardless of role — unchanged.
+for (const status of ['Lost', 'Closed Lost', 'DNQ', 'Cancelled']) {
   test(`checkEligibilityForEnrollment: disqualifying lead status "${status}" is rejected`, async () => {
     const restore = stub('../db/client', makeDb({ lead: { ...DEFAULT_LEAD, status } }));
     try {
@@ -129,13 +144,101 @@ test('checkEligibilityForEnrollment: a suppressed (unsubscribed) email is reject
   } finally { restore(); }
 });
 
-test('checkEligibilityForEnrollment: a competing active/paused sequence on the same lead is rejected', async () => {
-  const restore = stub('../db/client', makeDb({ liveSequences: ['other-seq'] }));
+test('checkEligibilityForEnrollment (December 2026 "multiple independent proposals" change): an UNRELATED live sequence elsewhere on the SAME lead (a different qb_estimate_id) no longer blocks enrollment', async () => {
+  // liveSequences simulates the OLD lead-wide query returning a row for a
+  // different proposal — checkEligibilityForEnrollment must never even
+  // issue that query anymore (a change order/revised-estimate scenario:
+  // the lead already has another live sequence for a DIFFERENT estimate).
+  const restore = stub('../db/client', makeDb({ liveSequences: ['other-seq-for-a-different-estimate'] }));
+  try {
+    const m = freshModule();
+    const result = await m.checkEligibilityForEnrollment({ leadId: 'lead-1', handoffEstimateId: 'est-1' });
+    assert.strictEqual(result.eligible, true);
+    assert.deepStrictEqual(result.reasons, []);
+  } finally { restore(); }
+});
+
+test('checkEligibilityForEnrollment: a competing active/paused sequence for the SAME qb_estimate_id is still rejected (per-estimate liveness unchanged)', async () => {
+  const restore = stub('../db/client', makeDb({ liveSequencesForEstimate: ['other-seq-same-estimate'] }));
   try {
     const m = freshModule();
     const result = await m.checkEligibilityForEnrollment({ leadId: 'lead-1', handoffEstimateId: 'est-1' });
     assert.strictEqual(result.eligible, false);
-    assert.ok(result.reasons.includes('competing_sequence_already_active'));
+    assert.ok(result.reasons.includes('competing_sequence_for_same_estimate'));
+  } finally { restore(); }
+});
+
+test('checkEligibilityForEnrollment: proposalRole is derived as "additional_work" when the lead is currently Sold, "original_sale" otherwise', async () => {
+  const soldRestore = stub('../db/client', makeDb({ lead: { ...DEFAULT_LEAD, status: 'Sold' } }));
+  try {
+    const m = freshModule();
+    const result = await m.checkEligibilityForEnrollment({ leadId: 'lead-1', handoffEstimateId: 'est-1' });
+    assert.strictEqual(result.proposalRole, 'additional_work');
+    assert.strictEqual(result.eligible, true, 'Sold must not disqualify an additional_work proposal');
+  } finally { soldRestore(); }
+
+  const normalRestore = stub('../db/client', makeDb());
+  try {
+    const m = freshModule();
+    const result = await m.checkEligibilityForEnrollment({ leadId: 'lead-1', handoffEstimateId: 'est-1' });
+    assert.strictEqual(result.proposalRole, 'original_sale');
+  } finally { normalRestore(); }
+});
+
+// ── A->B->A / "revision of an already-Sold lead's ORIGINAL proposal"
+// misclassification risk — confirmed and fixed via resolveProposalRole's
+// history-based inheritance, not the current lead.status snapshot. ───────
+test('resolveProposalRole: with no prior sequence for this qb_estimate_id, falls back to the lead-status derivation (unchanged default behavior)', async () => {
+  const restore = stub('../db/client', makeDb({ priorProposalRole: null }));
+  try {
+    const m = freshModule();
+    assert.strictEqual(await m.resolveProposalRole('QBE-1', 'Sold'), 'additional_work');
+    assert.strictEqual(await m.resolveProposalRole('QBE-1', 'Appointment scheduled'), 'original_sale');
+    assert.strictEqual(await m.resolveProposalRole(null, 'Sold'), 'additional_work', 'a missing qb_estimate_id never queries the DB — falls back immediately');
+  } finally { restore(); }
+});
+
+test('resolveProposalRole: a prior sequence already exists for this SAME qb_estimate_id as "original_sale" — inherited even though the lead is now Sold (closes the A->B->A / late-revision misclassification bug)', async () => {
+  const restore = stub('../db/client', makeDb({ priorProposalRole: 'original_sale' }));
+  try {
+    const m = freshModule();
+    // The lead has since become Sold, but this estimate's REVISION must
+    // still be classified as the original sale proposal continuing, never
+    // reclassified as a change order just because of when this particular
+    // revision happened to sync/enroll.
+    assert.strictEqual(await m.resolveProposalRole('QBE-1', 'Sold'), 'original_sale');
+  } finally { restore(); }
+});
+
+test('resolveProposalRole: a prior sequence already exists for this SAME qb_estimate_id as "additional_work" — inherited regardless of the lead\'s current status', async () => {
+  const restore = stub('../db/client', makeDb({ priorProposalRole: 'additional_work' }));
+  try {
+    const m = freshModule();
+    assert.strictEqual(await m.resolveProposalRole('QBE-1', 'Appointment scheduled'), 'additional_work');
+  } finally { restore(); }
+});
+
+test('checkEligibilityForEnrollment: a REVISION of an ORIGINAL proposal that first qualified before Sold inherits proposal_role="original_sale" on re-enrollment, even though the lead is now Sold — and IS correctly disqualified by Sold, unlike a genuine additional_work proposal', async () => {
+  const restore = stub('../db/client', makeDb({ lead: { ...DEFAULT_LEAD, status: 'Sold' }, priorProposalRole: 'original_sale' }));
+  try {
+    const m = freshModule();
+    const result = await m.checkEligibilityForEnrollment({ leadId: 'lead-1', handoffEstimateId: 'est-1' });
+    assert.strictEqual(result.proposalRole, 'original_sale');
+    assert.ok(result.reasons.some((r) => r.startsWith('lead_status_disqualifying')), 'an original-sale proposal must still be stopped by Sold, exactly as before this fix');
+  } finally { restore(); }
+});
+
+test('disqualifyingStatusesForRole: Lost/DNQ/Cancelled still disqualify an additional_work proposal; only Sold is exempted', async () => {
+  const restore = stub('../db/client', makeDb());
+  try {
+    const m = freshModule();
+    const additionalWork = m.disqualifyingStatusesForRole('additional_work');
+    assert.ok(!additionalWork.has('Sold'));
+    assert.ok(additionalWork.has('Lost'));
+    assert.ok(additionalWork.has('DNQ'));
+    assert.ok(additionalWork.has('Cancelled'));
+    const originalSale = m.disqualifyingStatusesForRole('original_sale');
+    assert.ok(originalSale.has('Sold'));
   } finally { restore(); }
 });
 
@@ -240,6 +343,62 @@ test('checkEligibilityForSend: lead became terminal-lost since enrollment -> sto
     const result = await m.checkEligibilityForSend({ lead_id: 'lead-1', handoff_estimate_id: 'est-1' });
     assert.strictEqual(result.eligible, false);
     assert.match(result.reason, /^lead_status_disqualifying:Sold$/);
+  } finally { restore(); }
+});
+
+test('checkEligibilityForSend: a sequence with proposal_role "additional_work" is NOT stopped by the lead being Sold', async () => {
+  const restore = stub('../db/client', makeDb({ lead: { ...DEFAULT_LEAD, status: 'Sold' } }));
+  try {
+    const m = freshModule();
+    const result = await m.checkEligibilityForSend({ lead_id: 'lead-1', handoff_estimate_id: 'est-1', proposal_role: 'additional_work' });
+    assert.strictEqual(result.eligible, true);
+  } finally { restore(); }
+});
+
+test('checkEligibilityForSend: an "additional_work" sequence IS still stopped by Lost (only Sold is exempted)', async () => {
+  const restore = stub('../db/client', makeDb({ lead: { ...DEFAULT_LEAD, status: 'Lost' } }));
+  try {
+    const m = freshModule();
+    const result = await m.checkEligibilityForSend({ lead_id: 'lead-1', handoff_estimate_id: 'est-1', proposal_role: 'additional_work' });
+    assert.strictEqual(result.eligible, false);
+    assert.match(result.reason, /^lead_status_disqualifying:Lost$/);
+  } finally { restore(); }
+});
+
+test('checkEligibilityForSend: an "additional_work" sequence is stopped when a SignNow document for this lead was signed/completed AFTER the proposal was sent — the honest, lead-level safety check', async () => {
+  const restore = stub('../db/client', makeDb({ signnowSigned: true }));
+  try {
+    const m = freshModule();
+    const result = await m.checkEligibilityForSend({
+      lead_id: 'lead-1', handoff_estimate_id: 'est-1', proposal_role: 'additional_work',
+      estimate_sent_confirmed_at: '2026-11-01T00:00:00Z',
+    });
+    assert.strictEqual(result.eligible, false);
+    assert.strictEqual(result.reason, 'signnow_signed_externally');
+  } finally { restore(); }
+});
+
+test('checkEligibilityForSend: an "additional_work" sequence with no matching signed SignNow document stays eligible', async () => {
+  const restore = stub('../db/client', makeDb({ signnowSigned: false }));
+  try {
+    const m = freshModule();
+    const result = await m.checkEligibilityForSend({
+      lead_id: 'lead-1', handoff_estimate_id: 'est-1', proposal_role: 'additional_work',
+      estimate_sent_confirmed_at: '2026-11-01T00:00:00Z',
+    });
+    assert.strictEqual(result.eligible, true);
+  } finally { restore(); }
+});
+
+test('checkEligibilityForSend: an "original_sale" sequence is NEVER affected by the SignNow check, even with a matching signed document — the check is additional_work-only by design', async () => {
+  const restore = stub('../db/client', makeDb({ signnowSigned: true }));
+  try {
+    const m = freshModule();
+    const result = await m.checkEligibilityForSend({
+      lead_id: 'lead-1', handoff_estimate_id: 'est-1', proposal_role: 'original_sale',
+      estimate_sent_confirmed_at: '2026-11-01T00:00:00Z',
+    });
+    assert.strictEqual(result.eligible, true, 'original_sale sequences are governed only by QuickBooks\' own estimate_status, never by this heuristic');
   } finally { restore(); }
 });
 

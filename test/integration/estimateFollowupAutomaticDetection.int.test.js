@@ -51,6 +51,8 @@ function stubModule(relPath, exportsObj) {
 }
 
 let db, engine, replyDetection, activationCutoff, ownerA, server, base;
+let companySettingsRestore = null;
+let companySettingsIdToCleanUp = null;
 const sentEmails = [];
 
 // ── Gmail HTTP fake ─────────────────────────────────────────────────────
@@ -159,11 +161,40 @@ test.before(async () => {
   await db.query(`INSERT INTO owners (email, display_name, is_active) VALUES ($1, 'Owner A', true) ON CONFLICT DO NOTHING`, [`${RUN}.ownerA@example.com`]);
   ownerA = (await db.query(`SELECT id FROM owners WHERE email = $1`, [`${RUN}.ownerA@example.com`])).rows[0].id;
 
-  const existingCompanySettings = (await db.query('SELECT id FROM company_settings ORDER BY created_at ASC LIMIT 1')).rows[0];
-  if (!existingCompanySettings) {
-    await db.query(`INSERT INTO company_settings (company_name, company_address, company_city, company_state, company_zip) VALUES ('EC Construction Group', '123 Main St', 'Los Angeles', 'CA', '90001')`);
-    require(path.join(ROOT, 'lib/companyConfig')).invalidate();
+  // company_settings is an UNSCOPED SINGLETON (ORDER BY created_at ASC
+  // LIMIT 1) — when run alongside other integration test files sharing
+  // this same disposable database, an EARLIER file may have already
+  // created the first-ever row WITHOUT an address (e.g. one that only
+  // needed a timezone/company name for its own, unrelated purpose).
+  // Previously this block only inserted a fresh row when NONE existed at
+  // all, silently leaving an existing addressless row untouched — this
+  // file's own later "sends once healthy" tests would then fail with
+  // "No business mailing address configured," NOT because of any real
+  // bug in the engine (that refusal is itself the correct, intentional
+  // CAN-SPAM safeguard — see estimateFollowupTemplates.js's
+  // resolveComplianceFooterParts), but purely because of which other
+  // test files happened to run first in the same shared database.
+  // Mirrors test/integration/estimateFollowupSequence.int.test.js's own
+  // established update-and-restore pattern: update the existing row's
+  // address fields if one exists (restoring them in test.after), or
+  // insert a fresh row (and delete it in test.after) when none exists.
+  const existingCompanySettings = (await db.query('SELECT id, company_address, company_city, company_state, company_zip FROM company_settings ORDER BY created_at ASC LIMIT 1')).rows[0];
+  let insertedCompanySettingsId = null;
+  if (existingCompanySettings) {
+    companySettingsRestore = existingCompanySettings;
+    await db.query(
+      `UPDATE company_settings SET company_address = '123 Main St', company_city = 'Los Angeles', company_state = 'CA', company_zip = '90001' WHERE id = $1`,
+      [existingCompanySettings.id]
+    );
+  } else {
+    const { rows } = await db.query(
+      `INSERT INTO company_settings (company_name, company_address, company_city, company_state, company_zip)
+       VALUES ('EC Construction Group', '123 Main St', 'Los Angeles', 'CA', '90001') RETURNING id`
+    );
+    insertedCompanySettingsId = rows[0].id;
   }
+  companySettingsIdToCleanUp = insertedCompanySettingsId;
+  require(path.join(ROOT, 'lib/companyConfig')).invalidate();
 
   const express = require('express');
   const app = express();
@@ -184,6 +215,14 @@ test.after(async () => {
   await db.query(`DELETE FROM handoff_estimates WHERE customer_name = 'Jane Test'`);
   await db.query(`DELETE FROM leads WHERE last_name = $1`, [RUN]);
   await db.query(`DELETE FROM app_settings WHERE key = 'estimate_followup_activation_cutoff'`);
+  if (companySettingsRestore) {
+    await db.query(
+      `UPDATE company_settings SET company_address = $2, company_city = $3, company_state = $4, company_zip = $5 WHERE id = $1`,
+      [companySettingsRestore.id, companySettingsRestore.company_address, companySettingsRestore.company_city, companySettingsRestore.company_state, companySettingsRestore.company_zip]
+    );
+  } else if (companySettingsIdToCleanUp) {
+    await db.query(`DELETE FROM company_settings WHERE id = $1`, [companySettingsIdToCleanUp]);
+  }
   await db.pool.end();
 });
 
@@ -664,9 +703,15 @@ test('a lead with an already-active historical sequence cannot be enrolled a sec
 
     await engine.confirmEstimateSent({ leadId, handoffEstimateId: estimateId, confirmedBy: 'rep@example.com', sentAt: sentAtIso, acknowledgeHistorical: true });
 
+    // Same handoffEstimateId (same qb_estimate_id) as the first enrollment
+    // — this is the estimate-level duplicate guard (migration 2026-74/
+    // 2026-87), never the removed lead-wide one (December 2026 "Fully
+    // Automatic Estimate and Change Order Follow-Up" directive — multiple
+    // independent proposals per lead are now allowed; duplicate prevention
+    // for the SAME proposal is unchanged).
     await assert.rejects(
       () => engine.manualEnroll({ leadId, handoffEstimateId: estimateId, confirmedBy: 'rep2@example.com', sentAt: sentAtIso, acknowledgeHistorical: true }),
-      (e) => { assert.strictEqual(e.code, 'not_eligible'); assert.ok(e.reasons.includes('competing_sequence_already_active')); return true; }
+      (e) => { assert.strictEqual(e.code, 'not_eligible'); assert.ok(e.reasons.includes('competing_sequence_for_same_estimate')); return true; }
     );
     const { rows: countRows } = await db.query('SELECT COUNT(*)::int AS n FROM estimate_followup_sequences WHERE lead_id = $1', [leadId]);
     assert.strictEqual(countRows[0].n, 1, 'never a second, competing sequence');
@@ -716,6 +761,27 @@ test('HTTP: GET /estimate-followups/admin/automation-status reports consistent c
   assert.ok('enabled' in body.replyMonitoring);
   assert.ok('healthyForSending' in body.replyMonitoring);
   assert.ok(!('healthy_for_sending' in body.replyMonitoring), 'never leaks the raw snake_case field name');
+
+  // The one place an admin can self-verify the LIVE ESTIMATE_FOLLOWUP_DRY_RUN
+  // value without Railway access — must reflect the real env var, never a
+  // cached/stale snapshot.
+  assert.ok('sendingConfig' in body, 'sendingConfig must be present');
+  assert.strictEqual(body.sendingConfig.dryRun, true, 'default (env var unset in this test process) must read as dry-run');
+  assert.strictEqual(body.sendingConfig.liveSendAllowlistActive, false);
+  assert.strictEqual(body.sendingConfig.liveSendAllowlistSize, 0);
+
+  process.env.ESTIMATE_FOLLOWUP_DRY_RUN = 'false';
+  process.env.ESTIMATE_FOLLOWUP_LIVE_SEND_ALLOWLIST = 'seq-1,seq-2';
+  try {
+    const res2 = await fetch(`${base}/api/v1/estimate-followups/admin/automation-status`, { headers: { Authorization: `Bearer ${token('admin', 'admin@example.com')}` } });
+    const body2 = await res2.json();
+    assert.strictEqual(body2.sendingConfig.dryRun, false, 'must reflect a real env-var change immediately, never cached');
+    assert.strictEqual(body2.sendingConfig.liveSendAllowlistActive, true);
+    assert.strictEqual(body2.sendingConfig.liveSendAllowlistSize, 2);
+  } finally {
+    delete process.env.ESTIMATE_FOLLOWUP_DRY_RUN;
+    delete process.env.ESTIMATE_FOLLOWUP_LIVE_SEND_ALLOWLIST;
+  }
 
   const forbidden = await fetch(`${base}/api/v1/estimate-followups/admin/automation-status`, { headers: { Authorization: `Bearer ${token('sales_rep', 'rep@example.com')}` } });
   assert.strictEqual(forbidden.status, 403);

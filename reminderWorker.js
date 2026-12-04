@@ -68,12 +68,30 @@ const postAppointmentEstimateSync = require('./lib/postAppointmentEstimateSync')
       postAppointmentSync = { ok: false, error: e.message };
     }
 
+    // December 2026 "Fully Automatic Estimate and Change Order Follow-Up"
+    // business directive — runAutoEnrollmentScan (above, EmailStatus-based)
+    // is SUPERSEDED as the primary trigger by this one (QuickBooks-sync
+    // content-fingerprint-based) but is deliberately left running, never
+    // deleted: it is still a correct, independent enrollment path for the
+    // (now rare, per prior investigation) case where QuickBooks itself
+    // genuinely records EmailStatus='EmailSent' for an estimate, and a
+    // sequence either scan enrolls is immediately visible to the other via
+    // the shared competing-sequence/fingerprint uniqueness checks — neither
+    // can ever double-enroll the same proposal.
     let autoEnrollment = null;
     try {
       autoEnrollment = await estimateFollowupEngine.runAutoEnrollmentScan({ triggeredBy: 'cron' });
     } catch (e) {
       console.error('[reminderWorker] estimate followup auto-enrollment error:', e.message);
       autoEnrollment = { ok: false, error: e.message };
+    }
+
+    let syncRevisionEnrollment = null;
+    try {
+      syncRevisionEnrollment = await estimateFollowupEngine.runSyncRevisionEnrollmentScan({ triggeredBy: 'cron' });
+    } catch (e) {
+      console.error('[reminderWorker] estimate followup sync-revision-enrollment error:', e.message);
+      syncRevisionEnrollment = { ok: false, error: e.message };
     }
 
     let estimateFollowup = null;
@@ -84,7 +102,7 @@ const postAppointmentEstimateSync = require('./lib/postAppointmentEstimateSync')
       estimateFollowup = { ok: false, error: e.message };
     }
 
-    console.log('[reminderWorker] done:', JSON.stringify({ appointment: apt, phone, task, replyPoll, postAppointmentSync, autoEnrollment, estimateFollowup }));
+    console.log('[reminderWorker] done:', JSON.stringify({ appointment: apt, phone, task, replyPoll, postAppointmentSync, autoEnrollment, syncRevisionEnrollment, estimateFollowup }));
 
     // Railway-owned production watchdog — runs after reminders in the same
     // cron tick. ONE canonical execution path (artistic-determination */15).

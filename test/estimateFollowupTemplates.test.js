@@ -177,7 +177,7 @@ test('saveTemplateVersion: never mutates an existing row — inserts version = m
     query: async (sql, params) => {
       calls.push({ sql, params });
       if (/BEGIN|COMMIT|ROLLBACK/.test(sql)) return {};
-      if (/COALESCE\(MAX\(version\), 0\)/.test(sql)) return { rows: [{ max_version: 2 }] };
+      if (/ORDER BY version DESC LIMIT 1 FOR UPDATE/.test(sql)) return { rows: [{ version: 2 }] };
       if (/UPDATE estimate_followup_templates SET is_active = FALSE/.test(sql)) return { rows: [] };
       if (/INSERT INTO estimate_followup_templates/.test(sql)) return { rows: [{ template_key: params[0], version: params[1], subject: params[2], body_html: params[3], is_active: true, created_by: params[4] }] };
       throw new Error(`unexpected query: ${sql}`);
@@ -202,6 +202,15 @@ test('saveTemplateVersion: never mutates an existing row — inserts version = m
     const updateCall = calls.find((c) => /UPDATE estimate_followup_templates SET is_active = FALSE/.test(c.sql));
     assert.ok(updateCall, 'expected the is_active=FALSE update call');
     assert.ok(!/body_html|subject\s*=/.test(updateCall.sql));
+    // Regression guard: Postgres rejects FOR UPDATE combined with an
+    // aggregate function (MAX) — this query must lock an actual ROW
+    // (ORDER BY ... LIMIT 1 FOR UPDATE), never MAX(version) FOR UPDATE.
+    // Caught by a real-Postgres integration test
+    // (test/integration/estimateFollowupSyncRevision.int.test.js), never
+    // by this file's own stubbed-query tests — kept here as a cheap,
+    // fast permanent guard against reintroducing the exact broken SQL.
+    assert.ok(!/MAX\([^)]*\)[^;]*FOR UPDATE/.test(sqlJoined), 'must never combine FOR UPDATE with an aggregate function');
+    assert.match(sqlJoined, /ORDER BY version DESC LIMIT 1 FOR UPDATE/);
   } finally { restore(); }
 });
 
@@ -210,7 +219,7 @@ test('saveTemplateVersion: a DB error rolls back and still releases the client',
   const client = {
     query: async (sql) => {
       if (/BEGIN/.test(sql)) return {};
-      if (/COALESCE\(MAX\(version\), 0\)/.test(sql)) throw new Error('boom');
+      if (/ORDER BY version DESC LIMIT 1 FOR UPDATE/.test(sql)) throw new Error('boom');
       if (/ROLLBACK/.test(sql)) return {};
       return {};
     },
@@ -221,5 +230,57 @@ test('saveTemplateVersion: a DB error rolls back and still releases the client',
     const m = freshModule();
     await assert.rejects(() => m.saveTemplateVersion({ templateKey: 'day1', subject: 'x', bodyHtml: 'y' }), /boom/);
     assert.strictEqual(released, true);
+  } finally { restore(); }
+});
+
+// ── December 2026 "Fully Automatic Estimate and Change Order Follow-Up"
+// directive §8: a SEPARATE 6-key schedule for an 'additional_work'
+// (change order/addendum) proposal ──────────────────────────────────────
+test('ADDITIONAL_WORK_SCHEDULE has 6 steps, co_day* keys, and the SAME day offsets as the original schedule', () => {
+  const restore = stub('../db/client', makeDbStub());
+  try {
+    const m = freshModule();
+    assert.strictEqual(m.ADDITIONAL_WORK_SCHEDULE.length, 6);
+    assert.deepStrictEqual(m.ADDITIONAL_WORK_SCHEDULE.map((s) => s.templateKey), ['co_day1', 'co_day3', 'co_day5', 'co_day8', 'co_day11', 'co_day14']);
+    assert.deepStrictEqual(m.ADDITIONAL_WORK_SCHEDULE.map((s) => s.dayOffset), m.DEFAULT_SCHEDULE.map((s) => s.dayOffset));
+    // No overlap between the two key namespaces, ever.
+    const overlap = m.DEFAULT_SCHEDULE.map((s) => s.templateKey).filter((k) => m.ADDITIONAL_WORK_TEMPLATE_KEYS.includes(k));
+    assert.deepStrictEqual(overlap, []);
+  } finally { restore(); }
+});
+
+test('TEMPLATE_KEYS is the union of both schedules — saveTemplateVersion/the route guards accept co_* keys too', () => {
+  const restore = stub('../db/client', makeDbStub());
+  try {
+    const m = freshModule();
+    assert.strictEqual(m.TEMPLATE_KEYS.length, 12);
+    for (const k of ['day1', 'day3', 'day5', 'day8', 'day11', 'day14', 'co_day1', 'co_day3', 'co_day5', 'co_day8', 'co_day11', 'co_day14']) {
+      assert.ok(m.TEMPLATE_KEYS.includes(k), `expected TEMPLATE_KEYS to include ${k}`);
+    }
+  } finally { restore(); }
+});
+
+test('scheduleForRole returns ADDITIONAL_WORK_SCHEDULE only for additional_work, DEFAULT_SCHEDULE for everything else (including undefined)', () => {
+  const restore = stub('../db/client', makeDbStub());
+  try {
+    const m = freshModule();
+    assert.strictEqual(m.scheduleForRole('additional_work'), m.ADDITIONAL_WORK_SCHEDULE);
+    assert.strictEqual(m.scheduleForRole('original_sale'), m.DEFAULT_SCHEDULE);
+    assert.strictEqual(m.scheduleForRole(undefined), m.DEFAULT_SCHEDULE);
+    assert.strictEqual(m.scheduleForRole(null), m.DEFAULT_SCHEDULE);
+  } finally { restore(); }
+});
+
+test('listActiveTemplates returns 12 rows (both schedules), each tagged with its proposalRole', async () => {
+  const restore = stub('../db/client', makeDbStub({ queryImpl: async () => ({ rows: [] }) }));
+  try {
+    const m = freshModule();
+    const list = await m.listActiveTemplates();
+    assert.strictEqual(list.length, 12);
+    assert.strictEqual(list.filter((l) => l.proposalRole === 'original_sale').length, 6);
+    assert.strictEqual(list.filter((l) => l.proposalRole === 'additional_work').length, 6);
+    // None of the co_* entries have an active template yet (nothing seeded) —
+    // this IS the structural safety mechanism, not a bug to fix here.
+    assert.ok(list.filter((l) => l.proposalRole === 'additional_work').every((l) => l.template === null));
   } finally { restore(); }
 });

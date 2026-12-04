@@ -419,21 +419,50 @@ test('an estimate that becomes Accepted between enrollment and a due step stops 
   assert.strictEqual(refreshed.stopped_reason, 'estimate_not_pending:Accepted');
 });
 
-// ── 6. Revised/multiple estimates: competing sequence rejected ─────────────
-test('a second enroll attempt for the same lead while one sequence is already active/paused is rejected, never a competing sequence', { skip }, async () => {
-  const leadId = await makeLead({ email: `${RUN}.competing@example.com` });
+// ── 6. Multiple independent estimates: BOTH enroll (December 2026 "Fully
+// Automatic Estimate and Change Order Follow-Up" directive, §2/§4 — a lead
+// may now have several genuinely independent, simultaneously pending
+// proposals; the lead-wide liveness guard that used to reject a second
+// estimate outright was removed in migration 2026-87). This test's own
+// premise was previously the opposite (a second enroll attempt was
+// REJECTED) — updated to match the new, approved business rule. The
+// SAME-estimate dedup guard (one live sequence per qb_estimate_id) is
+// unchanged and covered separately below and in
+// test/integration/estimateFollowupEstimateLevelDedup.int.test.js.
+test('two genuinely independent estimates for the same lead both enroll their own active sequence', { skip }, async () => {
+  const leadId = await makeLead({ email: `${RUN}.independent@example.com` });
+  const estimate1 = await makeEstimate(leadId);
+  const { sequence: seq1 } = await engine.confirmEstimateSent({ leadId, handoffEstimateId: estimate1, confirmedBy: 'rep@example.com' });
+
+  // A second, genuinely separate Pending estimate (its own distinct
+  // qb_estimate_id — e.g. a change order issued alongside the original
+  // proposal) on the same lead/project.
+  const estimate2 = await makeEstimate(leadId);
+  const { sequence: seq2 } = await engine.confirmEstimateSent({ leadId, handoffEstimateId: estimate2, confirmedBy: 'rep@example.com' });
+
+  assert.notStrictEqual(seq1.id, seq2.id);
+  assert.strictEqual(seq1.status, 'active');
+  assert.strictEqual(seq2.status, 'active');
+
+  const { rows } = await db.query(`SELECT COUNT(*)::int AS n FROM estimate_followup_sequences WHERE lead_id = $1 AND status = 'active'`, [leadId]);
+  assert.strictEqual(rows[0].n, 2, 'both independent proposals must have their own active sequence');
+});
+
+// The real, unchanged protection: a SECOND enroll attempt for the EXACT
+// SAME estimate (while a sequence for it is already active/paused) is
+// still rejected — never a competing sequence for one specific proposal.
+test('a second enroll attempt for the SAME estimate while its own sequence is already active is rejected', { skip }, async () => {
+  const leadId = await makeLead({ email: `${RUN}.same-estimate@example.com` });
   const estimate1 = await makeEstimate(leadId);
   await engine.confirmEstimateSent({ leadId, handoffEstimateId: estimate1, confirmedBy: 'rep@example.com' });
 
-  // A second, revised Pending estimate shows up on the same lead/project.
-  const estimate2 = await makeEstimate(leadId);
   await assert.rejects(
-    () => engine.confirmEstimateSent({ leadId, handoffEstimateId: estimate2, confirmedBy: 'rep@example.com' }),
-    (e) => { assert.strictEqual(e.code, 'not_eligible'); assert.ok(e.reasons.includes('competing_sequence_already_active')); return true; }
+    () => engine.confirmEstimateSent({ leadId, handoffEstimateId: estimate1, confirmedBy: 'rep@example.com' }),
+    (e) => { assert.strictEqual(e.code, 'not_eligible'); assert.ok(e.reasons.includes('competing_sequence_for_same_estimate')); return true; }
   );
 
   const { rows } = await db.query(`SELECT COUNT(*)::int AS n FROM estimate_followup_sequences WHERE lead_id = $1`, [leadId]);
-  assert.strictEqual(rows[0].n, 1, 'exactly one sequence must exist for this lead');
+  assert.strictEqual(rows[0].n, 1, 'exactly one sequence must exist for this one estimate');
 });
 
 test('once the first sequence is stopped, a revised estimate can enroll a brand-new sequence for the same lead', { skip }, async () => {
@@ -671,18 +700,22 @@ test('getDryRunEligibilityReport classifies leads correctly and never sends any 
   // December 2026 Dry-Run Report enrichment (customer name/rep/status/
   // estimate date/verified-sent evidence/next step, plus unique_customers) —
   // read-only enrichment only, no new QuickBooks calls, no schema change.
-  assert.strictEqual(byLead[eligibleLead].customer_name, 'Jane Test', 'customer_name must come from the real lead row, never a truncated id');
+  // customer_name resolves from the LEAD's own first_name/last_name
+  // (never from handoff_estimates.customer_name, a QB/Handoff-side display
+  // string that can be stale or differently formatted) — makeLead's own
+  // default last_name is the per-file RUN id, not a fixed literal.
+  assert.strictEqual(byLead[eligibleLead].customer_name, `Jane ${RUN}`, 'customer_name must come from the real lead row, never a truncated id');
   assert.ok('assigned_rep' in byLead[eligibleLead], 'assigned_rep must be reported (owner display name/email, or null)');
   assert.strictEqual(byLead[eligibleLead].lead_status, 'Appointment scheduled');
   assert.ok(byLead[eligibleLead].estimate_date !== undefined, 'estimate_date must be reported');
-  assert.strictEqual(byLead[eligibleLead].verified_sent_at, null, 'not yet confirmed sent — must be null, never fabricated');
+  assert.strictEqual(byLead[eligibleLead].qualifying_sync_timestamp, null, 'not yet confirmed sent — must be null, never fabricated');
   assert.strictEqual(byLead[eligibleLead].next_scheduled_step, null, 'no sequence exists yet — no next step');
 
-  assert.strictEqual(byLead[disqualifiedLead].customer_name, 'Jane Test');
+  assert.strictEqual(byLead[disqualifiedLead].customer_name, `Jane ${RUN}`);
   assert.strictEqual(byLead[disqualifiedLead].lead_status, 'Lost');
 
   assert.strictEqual(byLead[alreadyEnrolledLead].enrollment_method, 'confirm_sent');
-  assert.ok(byLead[alreadyEnrolledLead].verified_sent_at, 'an already-enrolled sequence must report its real confirmed-sent timestamp');
+  assert.ok(byLead[alreadyEnrolledLead].qualifying_sync_timestamp, 'an already-enrolled sequence must report its real confirmed-sent timestamp');
   assert.ok(byLead[alreadyEnrolledLead].next_scheduled_step, 'an active sequence must report its next pending step');
   assert.strictEqual(byLead[alreadyEnrolledLead].next_scheduled_step.stepNumber, 1);
 

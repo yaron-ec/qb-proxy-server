@@ -38,6 +38,7 @@ import AppointmentReminderPanel from "../components/AppointmentReminderPanel";
 import ReminderDeliveryDiagnosticsPanel from "../components/ReminderDeliveryDiagnosticsPanel";
 import SoldWelcomeEmailPanel from "../components/SoldWelcomeEmailPanel";
 import EstimateFollowUpPanel from "../components/EstimateFollowUpPanel";
+import ClosingReasonPanel from "../components/ClosingReasonPanel";
 import EstimateSyncButton from "../components/EstimateSyncButton";
 import ProposalPanel from "../components/ProposalPanel";
 import RightSidebarAccordion from "../components/RightSidebarAccordion";
@@ -477,6 +478,7 @@ function LeadDetailModernInner() {
               </div>
             )}
             <EstimateFollowUpPanel lead={lead} currentUser={currentUser} />
+            <ClosingReasonPanel lead={lead} />
             {currentUser?.role === 'admin' && (
               <ReminderDeliveryDiagnosticsPanel lead={lead} />
             )}
@@ -518,6 +520,9 @@ function LeadDetailModernInner() {
           </div>
           <div className="border-t border-slate-100 p-3">
             <EstimateFollowUpPanel lead={lead} currentUser={currentUser} />
+          </div>
+          <div className="border-t border-slate-100 p-3">
+            <ClosingReasonPanel lead={lead} />
           </div>
           {currentUser?.role === 'admin' && (
             <div className="border-t border-slate-100 p-3">

@@ -15,6 +15,7 @@ import ContactActions from "@/components/ContactActions";
 import TruncatedTooltip from "@/components/TruncatedTooltip";
 import { callPhone } from "@/lib/contactActions";
 import DragStatusOverlay, { STATUSES } from "@/components/DragStatusOverlay";
+import LeadsExportPanel from "@/components/LeadsExportPanel";
 
 function fmtCreateDate(iso) {
   if (!iso) return null;
@@ -55,6 +56,19 @@ export default function LeadsModern() {
   const [userOwner, setUserOwner] = useState(null);
   const [userLoaded, setUserLoaded] = useState(false);
   const [loadError, setLoadError] = useState(null);
+
+  // Export (Leads Export feature) — a lightweight selection mode, off by
+  // default, so it never changes the default card-click-to-open behavior.
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState(() => new Set());
+  const [exportPanelOpen, setExportPanelOpen] = useState(false);
+  const toggleSelectLead = (id) => {
+    setSelectedIds(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+  };
 
   // Drag-to-status state
   const [dragState, setDragState] = useState(null); // { lead, ghostPos, hoveredStatus }
@@ -229,6 +243,14 @@ export default function LeadsModern() {
         />
       )}
 
+      {exportPanelOpen && (
+        <LeadsExportPanel
+          onClose={() => setExportPanelOpen(false)}
+          currentFilters={{ status: statusFilter, source: sourceFilter }}
+          selectedLeadIds={Array.from(selectedIds)}
+        />
+      )}
+
       {/* Drag success/error toast */}
       {dragToast && (
         <div className={`fixed bottom-8 left-1/2 -translate-x-1/2 z-[99999] flex items-center gap-2 px-5 py-3 rounded-2xl shadow-2xl text-sm font-semibold pointer-events-none transition-all ${
@@ -261,6 +283,20 @@ export default function LeadsModern() {
               </p>
             </div>
             <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => { setSelectMode(v => !v); if (selectMode) setSelectedIds(new Set()); }}
+                className={`text-sm font-semibold transition-colors ${selectMode ? 'text-amber-700' : 'text-slate-500 hover:text-slate-700'}`}
+              >
+                {selectMode ? `Selecting (${selectedIds.size})` : 'Select'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setExportPanelOpen(true)}
+                className="text-sm font-semibold text-slate-500 hover:text-slate-700 transition-colors"
+              >
+                Export Leads
+              </button>
               <Link
                 to="/leads/dnq"
                 className="text-sm font-semibold text-slate-500 hover:text-slate-700 transition-colors"
@@ -398,6 +434,9 @@ export default function LeadsModern() {
                 onDeleted={(id) => { setLeads(prev => prev.filter(l => l.id !== id)); showDragToast("Lead deleted."); }}
                 onDragStart={(e) => handleDragStart(lead, e)}
                 isDragging={dragState?.lead?.id === lead.id}
+                selectMode={selectMode}
+                selected={selectedIds.has(lead.id)}
+                onToggleSelect={toggleSelectLead}
               />
             ))}
           </div>
@@ -465,7 +504,7 @@ function DateField({ label, date }) {
   );
 }
 
-function LeadCard({ lead, navigate, onLeadUpdate, onDragStart, isDragging, userRole, onDeleted }) {
+function LeadCard({ lead, navigate, onLeadUpdate, onDragStart, isDragging, userRole, onDeleted, selectMode, selected, onToggleSelect }) {
   const mouseDownPos = useRef(null);
   const didDrag = useRef(false);
   const [completing, setCompleting] = useState(false);
@@ -620,12 +659,32 @@ function LeadCard({ lead, navigate, onLeadUpdate, onDragStart, isDragging, userR
       to={`/leads/${lead.external_ref || lead.id}`}
       draggable={false}
       onMouseDown={handleMouseDown}
-      onClick={handleClick}
-      className={`bg-white rounded-lg border shadow-sm hover:shadow-lg hover:border-amber-300 transition-all duration-200 px-4 py-3 group block select-none ${
+      onClick={(e) => {
+        if (selectMode) {
+          e.preventDefault();
+          e.stopPropagation();
+          onToggleSelect?.(lead.id);
+          return;
+        }
+        handleClick(e);
+      }}
+      className={`relative bg-white rounded-lg border shadow-sm hover:shadow-lg hover:border-amber-300 transition-all duration-200 px-4 py-3 group block select-none ${
         isDragging ? 'opacity-50 scale-[0.98] border-amber-400 border-2' :
+        selected ? 'border-amber-500 border-2 bg-amber-50/40' :
         lead.is_new_intake_lead ? 'border-amber-400 border-2 shadow-amber-100 cursor-grab' : 'border-slate-200 cursor-grab'
       }`}
     >
+      {selectMode && (
+        <div className="absolute top-2 left-2 z-10">
+          <input
+            type="checkbox"
+            checked={!!selected}
+            onChange={() => onToggleSelect?.(lead.id)}
+            onClick={(e) => e.stopPropagation()}
+            className="w-4 h-4 accent-amber-600 cursor-pointer"
+          />
+        </div>
+      )}
       {/* Confirmation dialogs are fixed overlays — position in the tree
           doesn't matter for layout. */}
       {confirmingStatus && (

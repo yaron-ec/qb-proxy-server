@@ -76,6 +76,18 @@ test.before(async () => {
   sync = require(path.join(ROOT, 'lib/postAppointmentEstimateSync'));
   engine = require(path.join(ROOT, 'lib/estimateFollowupEngine'));
 
+  // lib/estimateFollowupActivationCutoff.js's own safeguard blocks a real
+  // enroll() call with 'activation_cutoff_not_configured' until an operator
+  // has explicitly approved a cutoff — correct, deliberate production
+  // behavior, but this file's own fixtures predate that feature and need a
+  // permissive cutoff configured so its "real enrollment succeeds" tests
+  // exercise the actual enrollment path rather than that unrelated gate.
+  // Mirrors test/integration/estimateFollowupAutomaticDetection.int.test.js's
+  // own established setup/teardown pattern.
+  await require(path.join(ROOT, 'lib/estimateFollowupActivationCutoff')).setActivationCutoff({
+    cutoffAt: '2020-01-01T00:00:00Z', maxAgeDays: 36500, setBy: 'test-setup@example.com',
+  });
+
   await db.query(`INSERT INTO owners (email, display_name) VALUES ($1, 'PAES Test Owner') ON CONFLICT DO NOTHING`, [`${RUN}.owner@ecconstructiongroup.com`]);
   ownerId = (await db.query(`SELECT id FROM owners WHERE email = $1`, [`${RUN}.owner@ecconstructiongroup.com`])).rows[0].id;
   typeId = Object.fromEntries((await db.query(`SELECT name, id FROM appointment_types`)).rows.map((r) => [r.name, r.id]));
@@ -94,6 +106,7 @@ test.after(async () => {
   // bare 'Jane Test' literal several other files' cleanup queries match
   // broadly) specifically so a leftover handoff_estimates row here is
   // never caught in, and never blocks, an unrelated file's DELETE.
+  await db.query(`DELETE FROM app_settings WHERE key = 'estimate_followup_activation_cutoff'`);
   await db.pool.end();
 });
 

@@ -719,6 +719,17 @@ router.put('/by-external/:externalRef', requireAuth, async (req, res) => {
       terminalLostApptResult = await cancelActiveAppointmentsForTerminalLost(fullRow.id, req.user?.email);
       await logTerminalLostTransition(fullRow.id, req.user?.email, terminalLostApptResult, fullRow.status);
     }
+    if ((enteringTerminalLost || enteringSold) && typeof body.closingReason === 'string' && body.closingReason.trim()) {
+      // Optional, never required — a request with no closingReason behaves
+      // exactly as before this field existed. See lib/leadClosingReasons.js's
+      // header for why this is the ONLY place a closing reason is ever
+      // written for a NEW closing event (never retroactively for a past one).
+      try {
+        await require('../lib/leadClosingReasons').recordClosingReason({
+          leadId: fullRow.id, closingStatus: fullRow.status, reason: body.closingReason, author: req.user?.email,
+        });
+      } catch (e) { console.warn('[leads] closing reason record failed (non-fatal):', e.message); }
+    }
     if (enteringTerminalLost || enteringEstimateFollowupStop) {
       // Stop any live estimate follow-up sequence the same way every other
       // disqualifying-status side effect above does — never a second/raw
@@ -729,7 +740,14 @@ router.put('/by-external/:externalRef', requireAuth, async (req, res) => {
       // blocking like the contacts sync below — a failure here must never
       // roll back or fail this request.
       try {
-        await require('../lib/estimateFollowupEngine').stopActiveSequencesForLead(fullRow.id, `lead_status_${fullRow.status}`);
+        await require('../lib/estimateFollowupEngine').stopActiveSequencesForLead(
+          fullRow.id, `lead_status_${fullRow.status}`,
+          // Sold stops only the ORIGINAL sales proposal's follow-up — an
+          // independent 'additional_work' proposal (change order/addendum
+          // issued after the sale) keeps running. Lost/DNQ/Cancelled stop
+          // every proposal regardless of role (onlyRole omitted below).
+          enteringSold ? { onlyRole: 'original_sale' } : {}
+        );
       } catch (e) { console.warn('[leads] estimate follow-up stop-on-status-change failed (non-fatal):', e.message); }
     }
     if (enteringSold) {
@@ -1300,6 +1318,73 @@ router.put('/:id/sms-consent', requireAuth, async (req, res) => {
   }
 });
 
+// ── Closing Reason — "simple interface for reviewing or recording a
+// missing closing reason" (December 2026 Leads Export directive, item 4).
+// See lib/leadClosingReasons.js's own header for the full rationale: this
+// is INSERT-ONLY history, never a retroactive edit of a past closing, and
+// never required — every existing status-transition call site continues
+// to work unchanged whether or not a reason is ever recorded. ───────────
+
+// GET /:id/closing-reasons — the full chronological history (read-only,
+// same authorization as GET /:id itself — office may view, never write).
+router.get('/:id/closing-reasons', requireAuth, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const scope = await resolveOwnerScope(req.user);
+    if (scope.denied) return res.status(403).json({ error: 'forbidden' });
+    const { whereSql, params: idParams } = leadIdWhere(id, 'l.');
+    const { rows } = await query(`SELECT l.id, l.owner_id, l.status FROM leads l WHERE ${whereSql} LIMIT 1`, idParams);
+    const lead = rows[0];
+    if (!lead) return res.status(404).json({ error: 'not_found' });
+    if (scope.ownerFilter && String(lead.owner_id) !== String(scope.ownerFilter)) {
+      return res.status(403).json({ error: 'forbidden' });
+    }
+    const history = await require('../lib/leadClosingReasons').getClosingReasonHistory(lead.id);
+    const isCurrentlyClosed = lead.status === 'Sold' || isTerminalLostStatus(lead.status);
+    res.json({
+      closingReasons: history,
+      currentlyClosed: isCurrentlyClosed,
+      currentStatus: lead.status,
+      // "missing" means this lead IS currently closed but has no reason
+      // recorded yet for THIS episode — never true for an open lead, and
+      // never true just because an OLDER, already-superseded episode has
+      // no reason on file.
+      missingReasonForCurrentEpisode: isCurrentlyClosed && !(history.length && history[history.length - 1].closing_status === lead.status),
+    });
+  } catch (e) {
+    console.error('[leads] closing-reasons list error:', e.message);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// POST /:id/closing-reasons — records ONE reason for the lead's CURRENT
+// closing episode. Refused (400) when the lead is not currently in a
+// closing status at all — this is "record a missing reason for the
+// closing that already happened and is still in effect," never a way to
+// backdate or edit a reason for a lead that has since been reopened.
+router.post('/:id/closing-reasons', requireAuth, async (req, res) => {
+  try {
+    const leadRow = await authorizeLeadWrite(req, res);
+    if (!leadRow) return;
+    const { rows: statusRows } = await query('SELECT status FROM leads WHERE id = $1', [leadRow.id]);
+    const currentStatus = statusRows[0] && statusRows[0].status;
+    if (currentStatus !== 'Sold' && !isTerminalLostStatus(currentStatus)) {
+      return res.status(400).json({ error: 'lead_not_currently_closed', message: 'This lead is not currently Sold or in a terminal-lost status — a closing reason can only be recorded for the current closing episode.' });
+    }
+    const reason = typeof (req.body && req.body.reason) === 'string' ? req.body.reason.trim() : '';
+    if (!reason) {
+      return res.status(400).json({ error: 'reason_required', message: 'reason must be a non-empty string' });
+    }
+    const row = await require('../lib/leadClosingReasons').recordClosingReason({
+      leadId: leadRow.id, closingStatus: currentStatus, reason, author: req.user?.email,
+    });
+    res.json({ closingReason: row });
+  } catch (e) {
+    console.error('[leads] closing-reasons record error:', e.message);
+    res.status(500).json({ error: e.message });
+  }
+});
+
 // ── PUT /:id/follow-up — Follow-Up / Next Update (independent of appointment) ──
 router.put('/:id/follow-up', requireAuth, async (req, res) => {
   try {
@@ -1853,12 +1938,30 @@ router.put('/:id', requireAuth, async (req, res) => {
       terminalLostApptResult = await cancelActiveAppointmentsForTerminalLost(fullRow.id, req.user?.email);
       await logTerminalLostTransition(fullRow.id, req.user?.email, terminalLostApptResult, fullRow.status);
     }
+    if ((enteringTerminalLost || enteringSold) && typeof body.closingReason === 'string' && body.closingReason.trim()) {
+      // Optional, never required — a request with no closingReason behaves
+      // exactly as before this field existed. See lib/leadClosingReasons.js's
+      // header for why this is the ONLY place a closing reason is ever
+      // written for a NEW closing event (never retroactively for a past one).
+      try {
+        await require('../lib/leadClosingReasons').recordClosingReason({
+          leadId: fullRow.id, closingStatus: fullRow.status, reason: body.closingReason, author: req.user?.email,
+        });
+      } catch (e) { console.warn('[leads] closing reason record failed (non-fatal):', e.message); }
+    }
     if (enteringTerminalLost || enteringEstimateFollowupStop) {
       // Stop any live estimate follow-up sequence — see the identical
       // comment on PUT /by-external/:externalRef's own copy of this step.
       // Fires for Sold too, independent of the terminal-lost block above.
       try {
-        await require('../lib/estimateFollowupEngine').stopActiveSequencesForLead(fullRow.id, `lead_status_${fullRow.status}`);
+        await require('../lib/estimateFollowupEngine').stopActiveSequencesForLead(
+          fullRow.id, `lead_status_${fullRow.status}`,
+          // Sold stops only the ORIGINAL sales proposal's follow-up — an
+          // independent 'additional_work' proposal (change order/addendum
+          // issued after the sale) keeps running. Lost/DNQ/Cancelled stop
+          // every proposal regardless of role (onlyRole omitted below).
+          enteringSold ? { onlyRole: 'original_sale' } : {}
+        );
       } catch (e) { console.warn('[leads] estimate follow-up stop-on-status-change failed (non-fatal):', e.message); }
     }
     if (enteringSold) {
