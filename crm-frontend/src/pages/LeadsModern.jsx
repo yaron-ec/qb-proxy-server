@@ -149,7 +149,12 @@ export default function LeadsModern() {
         resolvedUserRef.current = user;
         setUserRole(user.role);
         setUserOwner(USER_OWNER_MAP[user.email] || user.full_name);
-        if (user.role === 'admin' || user.role === 'manager') {
+        // December 2026 ownership-policy correction: the Railway API now
+        // scopes a manager to only their own leads (same as sales_rep) —
+        // an "All Owners" filter default would be misleading (it would
+        // never actually show another rep's leads), so manager now
+        // defaults to '__mine__' exactly like sales_rep/office.
+        if (user.role === 'admin') {
           const sessionPref = sessionStorage.getItem(`ownerFilter_${user.email}`);
           setOwnerFilter(sessionPref || 'all');
         } else {
@@ -355,7 +360,7 @@ export default function LeadsModern() {
               ))}
             </select>
 
-            {(userRole === 'admin' || userRole === 'manager') && (
+            {userRole === 'admin' && (
               <select
                 value={ownerFilter}
                 onChange={e => {

@@ -15,8 +15,15 @@ test('admin always allowed', () => {
   assert.ok(canAccessLead({ email: 'a@x.com', role: 'admin' }, { assigned_rep: null }));
 });
 
-test('manager allowed (matches CRM RLS)', () => {
-  assert.ok(canAccessLead({ email: 'm@x.com', role: 'manager' }, { assigned_rep: 'Yaron Drilevich' }));
+// December 2026 ownership-policy correction: manager was previously
+// unconditionally allowed (matching the OLD CRM RLS) — now scoped exactly
+// like sales_rep (own assigned leads only), per the explicit, revised
+// policy. A manager who IS the assigned rep is still allowed; a manager
+// who is NOT is now denied, same as any sales_rep would be.
+test('manager scoped like sales_rep (December 2026 policy correction) — allowed only on own lead', () => {
+  const mgr = { email: 'm@x.com', role: 'manager', full_name: 'Manager Person' };
+  assert.ok(canAccessLead(mgr, { assigned_rep: 'm@x.com' }));
+  assert.strictEqual(canAccessLead(mgr, { assigned_rep: 'Yaron Drilevich' }), false, 'a manager must no longer be unconditionally allowed on a lead assigned to someone else');
 });
 
 test('sales_rep allowed only on own lead (name -> email resolution)', () => {

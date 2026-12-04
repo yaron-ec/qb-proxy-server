@@ -11,9 +11,18 @@
  *   GET   /api/v1/appointments/:id                read one appointment
  *
  * Auth: Railway JWT (lib/rbac.requireAuth) + owner-scope authorization (D6).
- *   admin/manager: all owners. office: read-only, all owners. sales_rep: own
- *   owner only (canonical owner email === user email). Owner reassign (PATCH
- *   owner) requires admin/manager. No PROXY_SECRET, no Base44 tokens.
+ *   admin: all owners. office: read-only, all owners (a deliberately
+ *   preserved exception — front-desk/dispatch calendar coordination across
+ *   reps is a genuine, necessary office function, and this surface is
+ *   scheduling data, not full lead records). manager/sales_rep: own owner
+ *   only (canonical owner email === user email) — December 2026
+ *   ownership-policy correction: manager was previously unrestricted here,
+ *   same as admin; now scoped like sales_rep. Owner reassign (PATCH owner)
+ *   requires admin/manager (a manager may still reassign one of their OWN
+ *   appointments to another owner — this is a write-target check, not a
+ *   read-scope one, and canAccessOwner(write=true) already requires the
+ *   caller to own the appointment's CURRENT owner first). No PROXY_SECRET,
+ *   no Base44 tokens.
  *
  * Phase 1: availability is sourced from the canonical appointments table only.
  * Google manual-event classification and the calendar/projection outboxes
@@ -41,13 +50,23 @@ function handleBookingErr(res, e) {
 
 // ── Owner-scope authorization (D6) ───────────────────────────────────────────
 // Validates against the CANONICAL owner UUID/email, never a browser-supplied
-// display name. admin/manager = all; office = read-only all; sales_rep = own.
+// display name. admin = all; office = read-only all (preserved — calendar
+// coordination across reps is a genuine, necessary office function over
+// scheduling data, not full lead records); manager/sales_rep = own only.
+//
+// December 2026 ownership-policy correction: manager was previously
+// unconditionally allowed here (same as admin) — now scoped exactly like
+// sales_rep (their own canonical owner identity only), matching the
+// explicit policy. This also means a manager can no longer reassign an
+// appointment to another rep's calendar (the PATCH /appointments/:id
+// handler's own reassignment check calls this with write=true against the
+// TARGET owner, which now requires an identity match).
 function canAccessOwner(user, ownerEmail, write) {
   const role = String((user && user.role) || '').toLowerCase();
   if (!role) return false;
-  if (role === 'admin' || role === 'manager') return true;
+  if (role === 'admin') return true;
   if (role === 'office') return !write; // read-only, all owners
-  if (role === 'sales_rep') {
+  if (role === 'manager' || role === 'sales_rep') {
     const u = canonicalEmail(user.email);
     const o = canonicalEmail(ownerEmail);
     return !!(u && o && u === o);

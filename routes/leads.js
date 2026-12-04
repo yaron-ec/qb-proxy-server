@@ -37,6 +37,8 @@ const { normalizeFollowUp, FOLLOW_UP_FIELDS } = require('../lib/followUp');
 const { isEnteringTerminalLostStatus, isTerminalLostStatus } = require('../lib/leadStatus');
 const { isEnteringDisqualifyingStatus } = require('../lib/estimateFollowupEligibility');
 const { isEnteringSoldStatus } = require('../lib/soldWelcomeEmail');
+const recordAccess = require('../lib/recordAccess');
+const dealModel = require('../lib/dealModel');
 const router = express.Router();
 
 // ── Lead field diff helper ──────────────────────────────────────────────────
@@ -215,20 +217,15 @@ async function logTerminalLostTransition(leadId, actor, apptResult, newStatus) {
 
 // ── Owner-scope resolution ───────────────────────────────────────────────────
 // admin/manager: no filter. office: no filter (read-only). sales_rep: own owner.
-async function resolveOwnerScope(user) {
-  const role = String((user && user.role) || '').toLowerCase();
-  if (!role) return { denied: true };
-  if (role === 'admin' || role === 'manager') return { ownerFilter: null };
-  if (role === 'office') return { ownerFilter: null, readOnly: true };
-  if (role === 'sales_rep') {
-    const email = canonicalEmail(user.email);
-    if (!email) return { denied: true };
-    const r = await query('SELECT id FROM owners WHERE lower(email) = lower($1) AND is_active = true', [email]);
-    if (!r.rows[0]) return { ownerFilter: '00000000-0000-0000-0000-000000000000' }; // no matches → empty
-    return { ownerFilter: r.rows[0].id };
-  }
-  return { denied: true };
-}
+// Single shared implementation — lib/recordAccess.js#resolveOwnerScope.
+// Kept as a local name (re-exported below) so every existing call site in
+// this file, and every other module importing { resolveOwnerScope } from
+// routes/leads.js, needs no further change. December 2026: this used to be
+// a SECOND, independently-maintained copy of the exact same rule as
+// lib/recordAccess.js's own (already-documented) implementation — the two
+// had already started to diverge from each other before this pass, which
+// is exactly the risk a single shared implementation avoids going forward.
+const resolveOwnerScope = recordAccess.resolveOwnerScope;
 
 // ── Row serializer: snake_case DB row → camelCase API response ───────────────
 // Fetch the active (scheduled/confirmed) appointment for a lead.
@@ -409,11 +406,22 @@ function isValidEmail(email) {
 const { UUID_RE, leadIdWhere, resolveLeadByIdentifier } = require('../lib/leadResolver');
 
 // ── GET /by-external/:externalRef — get lead by external_ref OR Railway UUID ──
+// December 2026 ownership-policy audit finding: this route previously
+// performed NO authorization check at all — any authenticated role,
+// including sales_rep, could fetch ANY lead's full record by external_ref,
+// bypassing resolveOwnerScope entirely (the SAME scoping every other
+// lead-reading route already enforces). Fixed to match GET /:id's own
+// pattern exactly.
 router.get('/by-external/:externalRef', requireAuth, async (req, res) => {
   try {
     const { externalRef } = req.params;
+    const scope = await resolveOwnerScope(req.user);
+    if (scope.denied) return res.status(403).json({ error: 'forbidden' });
     const leadRow = await resolveLeadByIdentifier(externalRef);
     if (!leadRow) return res.status(404).json({ error: 'not_found' });
+    if (scope.ownerFilter && String(leadRow.owner_id) !== String(scope.ownerFilter)) {
+      return res.status(403).json({ error: 'forbidden' });
+    }
     const appointment = await fetchActiveAppointment(leadRow.id);
     res.json({ lead: serializeLead(leadRow, appointment) });
   } catch (e) {
@@ -841,11 +849,23 @@ router.delete('/by-external/:externalRef', requireAuth, async (req, res) => {
 // in a single call, replacing the Base44 getLeadDetail function.
 // Resolves by external_ref (legacy Base44 ID) OR Railway UUID — so Lead Detail
 // opens correctly regardless of which identifier the route param carries.
+// December 2026 ownership-policy audit finding: this composite route
+// previously performed NO authorization check at all — any authenticated
+// role could fetch ANY lead's full detail, activity history, AND embedded
+// deals by external_ref. Fixed with the same lead-level scope check every
+// other lead-reading route uses, PLUS filtering the embedded deals array
+// through dealModel.canAccessDeal — a sales_rep/manager must never see a
+// deal here that routes/deals.js itself would deny them directly.
 router.get('/by-external/:externalRef/detail', requireAuth, async (req, res) => {
   try {
     const { externalRef } = req.params;
+    const scope = await resolveOwnerScope(req.user);
+    if (scope.denied) return res.status(403).json({ error: 'forbidden' });
     const leadRow = await resolveLeadByIdentifier(externalRef);
     if (!leadRow) return res.status(404).json({ error: 'not_found' });
+    if (scope.ownerFilter && String(leadRow.owner_id) !== String(scope.ownerFilter)) {
+      return res.status(403).json({ error: 'forbidden' });
+    }
 
     const railwayLeadId = leadRow.id;
 
@@ -871,7 +891,7 @@ router.get('/by-external/:externalRef/detail', requireAuth, async (req, res) => 
     res.json({
       lead,
       activities: actRes.rows.map(serializeActivity),
-      deals: dealRes.rows,
+      deals: dealRes.rows.filter(d => dealModel.canAccessDeal(req.user, d)),
       contactOwners: ownerRes.rows.map(o => ({ id: o.id, display_name: o.display_name, email: o.email })),
       projectTypes: appLists.projectTypes || [],
       leadSources: appLists.sources || [],
@@ -1645,7 +1665,7 @@ router.get('/', requireAuth, async (req, res) => {
     if (source && source !== 'all') {
       where.push(`l.source = $${p}`); params.push(source); p++;
     }
-    if (owner_email && owner_email !== 'all' && (req.user.role === 'admin' || req.user.role === 'manager')) {
+    if (owner_email && owner_email !== 'all' && req.user.role === 'admin') {
       where.push(`lower(o.email) = lower($${p})`); params.push(owner_email); p++;
     }
     if (search) {

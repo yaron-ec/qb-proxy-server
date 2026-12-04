@@ -1496,7 +1496,14 @@ app.use('/api/v1/routing', require('./routes/routing'));
 // is unchanged (unconditional, for the trusted server-to-server/ops case);
 // the JWT path now requires admin or manager, since every route here is a
 // diagnostic/ops tool, never a routine sales_rep-facing feature.
-app.use('/routing', requireProxySecretOrRole('admin', 'manager'), require('./routes/routingDiagnostic'));
+// December 2026 ownership-policy correction: narrowed from ('admin',
+// 'manager') to admin-only. This router's lead-search/daily-diagnostic/
+// reconcile routes return or act on EVERY lead system-wide with no
+// ownership scoping of any kind (by design — it's a debugging/ops tool,
+// not a lead-browsing feature) — correct for an admin, but inconsistent
+// with the explicit policy that a manager is now restricted to only their
+// own assigned leads everywhere else.
+app.use('/routing', requireProxySecretOrRole('admin'), require('./routes/routingDiagnostic'));
 // Stage 2: Railway CRM Deal CRUD (mounted before dealFinancials so /:id/financials still resolves)
 app.use('/api/v1/deals', require('./routes/deals')); // CRUD (mounted first: /:id matches one segment only)
 // Sale-scoped QuickBooks invoice ownership (read-only financials + mapping contract)

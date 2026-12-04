@@ -73,17 +73,35 @@ function reset() {
 
 // ── resolveOwnerScope ────────────────────────────────────────────────────────
 
-test('recordAccess: admin/manager get an unrestricted (null) owner filter', async () => {
+test('recordAccess: admin gets an unrestricted (null) owner filter', async () => {
   reset();
   assert.deepStrictEqual(await resolveOwnerScope({ role: 'admin' }), { ownerFilter: null });
-  assert.deepStrictEqual(await resolveOwnerScope({ role: 'manager' }), { ownerFilter: null });
 });
 
-test('recordAccess: office gets a read-only unrestricted filter', async () => {
+// December 2026 ownership-policy correction: manager was previously
+// unrestricted (same as admin) — now scoped to their own leads via the
+// SAME owners-table lookup as sales_rep, never a blanket exception.
+test('recordAccess: manager is scoped via the owners table, exactly like sales_rep (no longer unrestricted)', async () => {
   reset();
-  const scope = await resolveOwnerScope({ role: 'office' });
-  assert.strictEqual(scope.ownerFilter, null);
-  assert.strictEqual(scope.readOnly, true);
+  owners = [{ id: 'owner-7', email: 'mgr@ecconstructiongroup.com', is_active: true }];
+  const scope = await resolveOwnerScope({ role: 'manager', email: 'mgr@ecconstructiongroup.com' });
+  assert.strictEqual(scope.ownerFilter, 'owner-7');
+});
+
+test('recordAccess: manager with no matching owners row fails closed (sentinel, never unrestricted)', async () => {
+  reset();
+  const scope = await resolveOwnerScope({ role: 'manager', email: 'ghost-manager@ecconstructiongroup.com' });
+  assert.strictEqual(scope.ownerFilter, NO_MATCH_SENTINEL);
+});
+
+// December 2026 ownership-policy correction: "no unrestricted company-wide
+// lead access unless explicitly authorized" — office is now denied by
+// default, matching lib/dealModel.js's own pre-existing office=denied
+// precedent for deals, rather than the old office={ownerFilter:null,
+// readOnly:true} default.
+test('recordAccess: office is denied by default (no unrestricted company-wide lead access)', async () => {
+  reset();
+  assert.deepStrictEqual(await resolveOwnerScope({ role: 'office' }), { denied: true });
 });
 
 test('recordAccess: sales_rep with a matching active owners row resolves to that owner id', async () => {
@@ -154,12 +172,29 @@ test('checkLeadScope: missing lead_id is denied', async () => {
   assert.strictEqual(result.reason, 'missing_lead_id');
 });
 
-test('checkLeadScope: office is allowed but marked read-only', async () => {
+test('checkLeadScope: office is denied (December 2026 ownership-policy correction — no unrestricted default)', async () => {
   reset();
   leads = [{ id: 'lead-1', owner_id: 'owner-1' }];
   const result = await checkLeadScope({ role: 'office' }, 'lead-1');
+  assert.strictEqual(result.allowed, false);
+  assert.strictEqual(result.reason, 'role_denied');
+});
+
+test('checkLeadScope: manager who owns the lead is allowed (scoped exactly like sales_rep)', async () => {
+  reset();
+  owners = [{ id: 'owner-1', email: 'mgr@ecconstructiongroup.com', is_active: true }];
+  leads = [{ id: 'lead-1', owner_id: 'owner-1' }];
+  const result = await checkLeadScope({ role: 'manager', email: 'mgr@ecconstructiongroup.com' }, 'lead-1');
   assert.strictEqual(result.allowed, true);
-  assert.strictEqual(result.readOnly, true);
+});
+
+test('checkLeadScope: manager who does NOT own the lead is denied (no longer unrestricted)', async () => {
+  reset();
+  owners = [{ id: 'owner-1', email: 'mgr-a@ecconstructiongroup.com', is_active: true }];
+  leads = [{ id: 'lead-1', owner_id: 'owner-2' }]; // owned by a different rep
+  const result = await checkLeadScope({ role: 'manager', email: 'mgr-a@ecconstructiongroup.com' }, 'lead-1');
+  assert.strictEqual(result.allowed, false, 'a manager must no longer access a lead owned by someone else merely by knowing its id');
+  assert.strictEqual(result.reason, 'not_owner');
 });
 
 // ── checkDealScope ───────────────────────────────────────────────────────────
