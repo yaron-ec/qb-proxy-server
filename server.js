@@ -2767,6 +2767,23 @@ app.listen(PORT, async () => {
   console.log(`[proxy] Environment: ${QB_ENVIRONMENT}`);
   console.log(`[proxy] API Base: ${QB_API_BASE}`);
 
+  // December 2026: one-time, safe boot log of the Google service account's
+  // own non-secret identity fields (client_email/client_id — NEVER
+  // private_key) — mirrors the pre-existing QB realm_id log line above.
+  // Exists so a Workspace admin can be told the EXACT Domain-Wide
+  // Delegation Client ID to edit (for the Sheets-export drive.file scope
+  // fix) without needing GCP/Railway console access of their own; the SAME
+  // identity is also now surfaced in System Health (see
+  // lib/systemHealthChecks.js#checkGoogleSheetsExport).
+  if (process.env.GOOGLE_SERVICE_ACCOUNT_KEY) {
+    try {
+      const sa = JSON.parse(process.env.GOOGLE_SERVICE_ACCOUNT_KEY);
+      console.log(`[proxy] Google service account (Calendar/Contacts/Sheets DWD): client_email=${sa.client_email || 'unknown'} client_id=${sa.client_id || 'unknown'}`);
+    } catch (_e) {
+      console.log('[proxy] Google service account configured but GOOGLE_SERVICE_ACCOUNT_KEY is not valid JSON');
+    }
+  }
+
   // Load QB tokens from PostgreSQL on startup (with one-time filesystem migration).
   // This is async and non-blocking — the server is already listening. The first
   // QB API request will await loadTokensFromStore() if tokens aren't loaded yet.
