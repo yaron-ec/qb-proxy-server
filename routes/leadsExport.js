@@ -142,10 +142,25 @@ router.post('/leads/export/sheets', requireAuth, async (req, res) => {
     res.json({ url, row_count: exportRows.length });
   } catch (e) {
     try {
-      await leadsExport.recordExportAudit({ userId: req.user && req.user.id, userEmail: req.user && req.user.email, format, filters, success: false, errorMessage: e.message });
+      // When a write-step failure left an orphaned, title-only spreadsheet
+      // behind (cleanup itself failed — see
+      // lib/leadsExportSheets.js#deleteOrphanedSpreadsheet),
+      // e.orphanedSpreadsheetId names it; recording its URL in the audit
+      // trail (GET /leads/export/audit) gives an admin a concrete link to
+      // manually delete, rather than leaving it undiscoverable.
+      const orphanUrl = e.orphanedSpreadsheetId ? `https://docs.google.com/spreadsheets/d/${e.orphanedSpreadsheetId}/edit` : undefined;
+      await leadsExport.recordExportAudit({ userId: req.user && req.user.id, userEmail: req.user && req.user.email, format, filters, success: false, errorMessage: e.message, sheetUrl: orphanUrl });
     } catch (_e2) { /* audit failure already logged inside recordExportAudit */ }
-    if (e.code === 'SHEETS_SCOPE_NOT_CONFIGURED' || e.code === 'SHEETS_SUB_NOT_CONFIGURED') {
-      return res.status(501).json({ error: e.code, message: e.message });
+    // Every lib/leadsExportSheets.js failure mode (missing DWD scope, an
+    // unrecognized impersonation mailbox, or — found in production
+    // December 2026 — the Sheets/Drive API not yet enabled on the Google
+    // Cloud project) carries its own specific `code`/`status`/`message`
+    // rather than a generic one; passing all of them through identically
+    // (by code PREFIX, not an enumerated list) means a future new failure
+    // mode this module learns to classify reaches the CRM with its real,
+    // actionable message with no route-level change needed here.
+    if (typeof e.code === 'string' && e.code.startsWith('SHEETS_')) {
+      return res.status(e.status || 501).json({ error: e.code, message: e.message });
     }
     logAndRespondUnexpectedError(e, res, 'Google Sheets export');
   }

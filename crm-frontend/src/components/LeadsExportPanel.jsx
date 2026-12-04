@@ -60,11 +60,14 @@ export default function LeadsExportPanel({ onClose, currentFilters = {}, selecte
       const res = await railwayLeadsExport.exportToSheets(currentFilterSet());
       setSheetUrl(res.url);
     } catch (e) {
-      if (e?.data?.error === 'SHEETS_SCOPE_NOT_CONFIGURED' || e?.data?.error === 'SHEETS_SUB_NOT_CONFIGURED') {
-        setError(e.data.message || 'Google Sheets export is not yet set up for this installation. CSV export is unaffected.');
-      } else {
-        setError(e.message || 'Google Sheets export failed.');
-      }
+      // Every lib/leadsExportSheets.js failure (missing DWD scope, an
+      // unrecognized impersonation mailbox, the Sheets/Drive API not yet
+      // enabled on the Google Cloud project, …) sends a real, specific
+      // `message` describing exactly what's wrong and what to do about it
+      // — preferring it over the bare error CODE (e.g. "unexpected_error")
+      // means a future new backend failure mode reaches the user with its
+      // real explanation with no frontend change needed here.
+      setError(e?.data?.message || e.message || 'Google Sheets export failed.');
     } finally {
       setSheetsLoading(false);
     }

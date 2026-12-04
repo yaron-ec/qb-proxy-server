@@ -589,8 +589,12 @@ test('checkGoogleSheetsExport: no GOOGLE_SHEETS_EXPORT_SUB/GOOGLE_CONTACTS_SUB -
   });
 });
 
-test('checkGoogleSheetsExport: verify:true + sub configured -> calls leadsExportSheets.getAccessToken(sub), reports CONNECTED on success', async () => {
-  const restore = stub('../lib/leadsExportSheets', { getAccessToken: async (sub) => `tok-for-${sub}` });
+test('checkGoogleSheetsExport: verify:true + sub configured -> calls getAccessToken(sub) AND probeSheetsApiReachable(token), reports CONNECTED only when BOTH succeed', async () => {
+  let probedWithToken = null;
+  const restore = stub('../lib/leadsExportSheets', {
+    getAccessToken: async (sub) => `tok-for-${sub}`,
+    probeSheetsApiReachable: async (token) => { probedWithToken = token; return { ok: true }; },
+  });
   try {
     await withEnv({
       GOOGLE_SERVICE_ACCOUNT_KEY: JSON.stringify({ client_email: 'sa@project.iam.gserviceaccount.com', client_id: '1' }),
@@ -598,7 +602,33 @@ test('checkGoogleSheetsExport: verify:true + sub configured -> calls leadsExport
     }, async () => {
       const result = await checkGoogleSheetsExport({ verify: true });
       assert.strictEqual(result.live_check.ok, true);
+      assert.strictEqual(probedWithToken, 'tok-for-ops@example.com', 'must pass the real token from getAccessToken into the API-reachability probe');
       assert.strictEqual(deriveState({ moduleEnabled: true, flagEnforced: false, result }), 'CONNECTED');
+    });
+  } finally { restore(); }
+});
+
+test('checkGoogleSheetsExport: December 2026 incident reproduced — DWD scope works (getAccessToken succeeds) but the Sheets API is not enabled on the Cloud project -> reported as a genuine failure, DISCONNECTED, with the real console link, never silently CONNECTED', async () => {
+  const apiErr = new Error('Google Sheets export failed while verifying API access: the sheets.googleapis.com API is not enabled for this installation\'s Google Cloud project (project 16651702368). Enable it at https://console.developers.google.com/apis/api/sheets.googleapis.com/overview?project=16651702368.');
+  apiErr.code = 'SHEETS_API_NOT_ENABLED';
+  apiErr.consoleUrl = 'https://console.developers.google.com/apis/api/sheets.googleapis.com/overview?project=16651702368';
+  apiErr.service = 'sheets.googleapis.com';
+  const restore = stub('../lib/leadsExportSheets', {
+    getAccessToken: async (sub) => `tok-for-${sub}`,
+    probeSheetsApiReachable: async () => ({ ok: false, error: apiErr }),
+  });
+  try {
+    await withEnv({
+      GOOGLE_SERVICE_ACCOUNT_KEY: JSON.stringify({ client_email: 'sa@project.iam.gserviceaccount.com', client_id: '1' }),
+      GOOGLE_CONTACTS_SUB: 'ops@example.com',
+    }, async () => {
+      const result = await checkGoogleSheetsExport({ verify: true });
+      assert.strictEqual(result.live_check.ok, false);
+      assert.strictEqual(result.live_check.detail.code, 'SHEETS_API_NOT_ENABLED');
+      assert.strictEqual(result.live_check.detail.consoleUrl, apiErr.consoleUrl);
+      assert.strictEqual(result.live_check.detail.service, 'sheets.googleapis.com');
+      assert.match(result.live_check.message, /console\.developers\.google\.com/);
+      assert.strictEqual(deriveState({ moduleEnabled: true, flagEnforced: false, result }), 'DISCONNECTED');
     });
   } finally { restore(); }
 });

@@ -106,7 +106,8 @@ function IntegrationCard({ moduleKey, data }) {
             )}
           </div>
         )}
-        {moduleKey === "google_sheets_export" && data.service_account && data.state !== "CONNECTED" && (
+        {moduleKey === "google_sheets_export" && data.service_account && data.state !== "CONNECTED"
+          && lc?.detail?.code !== "SHEETS_API_NOT_ENABLED" && (
           <div className="text-xs rounded-md px-2.5 py-2 leading-snug bg-amber-50 text-amber-900 space-y-1.5 border border-amber-200">
             <div className="font-semibold">Google Workspace admin action needed</div>
             <div>
@@ -127,6 +128,24 @@ function IntegrationCard({ moduleKey, data }) {
             <div>
               Steps: admin.google.com → Security → Access and data control → API controls → Domain-wide delegation → find the entry with this Client ID → add the scope above to its existing comma-separated OAuth Scopes list → Authorize. CSV export is completely unaffected either way.
             </div>
+          </div>
+        )}
+        {moduleKey === "google_sheets_export" && lc?.detail?.code === "SHEETS_API_NOT_ENABLED" && (
+          <div className="text-xs rounded-md px-2.5 py-2 leading-snug bg-amber-50 text-amber-900 space-y-1.5 border border-amber-200">
+            <div className="font-semibold">Google Cloud project action needed (separate from the Workspace scope above)</div>
+            <div>
+              The Workspace Domain-Wide Delegation grant is working — the remaining blocker is that{" "}
+              <code className="font-mono bg-white/70 px-1 rounded">{lc.detail.service || "a required Google API"}</code>{" "}
+              is not enabled on this installation's Google Cloud project. A Google Cloud project owner must enable it, then retry:
+            </div>
+            {lc.detail.consoleUrl && (
+              <div>
+                <a href={lc.detail.consoleUrl} target="_blank" rel="noopener noreferrer" className="underline font-semibold break-all">
+                  {lc.detail.consoleUrl}
+                </a>
+              </div>
+            )}
+            <div>CSV export is completely unaffected either way.</div>
           </div>
         )}
         {data.recency && moduleKey === "handoff_estimates_sync" && (
