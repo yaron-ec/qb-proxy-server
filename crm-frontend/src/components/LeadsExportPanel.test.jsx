@@ -106,6 +106,23 @@ describe("LeadsExportPanel", () => {
     expect(screen.queryByText(/open it in Google Sheets/i)).not.toBeInTheDocument();
   });
 
+  it("shows the backend's real, specific message for ANY Sheets failure code (e.g. SHEETS_API_NOT_ENABLED), never the bare error code", async () => {
+    exportToSheets.mockRejectedValue(Object.assign(new Error('SHEETS_API_NOT_ENABLED'), {
+      data: { error: 'SHEETS_API_NOT_ENABLED', message: 'Google Sheets export failed: the sheets.googleapis.com API is not enabled for this installation\'s Google Cloud project (project 16651702368). Enable it at https://console.developers.google.com/apis/api/sheets.googleapis.com/overview?project=16651702368.' },
+    }));
+    render(<LeadsExportPanel onClose={() => {}} />);
+    fireEvent.click(screen.getByText(/Export to Sheets/i));
+    await waitFor(() => expect(screen.getByText(/console\.developers\.google\.com/i)).toBeInTheDocument());
+    expect(screen.queryByText(/^unexpected_error$/i)).not.toBeInTheDocument();
+  });
+
+  it("falls back to e.message only when the backend sends no structured message at all", async () => {
+    exportToSheets.mockRejectedValue(Object.assign(new Error('Network request failed'), { data: {} }));
+    render(<LeadsExportPanel onClose={() => {}} />);
+    fireEvent.click(screen.getByText(/Export to Sheets/i));
+    await waitFor(() => expect(screen.getByText(/Network request failed/i)).toBeInTheDocument());
+  });
+
   it("the Cancel button closes the panel without exporting", () => {
     const onClose = vi.fn();
     render(<LeadsExportPanel onClose={onClose} />);

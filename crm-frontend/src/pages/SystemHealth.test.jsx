@@ -445,6 +445,30 @@ describe('SystemHealth', () => {
     expect(screen.queryByText('Connected')).toBeFalsy();
   });
 
+  it('Google Sheets Export DISCONNECTED due to a disabled Google Cloud API (DWD scope already works) shows the Cloud-project remediation block, not the Workspace one', async () => {
+    get.mockResolvedValue(fixture({
+      integrations: {
+        google_sheets_export: integration({
+          module_enabled: true, flag_enforced: false, state: 'DISCONNECTED',
+          credential_source: 'service_account', missing_env: [], supports_live_check: true,
+          live_check: {
+            ok: false, degraded: false,
+            message: 'Google Sheets export failed while verifying API access: the sheets.googleapis.com API is not enabled for this installation\'s Google Cloud project (project 16651702368). Enable it at https://console.developers.google.com/apis/api/sheets.googleapis.com/overview?project=16651702368.',
+            checked_at: new Date().toISOString(),
+            detail: { code: 'SHEETS_API_NOT_ENABLED', consoleUrl: 'https://console.developers.google.com/apis/api/sheets.googleapis.com/overview?project=16651702368', service: 'sheets.googleapis.com' },
+          },
+          service_account: { client_email: 'sa-123@acme-project.iam.gserviceaccount.com', client_id: '109876543210987654321' },
+          required_scope: 'https://www.googleapis.com/auth/drive.file',
+        }),
+      },
+    }));
+    render(<SystemHealth />);
+    await waitFor(() => expect(screen.getByText(/Google Cloud project action needed/)).toBeTruthy());
+    expect(screen.getByText('https://console.developers.google.com/apis/api/sheets.googleapis.com/overview?project=16651702368')).toBeTruthy();
+    expect(screen.queryByText(/Workspace admin action needed/)).toBeFalsy();
+    expect(screen.queryByText('Connected')).toBeFalsy();
+  });
+
   it('Google Sheets Export CONNECTED never shows the admin-action remediation block', async () => {
     get.mockResolvedValue(fixture({
       integrations: {
