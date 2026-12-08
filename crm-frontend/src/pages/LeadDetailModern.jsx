@@ -10,6 +10,7 @@ import { statusBadgeClass } from "@/lib/design-system";
 import { parseFollowUpDate, getTodayLocal } from "@/lib/sortActiveLeads";
 import { fmtMoney, formatPhone, toTitleCase, formatProjectType } from "@/lib/formatters";
 import { callPhone, sendSMS, composeEmail } from "@/lib/contactActions";
+import { copyToClipboard } from "@/lib/clipboard";
 import {
   ArrowLeft, Phone, Mail, Calendar, CheckCircle2, Clock,
   Pencil, Trash2, MessageSquare, AlertCircle, FileText,
@@ -900,26 +901,34 @@ function ContactRow({ icon: Icon, children, iconClass = "text-slate-400" }) {
 }
 
 // ── Copy Button — copies a value to clipboard with a "Copied" toast ──────────
+// Uses the shared lib/clipboard.js#copyToClipboard (modern Clipboard API
+// with a legacy execCommand fallback for browsers/contexts where it's
+// unavailable or rejects) rather than a bare navigator.clipboard.writeText
+// call, so this stays correct on mobile and in every browser this CRM
+// needs to support — see ContactInfoEditor.jsx's CopyBtn for the
+// production incident that motivated extracting this shared helper.
 function CopyButton({ value, label }) {
   const { toast } = useToast();
   const [copied, setCopied] = useState(false);
 
   const handleCopy = async (e) => {
     e.stopPropagation();
+    e.preventDefault();
     if (!value) return;
     try {
-      await navigator.clipboard.writeText(value);
+      await copyToClipboard(value);
       setCopied(true);
       toast({ title: `${label || 'Value'} copied`, duration: 1500 });
       setTimeout(() => setCopied(false), 1200);
     } catch (err) {
-      toast({ title: 'Copy failed', variant: 'destructive', duration: 2000 });
+      toast({ title: `Couldn't copy ${(label || 'value').toLowerCase()} — please copy it manually`, variant: 'destructive', duration: 2500 });
     }
   };
 
   return (
     <Tip label={copied ? "Copied!" : `Copy ${label || ''}`.trim()} side="top">
       <button
+        type="button"
         onClick={handleCopy}
         aria-label={`Copy ${label || ''}`.trim()}
         className="btn-compact flex items-center justify-center w-6 h-6 rounded text-slate-300 hover:text-amber-500 hover:bg-amber-50 transition-colors flex-shrink-0"
