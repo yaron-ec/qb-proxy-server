@@ -4,7 +4,7 @@ import { createPortal } from "react-dom";
 import React from "react";
 import {
   Users, BarChart2,
-  Settings, ChevronLeft, ChevronRight, LogOut, TrendingUp, FileBarChart, Kanban, CalendarDays, Activity, Building2
+  Settings, ChevronLeft, ChevronRight, LogOut, TrendingUp, FileBarChart, Kanban, CalendarDays, Activity, Building2, Mail
 } from "lucide-react";
 import { useAuth } from "@/lib/AuthContext";
 import { useIsMobile } from "@/hooks/use-mobile";
@@ -55,6 +55,13 @@ const NAV_ITEMS = [
 // is a genuine UX/security-perception problem a non-filtered nav can't
 // avoid, so this one first-of-its-kind role-gated nav entry is justified.
 const PLATFORM_NAV_ITEM = { path: "/platform/companies", label: "Company Management", icon: Building2 };
+
+// Email Campaigns (December 2026) — same role-gated-nav justification as
+// PLATFORM_NAV_ITEM above: only the two configured campaign managers
+// (currentUser?.is_campaign_manager, computed server-side in GET /me the
+// same way is_platform_admin is) can ever use this page, so showing it to
+// everyone else would always 403.
+const CAMPAIGNS_NAV_ITEM = { path: "/email-campaigns", label: "Email Campaigns", icon: Mail };
 
 function NavItem({ path, label, icon: Icon, active, collapsed }) {
   const [tooltipPos, setTooltipPos] = useState(null);
@@ -308,6 +315,10 @@ function LayoutComponent() {
           {currentUser?.is_platform_admin && (
             <NavItem path={PLATFORM_NAV_ITEM.path} label={PLATFORM_NAV_ITEM.label} icon={PLATFORM_NAV_ITEM.icon}
               active={isActive(PLATFORM_NAV_ITEM.path)} collapsed={collapsed} />
+          )}
+          {currentUser?.is_campaign_manager && (
+            <NavItem path={CAMPAIGNS_NAV_ITEM.path} label={CAMPAIGNS_NAV_ITEM.label} icon={CAMPAIGNS_NAV_ITEM.icon}
+              active={isActive(CAMPAIGNS_NAV_ITEM.path)} collapsed={collapsed} />
           )}
         </nav>
 

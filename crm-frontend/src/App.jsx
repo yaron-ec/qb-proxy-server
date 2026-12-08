@@ -34,6 +34,8 @@ import Settings from './pages/Settings';
 import SystemHealth from './pages/SystemHealth';
 import Integrations from './pages/Integrations';
 import EstimateFollowUps from './pages/EstimateFollowUps';
+import EmailCampaigns from './pages/EmailCampaigns';
+import EmailCampaignDetail from './pages/EmailCampaignDetail';
 import QBCallback from './pages/QBCallback';
 import DealDetail from './pages/DealDetail';
 import Deals from './pages/Deals';
@@ -170,6 +172,14 @@ const AuthenticatedApp = () => {
         <Route path="/system-health" element={<PageContentWrapper><SystemHealth /></PageContentWrapper>} />
         <Route path="/integrations" element={<PageContentWrapper><Integrations /></PageContentWrapper>} />
         <Route path="/estimate-followups" element={<PageContentWrapper><EstimateFollowUps /></PageContentWrapper>} />
+        {/* Campaign-manager-only (currentUser?.is_campaign_manager) — same
+            client-is-advisory-only/server-is-the-real-gate shape as the
+            Platform Companies route just below: lib/rbac.js#requireCampaignManager
+            enforces this on every backend route; these two routes render for
+            any authenticated user, and EmailCampaigns.jsx itself shows nothing
+            for anyone the backend would 403. */}
+        <Route path="/email-campaigns" element={<PageContentWrapper><EmailCampaigns /></PageContentWrapper>} />
+        <Route path="/email-campaigns/:id" element={<PageContentWrapper><EmailCampaignDetail /></PageContentWrapper>} />
         {/* Platform-admin-only — see lib/rbac.js#requirePlatformAdmin and
             PlatformCompanies.jsx's own client-side gate (the server check is
             the real boundary; this route renders for anyone authenticated,
