@@ -136,14 +136,23 @@ router.get('/me', require('../lib/rbac').requireAuth, async (req, res) => {
     // lib/rbac.js#requirePlatformAdmin enforces server-side on every
     // platform route, so this flag is advisory-only for the UI, never a
     // security boundary on its own.
+    // is_campaign_manager: same advisory-only purpose as is_platform_admin
+    // above, for the Email Campaigns nav item — real enforcement is
+    // lib/rbac.js#requireCampaignManager on every campaigns route. Computed
+    // from the SAME protected_admin_emails set as is_platform_admin today
+    // (see requireCampaignManager's own comment for why they're still two
+    // independently-named checks), so one lookup covers both flags.
     let isPlatformAdmin = false;
+    let isCampaignManager = false;
     if (user.role === 'admin') {
       try {
         const protectedEmails = await require('../lib/notificationRecipients').getProtectedAdminEmails();
-        isPlatformAdmin = protectedEmails.has(String(user.email || '').toLowerCase());
+        const isProtected = protectedEmails.has(String(user.email || '').toLowerCase());
+        isPlatformAdmin = isProtected;
+        isCampaignManager = isProtected;
       } catch (e) { /* best-effort — default false */ }
     }
-    res.json({ user: { ...auth.publicUser(user), is_platform_admin: isPlatformAdmin } });
+    res.json({ user: { ...auth.publicUser(user), is_platform_admin: isPlatformAdmin, is_campaign_manager: isCampaignManager } });
   } catch (e) {
     res.status(500).json({ error: e.message });
   }

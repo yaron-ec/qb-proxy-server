@@ -1410,6 +1410,15 @@ app.use('/api/reminders', require('./lib/leadIngestRouter'));
 app.use('/api/v1/auth', require('./routes/auth'));
 app.use('/api/v1', require('./routes/emails'));
 app.use('/api/v1', require('./routes/sms').router);
+// publicRouter MUST mount before router: router.use(requireAuth) applies
+// unconditionally to every path under this same /api/v1 prefix (not scoped
+// to router's own defined routes), so if router were mounted first it
+// would 401 the public unsubscribe link before Express ever tried the
+// next middleware layer. publicRouter only defines one exact, literal path
+// (no :id-style param that could collide with router's own routes), so
+// mounting it first changes nothing else.
+app.use('/api/v1', require('./routes/emailCampaigns').publicRouter);
+app.use('/api/v1', require('./routes/emailCampaigns').router);
 app.use('/api/v1', require('./routes/reminderDiagnostics'));
 app.use('/api/v1', require('./routes/estimateFollowups'));
 app.use('/api/v1', require('./routes/soldWelcomeEmail'));
@@ -2992,5 +3001,32 @@ app.listen(PORT, async () => {
     console.log('[proxy] QB proactive connection health check cron scheduled hourly (QB_PROACTIVE_HEALTH_CHECK_ENABLED=true)');
   } else if (cronLib) {
     console.log('[proxy] QB proactive connection health check cron NOT scheduled — set QB_PROACTIVE_HEALTH_CHECK_ENABLED=true to enable (off by default, review first)');
+  }
+
+  // ── Email Campaigns send cron (December 2026) ───────────────────────────
+  // Runs every minute — qb-proxy-server is an always-on process (unlike
+  // reminderWorker.js, a one-shot Railway Cron job invoked every ~15
+  // minutes), so a short interval here is cheap and keeps a confirmed
+  // "Send Now" campaign draining promptly rather than waiting up to 15
+  // minutes between batches. The confirm-to-send HTTP action also kicks
+  // off one immediate drain itself (lib/emailCampaignEngine.js#confirmCampaign)
+  // for responsiveness; this tick is what (a) promotes a 'scheduled'
+  // campaign once its time arrives, (b) continues draining a large
+  // campaign across many ticks, and (c) resumes one left mid-flight by a
+  // server restart — the cross-process advisory lock (namespace 1006)
+  // means an overlapping tick (or another replica) simply skips rather
+  // than racing the same campaign.
+  if (cronLib) {
+    cronLib.schedule('* * * * *', async () => {
+      try {
+        const result = await require('./lib/emailCampaignEngine').processQueuedCampaigns();
+        if (!result.skipped && (result.promoted || (result.drained && result.drained.length))) {
+          console.log(`[email-campaign-cron] tick — promoted=${result.promoted} drained=${JSON.stringify(result.drained)}`);
+        }
+      } catch (e) {
+        console.error('[email-campaign-cron] tick failed (non-fatal):', e.message);
+      }
+    });
+    console.log('[proxy] Email Campaigns send cron scheduled every minute');
   }
 });

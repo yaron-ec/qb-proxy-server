@@ -63,12 +63,16 @@ function makeGmailMock({ failTimes = 0, credentialError = false, messageId = 'ms
 
 function makeDbMock() {
   const claimState = {}; // idempotencyKey -> {id, status, messageId}
-  const calls = { inserts: 0, updates: 0 };
+  const calls = { inserts: 0, updates: 0, dailySendRecords: 0 };
   return {
     calls, claimState,
     ensureSchema: async () => {},
     query: async (sql, params) => {
       const s = String(sql);
+      if (s.startsWith('INSERT INTO email_daily_send_counts')) {
+        calls.dailySendRecords++;
+        return { rows: [] };
+      }
       if (s.startsWith('INSERT INTO email_send_claims')) {
         calls.inserts++;
         const key = params[0];
@@ -123,6 +127,12 @@ function clearMocks() {
   delete require.cache[path.resolve(__dirname, '../db/client.js')];
   delete require.cache[path.resolve(__dirname, '../lib/gmailSender.js')];
   delete require.cache[path.resolve(__dirname, '../lib/emailService.js')];
+  // emailService.js now requires emailDailySendTracker.js, which holds its
+  // own `const db = require('../db/client')` reference at require time —
+  // without clearing this too, every test after the first would keep
+  // writing into the FIRST test's now-stale db mock instead of its own
+  // fresh one.
+  delete require.cache[path.resolve(__dirname, '../lib/emailDailySendTracker.js')];
 }
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -268,6 +278,39 @@ async function run() {
     const r = await es2.send({ to: 'a@x.com', subject: 's', htmlBody: 'h', idempotencyKey: 'rec-1' });
     assert.strictEqual(r.ok, true, 'recovered after failure');
     assert.strictEqual(gm2.calls.send, 1);
+  });
+
+  await test('a genuine new send records exactly one entry in the shared daily send tracker (so Email Campaigns can see this account\'s real total volume)', async () => {
+    clearMocks(); const db = makeDbMock(); const gm = makeGmailMock(); installMocks(db, gm);
+    const es = require('../lib/emailService');
+    await es.send({ to: 'a@x.com', subject: 's', htmlBody: '<b>h</b>', idempotencyKey: 'daily-tracker-k1' });
+    assert.strictEqual(db.calls.dailySendRecords, 1);
+  });
+
+  await test('an idempotent-replay send (already \'sent\') is never recorded a second time in the daily tracker', async () => {
+    clearMocks(); const db = makeDbMock(); const gm = makeGmailMock(); installMocks(db, gm);
+    const es = require('../lib/emailService');
+    await es.send({ to: 'a@x.com', subject: 's', htmlBody: '<b>h</b>', idempotencyKey: 'daily-tracker-k2' });
+    assert.strictEqual(db.calls.dailySendRecords, 1);
+    const result = await es.send({ to: 'a@x.com', subject: 's', htmlBody: '<b>h</b>', idempotencyKey: 'daily-tracker-k2' });
+    assert.strictEqual(result.idempotent, true);
+    assert.strictEqual(db.calls.dailySendRecords, 1, 'a replayed send must never increment the daily counter a second time');
+  });
+
+  await test('a daily-tracker write failure never fails an email that has already genuinely sent', async () => {
+    clearMocks();
+    const db = makeDbMock();
+    const originalQuery = db.query;
+    db.query = async (sql, params) => {
+      if (String(sql).startsWith('INSERT INTO email_daily_send_counts')) throw new Error('simulated tracker DB failure');
+      return originalQuery(sql, params);
+    };
+    const gm = makeGmailMock();
+    installMocks(db, gm);
+    const es = require('../lib/emailService');
+    const result = await es.send({ to: 'a@x.com', subject: 's', htmlBody: '<b>h</b>', idempotencyKey: 'daily-tracker-k3' });
+    assert.strictEqual(result.ok, true);
+    assert.strictEqual(result.gmailMessageId, 'msg-1');
   });
 
   await test('no Base44 invocation (emailService requires neither base44 nor @base44/sdk)', async () => {

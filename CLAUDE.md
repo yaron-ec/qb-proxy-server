@@ -6831,6 +6831,216 @@ Postgres resolves the type once, unambiguously. Caught and fixed BEFORE
 this reached production, by this pass's own real-Postgres integration
 test — not found any other way.
 
+## Email Campaigns — reusable bulk campaign feature (December 2026, built — holiday send not yet authorized)
+
+A new, general-purpose Email Campaigns feature, modeled directly on
+`lib/estimateFollowupEngine.js`'s already-proven architecture (atomic
+Postgres claim-based send queue, versioned reusable templates,
+deterministic HMAC unsubscribe tokens, a `ConfigurationError`-guarded
+compliance footer that reads the real business address and never invents
+one) — reused, not re-derived, for every mechanic that overlaps. Built to
+be reusable for future holidays, birthdays, announcements, and customer
+appreciation without new development, per the explicit requirement.
+
+- **Schema** (`db/migrations/2026-91-email-campaigns.sql`):
+  `email_campaign_templates` (a reusable, named/categorized library —
+  create/duplicate/edit, never destructively overwritten in place by an
+  edit of a DIFFERENT template); `email_campaigns` (status
+  `draft -> scheduled -> sending -> completed`, or `draft/scheduled ->
+  cancelled`, or `-> failed` only for a catastrophic non-per-recipient
+  failure; `approved_by`/`approved_at`/`approved_content_hash` are the
+  approval record, cleared the instant content, the recipient filter, or a
+  manual exclusion changes — "changes to approved content or recipients
+  require renewed approval," enforced in `lib/emailCampaignEngine.js`, not
+  merely documented); `email_campaign_recipients` (one row per lead per
+  campaign, `UNIQUE(campaign_id, lead_id)`, status
+  `queued/processing/sent/delivered/failed/bounced/unsubscribed/skipped`);
+  `email_campaign_suppressions` (permanent, email-keyed, survives any
+  later recipient-list rebuild — unsubscribe/hard_bounce/manual);
+  `email_daily_send_counts` (a durable, cross-process daily volume
+  counter, `lib/emailDailySendTracker.js`, default cap 1500/day,
+  comfortably under Gmail's documented ~2,000/24h per-sending-user ceiling,
+  leaving headroom for this same account's other, pre-existing
+  transactional traffic — reminders, estimate follow-ups, notifications —
+  which this feature never competes with for a separate budget of its own,
+  per the explicit "must not interfere with existing automations"
+  requirement). **The counter is incremented from inside
+  `lib/emailService.js#send()` itself — the one canonical Gmail send path
+  every feature in this codebase already goes through — not from the
+  campaign engine's own call sites**, specifically so it reflects this
+  account's REAL total volume for the day (every reminder, estimate
+  follow-up, and the Sold welcome email included) before the campaign send
+  loop decides it's safe to send more; recording it only from the campaign
+  engine's own two call sites (the first-drafted version of this feature)
+  would have silently undercounted every OTHER email this same account
+  sends, making the cap a false sense of headroom rather than a real one.
+- **Recipient filtering** (`lib/emailCampaignRecipients.js`): by scope
+  (`sold_customers` / `all_leads` / `status_list`), region (a NEW,
+  approximate ZIP-based NorCal/SoCal classifier,
+  `lib/emailCampaignRegion.js` — this schema has no existing region
+  concept, confirmed via schema read; any ZIP outside the 90000–96199 CA
+  range, or missing/malformed, is reported `unknown` rather than guessed),
+  project type, owner, or an explicit "individual customers" list of
+  typed/pasted emails. **Confirmed, surfaced plainly rather than silently
+  resolved**: this schema has no separate "customer"/"former customer"
+  entity distinct from a Sold lead — "all existing and former customers"
+  and "Sold leads" are the literal same query (`scope: 'sold_customers'`)
+  today; the Recipients tab's own helper text says so. Before any send:
+  normalized-email dedup (the most-recently-updated duplicate wins, the
+  rest recorded `skipped: duplicate_email`), invalid-email exclusion,
+  and suppression exclusion (`unsubscribed`/`hard_bounce`/`suppressed`) —
+  every exclusion reason is visible per-row, never silently dropped. The
+  exact recipient list and count are always reviewable before sending, and
+  a manual per-recipient exclude/include toggle is available on every
+  still-`queued` row.
+- **Permissions**: every route is gated by a new `lib/rbac.js#requireCampaignManager`
+  — reuses the EXACT mechanism `requirePlatformAdmin` already established
+  (`role === 'admin'` AND email in `company_settings.protected_admin_emails`,
+  already backfilled to yaron@/michelle@ecconstructiongroup.com) — kept as
+  a separate, independently-named gate rather than an alias, since the two
+  concerns (platform administration vs. bulk-campaign authority) are
+  conceptually distinct even though currently backed by the identical
+  email set. "Approval from either Michelle or Yaron is sufficient" falls
+  out of this by construction — there is no concept of a second required
+  approver.
+- **The confirm action IS the approval action** (`POST
+  .../confirm`, `{action: 'send_now'}` or `{action: 'schedule',
+  scheduledDate, scheduledTime}`) — there is no separate "approve" step
+  that could be skipped; saving/editing a draft never sends anything
+  (`updateCampaign`/`rebuildRecipients` only ever reach `draft`/`scheduled`,
+  never `sending`). **Scheduling is interpreted as Pacific wall-clock
+  time**, converted server-side via the SAME proven, DST-safe
+  `lib/reminderTime.js#pacificToUtcMs()` this codebase already fixed a real
+  production DST bug in — never ad-hoc browser-timezone math on a
+  `datetime-local` input.
+- **Sending** (`lib/emailCampaignEngine.js#drainCampaignQueue`): the exact
+  same atomic `SELECT candidate -> UPDATE ... WHERE status='queued' AND
+  EXISTS(campaign still 'sending') ... RETURNING` claim pattern
+  `lib/estimateFollowupEngine.js` already proved safe under genuine
+  concurrency — a lost race simply moves to the next candidate, never a
+  double-send. Unsubscribe/suppression status is RECHECKED immediately
+  before every single send (never trusted from when the recipient
+  snapshot was built), per the explicit requirement. Every send goes
+  through the existing, already-authorized `lib/emailService.js#send()`
+  (its own internal bounded retry before throwing a terminal failure) —
+  no new Gmail credential, no new paid service. A per-recipient failure
+  is terminal within that drain (already retried once inside
+  `emailService`), recorded with its error, and never silently retried in
+  a loop. A `POST .../confirm {action:'send_now'}` kicks off draining
+  immediately (fire-and-forget, for responsiveness); the same
+  `processQueuedCampaigns()` cron (every minute, cross-process-safe via
+  `lib/advisoryLock.js#tryWithAdvisoryLock`, namespace **1006** — the next
+  free one in that file's registry) is the resiliency backstop that
+  promotes a due `scheduled` campaign and resumes a large or
+  server-restart-interrupted send across many ticks.
+- **CRM activity + reporting**: every real send/failure writes an
+  `activities` row (`type:'email', source:'manual'` — this codebase's own
+  established convention for an automated/system-authored note, since
+  `source` has no `'system'` value) carrying the campaign name, subject,
+  sending administrator, delivery status, and failure reason when
+  applicable. `GET .../recipient-counts` is the live dashboard data
+  (queued/sent/delivered/failed/bounced/unsubscribed/skipped) the
+  Send & Report tab renders. The moment no unclaimed `queued` rows remain,
+  the campaign auto-completes and a completion-notice email is sent
+  **directly** to the two protected campaign-manager addresses (never
+  through the generic staff-broadcast `notificationPreferences` category
+  mechanism, which would silently exclude Michelle per her existing
+  single-category policy — this notification is inherently "to the people
+  who run campaigns," not an opt-in/opt-out staff broadcast).
+- **Public unsubscribe link** (`routes/emailCampaigns.js`'s
+  `publicRouter`, `GET /api/v1/email-campaigns/public/unsubscribe?r=&t=`):
+  a deterministic HMAC token of the recipient row's own id
+  (`RAILWAY_JWT_SECRET`/`PROXY_SECRET`-keyed, verified by recomputation,
+  never a stored/looked-up hash), so the SAME link embedded in the one
+  email that was actually sent always works. **Found and fixed during this
+  pass's own integration testing, before this ever reached production**:
+  `publicRouter` MUST be mounted in `server.js` BEFORE the authenticated
+  `router` — both are mounted at the identical `/api/v1` prefix, and
+  `router.use(requireAuth)` applies unconditionally to every path under
+  that mount (not scoped to router's own defined routes), so mounting
+  `router` first would 401 every real unsubscribe click before Express
+  ever tried the next middleware layer. `publicRouter` defines only one
+  exact, literal path (no `:id`-style param that could collide with
+  `router`'s own routes), so this reordering changes nothing else.
+- **Not built, and explicitly disclosed rather than silently assumed
+  working**: (1) SPF/DKIM/DMARC configuration could not be verified from
+  this environment (no DNS tooling, outbound DNS blocked by this
+  sandbox's own network policy) — an operator must check this via
+  mxtoolbox.com or the Google Admin Console before any real bulk send.
+  (2) There is no general, automated real-time bounce-detection pipeline
+  anywhere in this codebase — Gmail's send API only confirms message
+  ACCEPTANCE, never true delivery, so `email_campaign_recipients.status`
+  never automatically advances past `sent` to `delivered` or `bounced`
+  today (the `delivered`/`bounced` values exist in the schema/dashboard
+  for when such a signal becomes available, matching this codebase's own
+  prior, already-disclosed pattern for SMS before real delivery-status
+  callbacks existed) — a hard bounce is currently only ever recorded via
+  the manual/permanent suppression table, never auto-detected. (3)
+  Expected sending cost: this reuses the SAME, already-authorized Google
+  Workspace Gmail account every other transactional email already sends
+  through — no new paid service or subscription was introduced, per the
+  explicit "do not introduce a new paid service without approval"
+  instruction.
+- **The 2026 holiday greeting is prepared as a saved DRAFT only, not
+  sent.** `lib/emailCampaignHolidayContent.js` holds the business owner's
+  own exact given subject/body/footer copy verbatim (no AI-generated
+  wording), rendered as a real, responsive HTML email (not a flattened
+  image of the letter) using the actual official EC Construction Group
+  logo (`crm-frontend/public/email-logo.png` — the SAME asset every
+  transactional email already uses) — never the AI-generated reference
+  image's own logo. Design achieved via HTML/CSS/typography/Unicode
+  ornament glyphs (snowflake, star, menorah) in the given navy/gold/
+  Christmas-red/evergreen palette; no new image asset was generated or
+  hosted, since this environment has no image-generation tool and the
+  reference image's own background art is itself AI-generated, not
+  something to pixel-match. `scripts/seedHolidayCampaignDraft.js` is the
+  one-time, idempotent setup script that saves this content as a reusable
+  template and creates the actual campaign row, `recipientFilter: {mode:
+  'filter', scope: 'sold_customers'}` (per "default to existing/former
+  customers including Sold leads, rather than all prospective leads") —
+  it NEVER calls `confirmCampaign`, so the campaign stays `draft`
+  regardless of how many times it is run. **No campaign send, schedule, or
+  approval action has been taken against production for this or any other
+  campaign** — per the explicit instruction, that remains withheld until
+  an authorized campaign manager reviews the live preview, test-sends to
+  Michelle and Yaron, confirms the exact recipient count, and explicitly
+  approves.
+
+Regression coverage: `test/rbacCampaignManager.test.js` (7 — the gate's
+full decision matrix, mirroring `test/rbacPlatformAdmin.test.js`'s own
+structure); `test/emailCampaignRegion.test.js` (5); `test/emailCampaignTemplates.test.js`
+(13 — token rendering, the ConfigurationError-never-invents-an-address
+guarantee, the placeholder-vs-append footer insertion logic, template
+CRUD); `test/emailDailySendTracker.test.js` (10 — env parsing, the upsert
+shape, the fail-open guarantee); `test/emailCampaignRecipients.test.js`
+(12 — filter-mode SQL shape, dedup/invalid-email/suppression
+classification); `test/emailCampaignEngine.test.js` (36 — unsubscribe
+token round-trip/tamper-rejection, content-hash determinism, every
+state-machine guard, sendTestEmails' never-touches-recipient-rows
+guarantee, the daily-cap/cross-process-lock drain guards);
+`test/integration/emailCampaigns.int.test.js` (12, real Postgres, only
+the Gmail transport faked — the permission gate over real HTTP, real
+dedup/suppression against real lead rows, a full confirm(send_now) ->
+atomic send -> activity log -> auto-complete -> completion-notification
+lifecycle, a terminal send failure, test-send's isolation from real
+recipient rows, approval invalidation on edit/exclude, cancel, the cron's
+scheduled->sending promotion, and the public unsubscribe link end to end
+— this last test is what caught the publicRouter mount-order bug above);
+`test/emailService.behavior.test.js` (+3 — a genuine send records exactly
+one daily-tracker entry, an idempotent replay never double-counts, and a
+tracker write failure never fails an email that already genuinely sent —
+proving the shared-counter fix above is wired into the one real send path,
+not merely described).
+`crm-frontend/src/pages/EmailCampaigns.test.jsx` (11) and
+`EmailCampaignDetail.test.jsx` (18) cover both new pages' access gating,
+list/detail rendering, the new-campaign/template flow, content editing +
+live preview, the recipient filter builder + exclusion toggle, test-send,
+and the pre-send confirmation modal (showing exact design/subject/
+recipient count/send time before confirming) for both Send Now and
+Schedule. Full existing backend unit suite and frontend vitest suite
+re-run clean with every change in this section applied; `npm run
+build:exit` confirmed clean after every `.jsx` edit.
+
 ## Open, known-limitation items
 
 - **Google Contacts automatic sync** — the original `routes/publicCapture.js`
