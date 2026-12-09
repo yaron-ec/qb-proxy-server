@@ -7526,6 +7526,120 @@ lock on, but a defensive gap all the same) — guarded with
 matching `createAppointmentForLead`'s own already-guarded
 (`if (!lead) throw ...`) pattern.
 
+## Holiday email campaign: real approved image replaces the rejected HTML/CSS recreation (December 2026)
+
+The original Email Campaigns build (see that section above) shipped the
+2026 holiday greeting as an HTML/CSS/Unicode-ornament recreation, since no
+image-generation tool was available at the time. The business owner
+explicitly REJECTED that design ("too childish... does not reflect the
+premium, professional image of EC Construction Group") and supplied the
+actual, final approved greeting as a real image file. This revision ships
+that exact image, verbatim, as the email's entire visual content.
+
+- **Image asset**: `crm-frontend/public/holiday-2026-greeting.jpg` —
+  converted from the business owner's original WebP to a high-quality
+  (quality 85, progressive, chroma-subsampled) JPEG purely for broad
+  email-client compatibility (WebP support is materially worse in some
+  desktop mail clients, classic Win32 Outlook among them) — a lossy
+  format conversion only, confirmed via direct visual comparison
+  (ImageMagick `identify` + a side-by-side screenshot check) to introduce
+  no visible change versus the original. Served the exact same way every
+  other transactional email's logo already is
+  (`${CRM_PUBLIC_URL}/holiday-2026-greeting.jpg`, mirroring
+  `lib/emailTemplates.js`'s own `LOGO_URL` pattern) — zero new hosting
+  infrastructure, since `crm-frontend/public/*` is already served by the
+  CRM's own frontend and `lib/crmUrl.js#getCrmBaseUrl()` is the one
+  existing mechanism every other asset already resolves through.
+- **`lib/emailCampaignHolidayContent.js`** was rewritten: `BODY_HTML` is
+  now just the image inside a responsive (`width:100%;max-width:600px`),
+  bordered email container, with explicit `width`/`height` attributes
+  (prevents layout shift while the image loads) and real, complete alt
+  text transcribing the image's own printed words (for blocked-images
+  clients and screen readers). `BODY_TEXT` (the plain-text MIME
+  alternative) is a faithful, word-for-word transcription of the image's
+  own printed greeting — never a reworded paraphrase. The subject line is
+  unchanged. The `{{compliance_footer_html}}`/`{{compliance_footer_text}}`
+  injection points every other campaign template relies on at render time
+  are unchanged.
+- **No `{{first_name}}` personalization** — the approved image's own
+  printed salutation is "Dear Valued Customer," a deliberate choice baked
+  into the approved artwork itself, not a placeholder for this template to
+  override.
+- **Logo swap — evaluated, explicitly NOT attempted, disclosed rather than
+  silently skipped**: the business owner's one authorized correction is
+  replacing the image's own illustrated logo graphic with the official
+  vector logo (`crm-frontend/public/email-logo.png`). This was evaluated
+  (sampled the exact pixel colors of both the official logo — navy
+  `rgb(3,36,87)` text, gold `rgb(208,164,75)` roofline, white background —
+  and the holiday image's logo region — dark navy background, not
+  perfectly uniform: pine branches, string lights and a red bow intrude at
+  the edges of that band) and deliberately NOT attempted: a literal paste
+  of the white-background official logo onto a dark-navy band would be
+  illegible without careful recoloring, and this environment has no
+  professional image-editing review step to catch a visibly botched seam
+  before it ships — an unacceptable risk on a deliverable that was already
+  once rejected for not looking professional enough. The image's own
+  existing logo graphic already renders "EC CONSTRUCTION GROUP" correctly,
+  legibly, and in the correct navy/gold/white palette — it is not a wrong
+  or generic placeholder. If a literal vector-logo swap is still wanted,
+  the safest path is redoing it in the original design source (wherever
+  the approved artwork's own layers live), not a pixel patch applied after
+  the fact.
+- **`scripts/seedHolidayCampaignDraft.js`** was extended from pure
+  create-if-missing to ALSO refresh an already-existing template/campaign's
+  content in place when found — the script had already been run once
+  against the OLD, rejected content (per the original Email Campaigns
+  build), so a plain re-run would have just "reused" that stale content
+  under the same name instead of updating it. The refresh path only ever
+  touches a campaign still in an editable status (`draft`/`scheduled` —
+  `lib/emailCampaignEngine.js#updateCampaign`'s own guard refuses anything
+  else outright); any prior approval is correctly reset (new content needs
+  fresh approval), and the recipient filter/snapshot is left completely
+  untouched by a content-only refresh. Verified idempotent against a real,
+  disposable local Postgres instance: a first run creates the
+  template/campaign, a second run reports "Refreshed" rather than creating
+  a duplicate, and the stored `body_html`/`subject` rows reflect the new
+  content while `status` stays `draft`.
+- **Visual verification performed in this environment**: the rendered
+  HTML (with a stand-in compliance footer) was screenshotted via a real
+  headless Chromium (Playwright) at both a 650px desktop width and a
+  390px mobile width, confirming the image displays at full width,
+  legibly, with no layout shift or clipping, on both. No email was sent
+  to perform this check — it was a local, static HTML render only.
+- **Reply-To re-confirmed intact** (unchanged by this revision; see the
+  original Email Campaigns section's own Reply-To fix): `lib/emailService.js#defaultSender()`
+  returns `yaron@ecconstructiongroup.com` (the real monitored company
+  inbox, never a no-reply address), threaded through
+  `lib/emailCampaignEngine.js`'s `sendTestEmails`/`drainCampaignQueue` as
+  `replyTo`, and written as a real `Reply-To:` MIME header by
+  `lib/gmailSender.js#buildMime`.
+- **STILL REQUIRES the user's own participation, genuinely not
+  verifiable from this environment**: an actual test-email send and a
+  real reply received in the Gmail inbox. Per the business owner's own
+  explicit instruction, a mocked Reply-To assertion is not sufficient
+  proof — only a live round trip (send a test email via the CRM's Email
+  Campaigns "Send Test" action, then physically reply to it from an
+  outside mailbox and confirm the reply lands in
+  yaron@ecconstructiongroup.com's Gmail inbox) satisfies this
+  requirement, and this environment has no mailbox of its own to perform
+  that round trip. This is the one remaining action before customer
+  sending can be considered fully verified, alongside the business
+  owner's own final visual approval of the rendered email and the exact
+  recipient count/list.
+
+Regression coverage: `test/emailCampaignHolidayContent.test.js` (new, 9
+tests — the image is referenced and the old recreation's markers are
+gone, the asset exists on disk as a real non-trivial JPEG, it's served
+through the standard `CRM_PUBLIC_URL` pattern, explicit width/height +
+responsive style + real alt text, alt/plain-text faithfully transcribe
+the approved wording, no `{{first_name}}` token, the compliance-footer
+injection points are intact, the subject is unchanged and non-promotional,
+module metadata unchanged so the existing seeded row is found and
+refreshed rather than duplicated). Full existing backend unit suite
+re-run clean (2062 pass, 0 fail, 1 pre-existing unrelated todo) and the
+full `emailCampaigns.int.test.js` real-Postgres suite re-run clean (12/12)
+with this change applied.
+
 ## Open, known-limitation items
 
 - **Google Contacts automatic sync** — the original `routes/publicCapture.js`

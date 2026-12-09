@@ -9,11 +9,23 @@
  * 'draft' campaign row. It never sends anything, never approves/schedules
  * the campaign, and never calls lib/emailCampaignEngine#confirmCampaign.
  *
- * Idempotent: running it again never creates a second template or a
- * second campaign for the same holiday — it reuses whatever it finds by
- * exact name, so a re-run after this script already succeeded is a safe
- * no-op (useful if a deploy restarts mid-run, or an operator wants to
- * confirm the draft still exists).
+ * Idempotent, AND content-refreshing (December 2026 revision): the
+ * business owner rejected the ORIGINAL content this script seeded (an
+ * HTML/CSS recreation, "too childish") and supplied the real, final
+ * approved image instead — lib/emailCampaignHolidayContent.js was updated
+ * in place to ship that exact image. Running this script again now
+ * refreshes the EXISTING template/campaign row's content (subject/body/
+ * preheader) to match the current lib/emailCampaignHolidayContent.js
+ * export, rather than silently leaving stale, rejected content behind a
+ * same-named row — but ONLY while the campaign is still in an editable
+ * status (`draft`/`scheduled`; `updateCampaign` itself refuses anything
+ * else). If the campaign has progressed past draft/scheduled (sending/
+ * completed/cancelled), this script reports that explicitly and makes NO
+ * change — it never risks touching a campaign that is already running or
+ * done. A content update also resets any prior approval (`updateCampaign`'s
+ * own behavior) — intentional: new content needs fresh approval. The
+ * recipient filter/snapshot is left completely untouched by a content-only
+ * refresh.
  *
  * Usage: node scripts/seedHolidayCampaignDraft.js
  */
@@ -39,7 +51,13 @@ async function findCampaignByName(name) {
 async function main() {
   let template = await findTemplateByName(holidayContent.name);
   if (template) {
-    console.log(`[seed] Reusing existing template "${template.name}" (id ${template.id}) — no duplicate created.`);
+    await templates.updateTemplate(template.id, {
+      subject: holidayContent.subject,
+      bodyHtml: holidayContent.bodyHtml,
+      bodyText: holidayContent.bodyText,
+      preheader: holidayContent.preheader,
+    });
+    console.log(`[seed] Refreshed existing template "${template.name}" (id ${template.id}) with the current approved content — no duplicate created.`);
   } else {
     template = await templates.createTemplate({
       name: holidayContent.name,
@@ -55,7 +73,18 @@ async function main() {
 
   let campaign = await findCampaignByName(CAMPAIGN_NAME);
   if (campaign) {
-    console.log(`[seed] A campaign named "${CAMPAIGN_NAME}" already exists (id ${campaign.id}, status ${campaign.status}) — leaving it exactly as-is, no duplicate created.`);
+    if (campaign.status === 'draft' || campaign.status === 'scheduled') {
+      await engine.updateCampaign(campaign.id, {
+        subject: holidayContent.subject,
+        bodyHtml: holidayContent.bodyHtml,
+        bodyText: holidayContent.bodyText,
+        preheader: holidayContent.preheader,
+      });
+      campaign = await engine.getCampaign(campaign.id);
+      console.log(`[seed] Refreshed existing ${campaign.status} campaign "${campaign.name}" (id ${campaign.id}) with the current approved content. Any prior approval was reset — it needs fresh approval before it can send. Recipient filter/snapshot untouched.`);
+    } else {
+      console.log(`[seed] A campaign named "${CAMPAIGN_NAME}" already exists (id ${campaign.id}) but its status is "${campaign.status}" — NOT editable, making NO change. If this is stale/rejected content that already sent or was cancelled, a NEW campaign must be created by hand in the CRM instead.`);
+    }
   } else {
     campaign = await engine.createCampaign({
       name: CAMPAIGN_NAME,
