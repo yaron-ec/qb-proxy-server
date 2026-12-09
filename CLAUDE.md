@@ -7149,6 +7149,84 @@ unit suite (2032 pass, 0 fail, 1 pre-existing unrelated todo) and frontend
 vitest suite (617 pass) re-run clean with every change in this section
 applied; `npm run build:exit` confirmed clean.
 
+## SEVERE production incident: Email Campaigns' unscoped auth middleware silently blocked every other `/api/v1` webhook and cron self-call (December 2026, fixed)
+
+**Confirmed via live production logs, reproduced locally, and fixed.**
+From the moment PR #102 (Email Campaigns) deployed (`2026-12-08T23:27Z`)
+until this fix, `routes/emailCampaigns.js`'s `router.use(requireAuth);`
+had **no path argument** — in Express, `router.use()` with no path matches
+EVERY request reaching that router instance, not just the routes it later
+defines. This router is mounted at the **bare** `/api/v1` prefix in
+`server.js` — the SAME prefix several completely unrelated,
+non-JWT-authenticated routers also share: `routes/cronJobs.js`'s internal,
+worker-secret-gated cron self-calls, and every inbound webhook (QuickBooks,
+Meta/Facebook, website leads, Twilio SMS). Since `requireAuth` responds
+`401 {"error":"missing bearer token"}` and does **not** call `next()` when
+there's no valid Railway JWT, and Express processes same-prefix routers in
+registration order, this one unscoped line silently terminated **every**
+`/api/v1/*` request mounted after it in `server.js` that didn't carry a
+JWT — before the request ever reached its own, correctly-implemented
+router.
+
+**Confirmed live impact**: the QB Inbound Reconciliation cron
+(`[qb-inbound-cron]`) failed with exactly this error on **every single
+tick** from deploy until fix — meaning QuickBooks invoice/payment data
+stopped syncing into this CRM for roughly 15+ hours. The identical
+mechanism would have silently rejected the QuickBooks webhook, the
+Meta/Facebook Lead Ads webhook, the website-lead-intake webhook, and the
+Twilio SMS webhook for the same window — every one of these uses its own,
+non-JWT auth (signature/shared-secret), none of which this blanket
+`requireAuth` would ever satisfy. Ordinary authenticated CRM browser
+traffic was **not** affected (the browser always sends a valid JWT, so it
+passed this gate exactly as before) — this is why the incident surfaced as
+"QuickBooks sync/webhooks silently stopped," never as "the CRM is down."
+
+**Fix** (`routes/emailCampaigns.js`): scoped the call to the exact two
+path families this router actually defines routes for —
+`router.use(['/email-campaigns', '/email-campaign-templates'], requireAuth)`
+— so it narrows to this router's own traffic and leaves every other
+`/api/v1/*` router mounted later in `server.js` (cron self-calls, every
+webhook) completely untouched. Verified against a real Express server
+built in the exact `server.js` mount order: before the fix, a
+worker-secret-authenticated cron request reproduced the exact reported
+`401 missing bearer token`; after the fix, it returns `200` and
+EmailCampaigns' own routes still correctly require a Bearer JWT (the fix
+only narrows scope — it never removes EmailCampaigns' own auth).
+
+**No other router in this codebase has the same bug**: every other router
+mounted at the bare `/api/v1` prefix (`routes/emails.js`,
+`routes/sms.js`, `routes/reminderDiagnostics.js`,
+`routes/estimateFollowups.js`, `routes/soldWelcomeEmail.js`,
+`routes/bookings.js`, `routes/leadsExport.js`) applies auth per-route, not
+as a blanket `router.use()`. Several OTHER routers (e.g. `routes/deals.js`
+and its siblings, all sharing `/api/v1/deals`) DO use an unscoped
+`router.use(requireAuth)` — but that is safe there, since every router
+sharing that specific prefix genuinely requires the same JWT auth for
+every path under it; no webhook or worker-secret path lives under
+`/api/v1/deals/*`. The danger is specific to a shared prefix where
+different routers need genuinely different auth mechanisms, which is
+exactly `/api/v1` itself.
+
+**Not independently re-verified against live production data from this
+environment** (no production database access here): whether any real
+QuickBooks webhook delivery, Meta Lead Ads webhook, or website-lead
+webhook was actually dropped during the affected window — the QB
+inbound-reconcile cron failure is directly confirmed via Railway logs: the
+webhooks' identical exposure is a code-level deduction from the same
+unscoped-middleware mechanism, not independently observed from a specific
+failed webhook delivery log. Confirming no customer-facing data (a new
+website lead, a Meta lead, an SMS reply) was silently lost during the
+window is the remaining operator verification step — Intuit/Meta/Twilio's
+own webhook-delivery dashboards (if available) would show any failed
+deliveries during `2026-12-08T23:27Z`–deploy-of-this-fix.
+
+Regression coverage: `test/emailCampaignsAuthScoping.test.js` (new, 4
+tests — the exact production shape reproduced with both routers mounted
+in `server.js`'s real order: the cron-shaped request now reaches its own
+route; EmailCampaigns' own routes still correctly 401 without a JWT for
+both its path families; a source-level guard against ever reverting to an
+unscoped `router.use(requireAuth)` in this file again).
+
 ## Estimate-followup runtime flags: shared config source, closing a cross-service drift bug (December 2026)
 
 **Production report**: the CRM's "Automatic reply detection is not yet

@@ -65,7 +65,23 @@ function respondEngineError(e, res, context) {
   logAndRespondUnexpectedError(e, res, context);
 }
 
-router.use(requireAuth);
+// SCOPED to this router's own two path families — NEVER a bare
+// router.use(requireAuth) with no path. This router is mounted at the
+// bare `/api/v1` prefix (server.js), the SAME prefix several completely
+// unrelated, unauthenticated routers also share (routes/cronJobs.js's
+// internal worker-secret-gated cron self-calls, every inbound webhook —
+// QuickBooks, Meta, website leads, SMS/Twilio — none of which ever send a
+// Railway JWT). An earlier, unscoped `router.use(requireAuth)` here
+// matched EVERY path reaching this router instance, including ones this
+// router defines no route for, which — since requireAuth terminates the
+// chain with a 401 rather than calling next() — silently blocked EVERY
+// OTHER `/api/v1/*` router mounted LATER in server.js from ever being
+// reached at all (confirmed in production: every QB inbound-reconcile
+// cron tick failing "missing bearer token" from the moment this file
+// shipped, PR #102, Dec 8 2026). Scoping to the exact prefixes this
+// router actually defines routes for (see the full list below) fixes
+// this without weakening this router's own auth in any way.
+router.use(['/email-campaigns', '/email-campaign-templates'], requireAuth);
 
 // ── Filter options (project types, owners, statuses, regions) for the UI ──
 router.get('/email-campaigns/filter-options', requireCampaignManager, async (req, res) => {
