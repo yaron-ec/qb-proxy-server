@@ -7389,6 +7389,143 @@ now-async gate, env-fallback behavior re-confirmed). Full backend unit
 suite re-run clean; the seeded row read back correctly end-to-end against
 a real, freshly-migrated local Postgres instance.
 
+## New lead status: "Canceled – Waiting for Reschedule" (December 2026)
+
+Added per explicit request: a representative sometimes has to cancel a
+scheduled appointment (the customer can't make it, a scheduling conflict,
+etc.) with every intention of getting back on the calendar — the only
+statuses available before this change were "Appointment scheduled" (wrong
+— there is no longer an active appointment) or something in
+`TERMINAL_LOST_STATUSES` (wrong — the lead is not dead, just between
+appointments).
+
+- **`lib/leadStatus.js#CANCELED_WAITING_RESCHEDULE_STATUS`** = the exact
+  literal `'Canceled – Waiting for Reschedule'` — spelled with a single
+  "l" ("Canceled"), deliberately distinct from the existing double-"l"
+  `'Cancelled'` literal already inside `TERMINAL_LOST_STATUSES` (a real
+  appointment-status value, and a legacy lead-status value from before
+  the "Lost" generalization) — the two must never be confused or merged.
+  **Never added to `TERMINAL_LOST_STATUSES`**: this is an ACTIVE lead
+  status, not a lost/disqualified one — `isTerminalLostStatus` and the
+  terminal-lost appointment-cancellation/estimate-followup-stop machinery
+  never fire for it. `isEnteringCanceledWaitingReschedule(old, new)`
+  follows the same `isEnteringX` edge-detection shape as every other
+  status-transition check in this codebase (fires only on the actual
+  edge, never on staying in or moving between unrelated statuses).
+- **Wired into both of `routes/leads.js`'s status-write paths** (`PUT
+  /:id` and `PUT /by-external/:externalRef`) exactly like the existing
+  terminal-lost and Sold-welcome-email edge checks: computed alongside
+  them, independent of them (neither
+  `enteringTerminalLost`/`enteringEstimateFollowupStop`/`enteringSold`
+  ever fires for this status, and this check never fires for theirs).
+  On the actual edge, post-commit: every active appointment for the lead
+  is cancelled through the EXACT SAME canonical path the terminal-lost
+  transition already uses —
+  `cancelActiveAppointmentsForTerminalLost(leadId, actor)` (reused as-is;
+  despite its terminal-lost-specific name, its own body has nothing
+  terminal-lost-specific in it — it just cancels every active appointment
+  for a lead via `bookingService.cancelAppointment`). That one call
+  already handles: reminder cancellation, the durable Google Calendar
+  outbox cancel (so the CRM and Google Calendar stay synchronized), and
+  — since the earlier "Automatic Post-Appointment QuickBooks
+  Synchronization" fix above — marking any `post_appointment_estimate_syncs`
+  row `canceled_obsolete`, so a cancelled appointment never produces a
+  spurious post-appointment follow-up or a QuickBooks sync job retrying a
+  dead appointment forever. A dedicated activity-log note
+  (`logCanceledWaitingRescheduleTransition`) records the status change and
+  how many appointments were cancelled (or that there was none to
+  cancel), explicitly stating estimate follow-up sequences are unaffected.
+- **Estimate follow-up sequences are deliberately NEVER touched by this
+  status** — `lib/estimateFollowupEligibility.js#DISQUALIFYING_LEAD_STATUSES`
+  does not include this status (only `Sold` + the terminal-lost set do),
+  so a valid, in-progress estimate follow-up sequence keeps running
+  exactly as it was. This was a explicit requirement: appointment
+  cancellation alone must never cancel a valid estimate follow-up
+  sequence.
+- **Follow-up (`follow_up_*`) is left completely untouched** — unlike the
+  terminal-lost transition (which force-clears it), a rep marking a lead
+  Canceled – Waiting for Reschedule may still want the existing follow-up
+  for the eventual reschedule conversation; this status's own post-commit
+  step is scoped to appointment cancellation only.
+- **Auto-transition back to "Appointment scheduled" on rebooking**
+  (`lib/booking/bookingService.js`): both of the two appointment-creation
+  code paths — `createAppointmentForLead` (the admin/rep Appointment
+  editor, under its own `SELECT ... FOR UPDATE` lock) and `createBooking`'s
+  lead-reuse-with-appointment branch (public capture, the Meta webhook,
+  an existing lead rebooking) — check the lead's CURRENT status, read
+  fresh under the same transaction, and flip it to `'Appointment scheduled'`
+  ONLY when it is still exactly the `CANCELED_WAITING_RESCHEDULE_STATUS`
+  literal. This is narrowly scoped and defensive: a lead a rep had
+  already moved to some other status (e.g. `'Proposal Sent'`, or even
+  `'Lost'`) before the new appointment's transaction commits is never
+  silently overwritten back — booking an appointment for any OTHER status
+  leaves that status completely untouched, exactly as it always has. The
+  standard reminder-generation path for a brand-new appointment (already
+  correct, unmodified by this feature) then produces the appropriate new
+  reminders automatically.
+- **Included in every status-enumerating surface**: the status dropdown
+  (`LeadDetailModern.jsx#STATUSES`, immediately after "Appointment
+  scheduled"), Kanban board column (`KanbanBoard.jsx#COLUMNS`, matching
+  orange styling), drag-and-drop overlay (`DragStatusOverlay.jsx`), the
+  status color token (`design-system.js#STATUS_STYLES`, distinct orange —
+  `bg-orange-100 text-orange-800 border border-orange-300`), both
+  status-color maps used by dashboard charts (`LeadCharts.jsx`,
+  `Reports.jsx` — `#f97316`), the Leads export filter
+  (`LeadsExportPanel.jsx`), the Settings page's default status list
+  (`Settings.jsx#DEFAULT_STATUSES`), and the Dashboard's status filter
+  dropdown (`Dashboard.jsx`). Also added to `routes/cronJobs.js`'s
+  `mark-invalid-contacts` exclusion list (alongside the pre-existing
+  `'Sold'`/`'Appointment scheduled'` exclusions) — an active lead waiting
+  on a reschedule must never be silently reclassified as a non-actionable
+  `Contact` record for lacking a valid phone/email, the same reasoning
+  that already excluded `'Appointment scheduled'`.
+  **Deliberately left unchanged**: `MobileDayView.jsx`'s
+  `excluded`/`excludedForOverdue` arrays — those are the TERMINAL-LOST
+  set (double-"l" `'Cancelled'` among them), unrelated to this new,
+  active, single-"l" status; and `Reports.jsx`'s `KEY_STATUSES` (a
+  deliberately curated subset for a summary visualization, not every
+  status needs to appear there).
+- **No DB migration needed** — confirmed via a grep of every
+  `db/migrations/*.sql` file that `leads.status` carries no `CHECK`
+  constraint (the two superficially-similar matches found,
+  `google_contact_sync_status` and `follow_up_status`, are unrelated
+  columns), so the new literal string is safe to write without widening
+  any constraint.
+- **No new automated customer email or SMS was added for this status**,
+  per explicit instruction — the only side effects of entering it are the
+  appointment cancellation (with its existing, already-tested
+  reminder-cancellation/Google-Calendar-sync/post-appointment-sync-
+  obsoleting behavior) and the one internal activity-log note.
+
+Regression coverage: `test/leadStatus.test.js` (+7 — the exact literal,
+never a terminal-lost status, the full `isEnteringCanceledWaitingReschedule`
+edge-detection matrix including the double-"l" `'Cancelled'` non-collision
+case); `test/integration/canceledWaitingReschedule.int.test.js` (new, 5
+real-Postgres tests — appointment cancellation with CRM+Google Calendar
+sync and activity logging, never classified as terminal-lost, the
+auto-transition back to "Appointment scheduled" on rebooking, an unrelated
+status completely unaffected by booking an appointment, and a lead
+already moved to a different status before a new appointment's
+transaction commits is never silently overwritten back);
+`crm-frontend/src/lib/canceledWaitingReschedule.test.jsx` (new, 10
+source-level tests — every status-enumerating surface listed above, plus
+the single-vs-double-"l" spelling guard);
+`crm-frontend/src/components/dashboard/LeadCharts.statusColors.test.jsx`
+(updated `REAL_STATUSES` to include the new status, keeping its own
+structural guard accurate). Full existing backend unit suite re-run clean
+(2053 pass, 0 fail, 1 pre-existing unrelated todo) and full frontend
+vitest suite re-run clean (643 pass) with every change in this section
+applied; `npm run build:exit` confirmed clean.
+
+**Found and fixed in the same pass**: the auto-transition's lead-row read
+in `createBooking`'s reuse-with-appointment branch could in theory be
+undefined for a synthetically-constructed caller (never in real
+production, where `leadId` always refers to a row the transaction holds a
+lock on, but a defensive gap all the same) — guarded with
+`leadRow && leadRow.status === ...` rather than an unguarded dereference,
+matching `createAppointmentForLead`'s own already-guarded
+(`if (!lead) throw ...`) pattern.
+
 ## Open, known-limitation items
 
 - **Google Contacts automatic sync** — the original `routes/publicCapture.js`

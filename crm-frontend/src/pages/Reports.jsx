@@ -17,6 +17,7 @@ import { isActiveSalesLead } from "@/lib/activeLeadFilter";
 const STATUS_COLORS = {
   "New": "#3b82f6",
   "Appointment scheduled": "#10b981",
+  "Canceled – Waiting for Reschedule": "#f97316",
   "Answered, no appointment set": "#6b7280",
   "No answer": "#94a3b8",
   "Proposal Sent": "#f97316",

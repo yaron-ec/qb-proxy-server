@@ -14,6 +14,7 @@ const COLUMNS = [
   { id: "No answer",                    label: "No Answer",                    color: "#94a3b8", bg: "#f8fafc", activeDropBg: "#e2e8f0", headerBg: "#e2e8f0", headerText: "#475569" },
   { id: "Answered, no appointment set", label: "Answered",                     color: "#d97706", bg: "#fffbeb", activeDropBg: "#fde68a", headerBg: "#fef3c7", headerText: "#92400e" },
   { id: "Appointment scheduled",        label: "Appt Scheduled",               color: "#2563eb", bg: "#eff6ff", activeDropBg: "#bfdbfe", headerBg: "#dbeafe", headerText: "#1e40af" },
+  { id: "Canceled – Waiting for Reschedule", label: "Canceled — Reschedule",   color: "#ea580c", bg: "#fff7ed", activeDropBg: "#fed7aa", headerBg: "#ffedd5", headerText: "#9a3412" },
   { id: "No show",                      label: "No Show",                      color: "#f97316", bg: "#fff7ed", activeDropBg: "#fed7aa", headerBg: "#ffedd5", headerText: "#9a3412" },
   { id: "Proposal Sent",                label: "Proposal Sent",                color: "#7c3aed", bg: "#f5f3ff", activeDropBg: "#ddd6fe", headerBg: "#ede9fe", headerText: "#5b21b6" },
   { id: "Sold",                         label: "Sold ✓",                       color: "#16a34a", bg: "#f0fdf4", activeDropBg: "#bbf7d0", headerBg: "#dcfce7", headerText: "#14532d" },

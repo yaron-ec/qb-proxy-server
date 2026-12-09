@@ -22,6 +22,7 @@
 export const STATUS_STYLES = {
   "New":                          "bg-blue-50 text-blue-700 border border-blue-200",
   "Appointment scheduled":        "bg-emerald-100 text-emerald-800 border border-emerald-300",
+  "Canceled – Waiting for Reschedule": "bg-orange-100 text-orange-800 border border-orange-300",
   "Answered, no appointment set": "bg-amber-50 text-amber-700 border border-amber-200",
   "No answer":                    "bg-slate-100 text-slate-600 border border-slate-200",
   "Proposal Sent":                "bg-violet-50 text-violet-700 border border-violet-200",

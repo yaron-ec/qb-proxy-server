@@ -390,7 +390,7 @@ export default function Dashboard() {
             />
           </div>
           {[
-            { value: filterStatus, setter: setFilterStatus, options: ["New","Appointment scheduled","Answered, no appointment set","No answer","Proposal Sent","No show","DNQ","Sold","Lost"], placeholder: "All Statuses" },
+            { value: filterStatus, setter: setFilterStatus, options: ["New","Appointment scheduled","Canceled – Waiting for Reschedule","Answered, no appointment set","No answer","Proposal Sent","No show","DNQ","Sold","Lost"], placeholder: "All Statuses" },
             { value: filterSource, setter: setFilterSource, options: ["Google Search","Google Maps / reviews","Referral","Instagram / Facebook","YouTube","Repeat customer","Other"], placeholder: "All Sources" },
             { value: filterBudget, setter: setFilterBudget, options: ["Under $25,000","$25,000–$75,000","$75,000–$150,000","$150,000–$300,000","$300,000+"], placeholder: "All Budgets" },
           ].map(({ value, setter, options, placeholder }, i) => (
