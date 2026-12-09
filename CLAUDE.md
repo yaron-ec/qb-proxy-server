@@ -7149,6 +7149,67 @@ unit suite (2032 pass, 0 fail, 1 pre-existing unrelated todo) and frontend
 vitest suite (617 pass) re-run clean with every change in this section
 applied; `npm run build:exit` confirmed clean.
 
+## Estimate-followup runtime flags: shared config source, closing a cross-service drift bug (December 2026)
+
+**Production report**: the CRM's "Automatic reply detection is not yet
+enabled" banner (admin automation-status panel) was showing for every lead
+while live Railway logs from `artistic-determination` (the reminder-
+worker, which actually runs the send loop and the Gmail poll) showed
+`"replyMonitoringHealthy":true,"replyMonitoringReason":"ok"` on every tick
+— the real engine was running correctly.
+
+**Root cause**: `ESTIMATE_FOLLOWUP_DRY_RUN`, `ESTIMATE_FOLLOWUP_REPLY_DETECTION_ENABLED`,
+and `ESTIMATE_FOLLOWUP_REPLY_NOTIFICATIONS_ENABLED` were each read
+independently via `process.env` on BOTH Railway services —
+`artistic-determination` (which needs them to actually gate sending/
+polling) and `qb-proxy-server` (which only ever reads them to serve the
+CRM's own status endpoints). `artistic-determination` had all three
+configured; `qb-proxy-server` had none of them set, so its own copy
+silently defaulted — correctly for `dryRun` (defaults `true`, safe) but
+incorrectly for `replyDetectionEnabled` (defaults `false`), making the
+display wrong even though nothing was functionally broken.
+
+**Fix**: `lib/estimateFollowupRuntimeConfig.js` is now the ONE shared
+source of truth for all three flags, backed by a single `app_settings`
+row (`estimate_followup_runtime_flags` — same key-value table
+`lib/estimateFollowupActivationCutoff.js` already uses for a sibling piece
+of this subsystem's config), seeded once via
+`db/migrations/2026-93-estimate-followup-runtime-config-seed.sql` with the
+values confirmed via live production log evidence on 2026-12-09 (dryRun:
+true, replyDetectionEnabled: true, replyNotificationsEnabled: true —
+inferred from the var's presence, not independently reply-tested at seed
+time). Both services connect to the same Postgres instance, so once this
+code is deployed to both, they read the identical row — this is a
+structural fix, not a one-time value sync: no per-service env var can ever
+cause this specific drift again. `lib/estimateFollowupEngine.js#isDryRunEffective`,
+`lib/estimateFollowupReplyDetection.js#replyDetectionEnabled/replyNotificationsEnabled`,
+and `lib/estimateFollowupReplyNotify.js#replyNotificationsEnabled` all now
+read through this module first, falling back to the original env var
+(with its original default) whenever the DB row — or a specific field
+within it — is absent or a DB read fails, so an install that hasn't run
+migration 2026-93 yet, or hits a transient DB error, keeps byte-for-byte
+its prior behavior. The admin automation-status response
+(`GET /estimate-followups/admin/automation-status`) now also reports
+`configSource` (`'app_settings'` | `'env_fallback'`) so an operator can
+always tell which source is governing. The per-service Railway env vars
+become inert once this ships — safe to leave in place or remove, never
+read again by either flag.
+
+No actual sending/activation behavior changed by this fix — it only makes
+qb-proxy-server's own status reporting match the real, already-running
+worker state; the worker's own send-gating logic (`isReplyMonitoringHealthy`,
+`processEstimateFollowups`'s dry-run check) reads the exact same shared
+source now, so its real behavior is also unchanged (same confirmed-safe
+values, just from one place instead of two).
+
+Regression coverage: `test/estimateFollowupRuntimeConfig.test.js` (new,
+DB-stubbed — env fallback, DB-row-wins-over-env, fail-open on a DB error,
+`setRuntimeFlags`'s merge-never-reset semantics, the `setBy`-required
+guard); `test/estimateFollowupReplyNotify.test.js` (updated for the
+now-async gate, env-fallback behavior re-confirmed). Full backend unit
+suite re-run clean; the seeded row read back correctly end-to-end against
+a real, freshly-migrated local Postgres instance.
+
 ## Open, known-limitation items
 
 - **Google Contacts automatic sync** — the original `routes/publicCapture.js`

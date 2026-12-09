@@ -48,6 +48,7 @@ const eligibility = require('../lib/estimateFollowupEligibility');
 const templates = require('../lib/estimateFollowupTemplates');
 const changeOrderTemplates = require('../lib/changeOrderFollowupTemplates');
 const replyDetection = require('../lib/estimateFollowupReplyDetection');
+const runtimeConfig = require('../lib/estimateFollowupRuntimeConfig');
 const activationCutoff = require('../lib/estimateFollowupActivationCutoff');
 const estimateSentDetection = require('../lib/estimateSentDetection');
 
@@ -535,17 +536,24 @@ router.put('/estimate-followups/admin/activation-cutoff', requireAuth, requireRo
 router.get('/estimate-followups/admin/automation-status', requireAuth, requireRole('admin', 'manager'), async (req, res) => {
   try {
     const replyMonitoring = await replyDetection.getReplyMonitoringStatus();
-    // The one place an admin can self-verify the live ESTIMATE_FOLLOWUP_DRY_RUN
-    // value without Railway access — reads the SAME env var the real send
-    // loop (processEstimateFollowups) checks, via the SAME exported helper,
-    // so this can never silently drift from what actually governs sending.
+    // The one place an admin can self-verify the live sending/reply-detection
+    // config without Railway access. Reads the SAME shared, DB-backed source
+    // of truth (lib/estimateFollowupRuntimeConfig.js) the real send loop
+    // (processEstimateFollowups) and the real Gmail poll
+    // (lib/estimateFollowupReplyDetection.js) both read — so this can never
+    // silently drift from what actually governs sending, the way two
+    // independent per-service env vars once could (December 2026 fix).
     // dryRun: true is the safe default; dryRun: false means real customer
     // emails CAN send for any step whose other eligibility checks pass.
     const liveSendAllowlist = engine.getLiveSendAllowlist();
+    const runtimeFlags = await runtimeConfig.getRuntimeFlags();
     res.json({
       replyMonitoring: serializeReplyMonitoring(replyMonitoring),
       sendingConfig: {
-        dryRun: engine.isDryRunDefault(),
+        dryRun: runtimeFlags.dryRun,
+        replyDetectionEnabled: runtimeFlags.replyDetectionEnabled,
+        replyNotificationsEnabled: runtimeFlags.replyNotificationsEnabled,
+        configSource: runtimeFlags.source,
         liveSendAllowlistActive: liveSendAllowlist !== null,
         liveSendAllowlistSize: liveSendAllowlist ? liveSendAllowlist.size : 0,
       },
