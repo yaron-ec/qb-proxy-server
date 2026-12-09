@@ -8,6 +8,7 @@ import { apiCall } from './client';
 
 export const listCampaigns = () => apiCall('/api/v1/email-campaigns', { method: 'GET' });
 export const getFilterOptions = () => apiCall('/api/v1/email-campaigns/filter-options', { method: 'GET' });
+export const getGoogleContactsStatus = () => apiCall('/api/v1/email-campaigns/google-contacts-status', { method: 'GET' });
 export const getCampaign = (id) => apiCall(`/api/v1/email-campaigns/${id}`, { method: 'GET' });
 export const createCampaign = (body) => apiCall('/api/v1/email-campaigns', { method: 'POST', body });
 export const updateCampaign = (id, body) => apiCall(`/api/v1/email-campaigns/${id}`, { method: 'PUT', body });

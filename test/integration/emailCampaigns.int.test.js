@@ -50,6 +50,12 @@ function stubModule(relPath, exportsObj) {
 }
 
 let db, engine, recipientsLib, server, base, ownerA;
+// Mutable per-test hook for the Google Contacts recipient source — stubbed
+// ONCE in test.before() (before routes/emailCampaigns.js is required, so
+// every already-mounted route closes over this same stub), then each test
+// reassigns this function directly rather than re-stubbing/re-requiring
+// modules the running server has already captured by reference.
+let googleContactsHandler = async () => ({ contacts: [], truncated: false });
 let companySettingsRestore = null;
 let companySettingsIdToCleanUp = null;
 const RUN = `ec${Date.now().toString(36)}`;
@@ -85,8 +91,17 @@ test.before(async () => {
     },
     defaultSender: () => 'yaron@ecconstructiongroup.com',
   });
+  // Stubbed once, indirected through the mutable `googleContactsHandler`
+  // above — this is the ONE place the real Google People API call would
+  // happen, so every test in this file (not just the Google-specific
+  // ones) never makes a real network call, regardless of what `source`
+  // a given campaign's recipient_filter uses.
+  stubModule('lib/googleContactsBulkFetch', {
+    listAllContacts: async (sub) => googleContactsHandler(sub),
+  });
   delete require.cache[require.resolve(path.join(ROOT, 'lib/emailCampaignEngine'))];
   delete require.cache[require.resolve(path.join(ROOT, 'lib/emailCampaignRecipients'))];
+  delete require.cache[require.resolve(path.join(ROOT, 'lib/emailCampaignGoogleContacts'))];
   engine = require(path.join(ROOT, 'lib/emailCampaignEngine'));
   recipientsLib = require(path.join(ROOT, 'lib/emailCampaignRecipients'));
 
@@ -184,8 +199,13 @@ test('recipient build: dedups by normalized email (keeping the most recently upd
   const byLeadId = Object.fromEntries(recipients.map((r) => [r.lead_id, r]));
 
   assert.strictEqual(byLeadId[newer].status, 'queued', 'the most-recently-updated duplicate wins and is queued');
-  assert.strictEqual(byLeadId[older].status, 'skipped');
-  assert.strictEqual(byLeadId[older].skip_reason, 'duplicate_email');
+  // The older duplicate is no longer a separate persisted row at all —
+  // email is now the table's unique key (lead_id is nullable, to allow a
+  // Google-Contacts-sourced recipient with no lead at all), so only ONE
+  // row can ever exist per email per campaign. The eliminated duplicate
+  // is instead reflected in the build summary's duplicateCount (asserted
+  // via recipient-counts below).
+  assert.strictEqual(byLeadId[older], undefined);
   assert.strictEqual(byLeadId[bounced].status, 'skipped');
   assert.strictEqual(byLeadId[bounced].skip_reason, 'hard_bounce');
   assert.strictEqual(byLeadId[invalid].status, 'skipped');
@@ -199,7 +219,10 @@ test('recipient build: dedups by normalized email (keeping the most recently upd
   const countsRes = await fetch(`${base}/api/v1/email-campaigns/${campaign.id}/recipient-counts`, { headers: { Authorization: `Bearer ${yaronToken()}` } });
   const { counts } = await countsRes.json();
   assert.ok(counts.will_send >= 1);
-  assert.ok(counts.skipped >= 3);
+  assert.ok(counts.skipped >= 2); // bounced + invalid (the duplicate is no longer a persisted skipped row)
+  assert.ok(counts.duplicate_count >= 1, 'the eliminated older-Alice duplicate is reflected in the build summary');
+  assert.ok(counts.crm_count >= 4); // this campaign's own 4 CRM candidates among the shared fixture's Sold leads
+  assert.strictEqual(counts.google_count, 0); // source defaults to 'both', but no Google mailbox is configured in this test env
 });
 
 // ── 3. Full send lifecycle: confirm(send_now) -> atomic send -> activity log -> completion ──
@@ -488,7 +511,113 @@ test('the public unsubscribe link suppresses the email, marks the recipient unsu
   assert.strictEqual(badRes.status, 400);
 
   // A brand-new campaign targeting the same email now skips it as unsubscribed.
-  const candidates = await recipientsLib.resolveCandidates({ mode: 'individual', emails: [email] });
+  const { results: candidates } = await recipientsLib.resolveCandidates({ mode: 'individual', emails: [email] });
   assert.strictEqual(candidates[0].status, 'skipped');
   assert.strictEqual(candidates[0].skipReason, 'unsubscribed');
+});
+
+// ── 8. Google Contacts recipient source (December 2026) — real HTTP + real
+// DB, only the low-level Google People API call (googleContactsBulkFetch)
+// is faked. Proves: the 3-option source filter, CRM/Google cross-source
+// dedup with CRM winning, the build-summary counts surfaced via
+// recipient-counts, a nullable lead_id row for a Google-only contact, and
+// the google-contacts-status endpoint reporting per-mailbox reachability.
+//
+// getConfiguredMailboxes() always normalizes (lowercases) an owner's email
+// before using it as the Google "sub" to impersonate — ownerA's real DB
+// email ("...ownerA@example.com") has a capital A, so every assertion
+// below must compare against its lowercased form.
+const OWNER_A_MAILBOX = `${RUN}.ownerA@example.com`.toLowerCase();
+
+test('recipient build (source: google): draws only from Google Contacts, persists a nullable-lead_id row, and reports it in the build summary', { skip }, async () => {
+  googleContactsHandler = async (sub) => {
+    if (sub === OWNER_A_MAILBOX) {
+      return { contacts: [{ email: `gcontact.${RUN}@example.com`, name: 'Gina', resourceName: 'people/g1' }], truncated: false };
+    }
+    return { contacts: [], truncated: false };
+  };
+  try {
+    const createRes = await fetch(`${base}/api/v1/email-campaigns`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${yaronToken()}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: `Google-only test ${RUN}`, subject: 'Subj', bodyHtml: '<p>x</p>', bodyText: 'x', recipientFilter: { mode: 'filter', scope: 'all_leads', source: 'google' } }),
+    });
+    const { campaign } = await createRes.json();
+
+    const row = (await db.query(`SELECT * FROM email_campaign_recipients WHERE campaign_id = $1`, [campaign.id])).rows[0];
+    assert.ok(row, 'a Google-only contact must still be persisted as a recipient row');
+    assert.strictEqual(row.email, `gcontact.${RUN}@example.com`);
+    assert.strictEqual(row.lead_id, null, 'a Google-only contact has no CRM lead to reference');
+    assert.strictEqual(row.source, 'google');
+    assert.strictEqual(row.google_resource_name, 'people/g1');
+    assert.strictEqual(row.google_source_mailbox, OWNER_A_MAILBOX);
+
+    const countsRes = await fetch(`${base}/api/v1/email-campaigns/${campaign.id}/recipient-counts`, { headers: { Authorization: `Bearer ${yaronToken()}` } });
+    const { counts } = await countsRes.json();
+    assert.strictEqual(counts.crm_count, 0);
+    assert.strictEqual(counts.google_count, 1);
+    assert.strictEqual(counts.will_send, 1);
+  } finally { googleContactsHandler = async () => ({ contacts: [], truncated: false }); }
+});
+
+test('recipient build (source: both): a CRM lead and a Google contact sharing one email are combined into a single CRM-sourced row, counted as a duplicate', { skip }, async () => {
+  const sharedEmail = `shared.${RUN}@example.com`;
+  const leadId = await makeLead({ status: 'Sold', email: sharedEmail, firstName: 'SharedPerson' });
+
+  googleContactsHandler = async (sub) => {
+    if (sub === OWNER_A_MAILBOX) {
+      return { contacts: [
+        { email: sharedEmail, name: 'Shared (Google copy)', resourceName: 'people/s1' },
+        { email: `onlygoogle.${RUN}@example.com`, name: 'OnlyGoogle', resourceName: 'people/s2' },
+      ], truncated: false };
+    }
+    return { contacts: [], truncated: false };
+  };
+  try {
+    const createRes = await fetch(`${base}/api/v1/email-campaigns`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${yaronToken()}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: `Both-source test ${RUN}`, subject: 'Subj', bodyHtml: '<p>x</p>', bodyText: 'x', recipientFilter: { mode: 'filter', scope: 'sold_customers', source: 'both' } }),
+    });
+    const { campaign } = await createRes.json();
+
+    const sharedRow = (await db.query(`SELECT * FROM email_campaign_recipients WHERE campaign_id = $1 AND lower(email) = lower($2)`, [campaign.id, sharedEmail])).rows[0];
+    assert.ok(sharedRow);
+    assert.strictEqual(sharedRow.source, 'crm', 'the CRM lead wins the overlap, not the Google copy');
+    assert.strictEqual(sharedRow.lead_id, leadId);
+
+    const onlyGoogleRow = (await db.query(`SELECT * FROM email_campaign_recipients WHERE campaign_id = $1 AND lower(email) = lower($2)`, [campaign.id, `onlygoogle.${RUN}@example.com`])).rows[0];
+    assert.ok(onlyGoogleRow);
+    assert.strictEqual(onlyGoogleRow.source, 'google');
+
+    const countsRes = await fetch(`${base}/api/v1/email-campaigns/${campaign.id}/recipient-counts`, { headers: { Authorization: `Bearer ${yaronToken()}` } });
+    const { counts } = await countsRes.json();
+    assert.ok(counts.duplicate_count >= 1, 'the Google copy of the shared email is counted as an eliminated duplicate');
+    assert.strictEqual(counts.google_count, 2); // both google-side raw contacts, before the overlap was resolved
+  } finally { googleContactsHandler = async () => ({ contacts: [], truncated: false }); }
+});
+
+test('GET /email-campaigns/google-contacts-status reports each configured mailbox individually, admin-only', { skip }, async () => {
+  googleContactsHandler = async (sub) => {
+    if (sub === OWNER_A_MAILBOX) return { contacts: [{ email: 'x@example.com' }, { email: 'y@example.com' }], truncated: false };
+    const e = new Error('contacts_scope_not_configured');
+    e.code = 'CONTACTS_SCOPE_NOT_CONFIGURED';
+    throw e;
+  };
+
+  try {
+    const deniedRes = await fetch(`${base}/api/v1/email-campaigns/google-contacts-status`, { headers: { Authorization: `Bearer ${otherAdminToken()}` } });
+    assert.strictEqual(deniedRes.status, 403);
+
+    const res = await fetch(`${base}/api/v1/email-campaigns/google-contacts-status`, { headers: { Authorization: `Bearer ${yaronToken()}` } });
+    assert.strictEqual(res.status, 200);
+    const status = await res.json();
+    assert.strictEqual(status.configured, true);
+    const ownerAStatus = status.mailboxes.find((m) => m.email === OWNER_A_MAILBOX);
+    assert.strictEqual(ownerAStatus.ok, true);
+    assert.strictEqual(ownerAStatus.contactCount, 2);
+    const yaronStatus = status.mailboxes.find((m) => m.email === 'yaron@ecconstructiongroup.com');
+    assert.strictEqual(yaronStatus.ok, false);
+    assert.strictEqual(yaronStatus.reason, 'contacts_scope_not_configured');
+  } finally { googleContactsHandler = async () => ({ contacts: [], truncated: false }); }
 });

@@ -33,6 +33,7 @@ const setRecipientExclusion = vi.fn();
 const sendTestEmails = vi.fn();
 const confirmCampaign = vi.fn();
 const cancelCampaign = vi.fn();
+const getGoogleContactsStatus = vi.fn();
 vi.mock('@/api/railway/emailCampaigns', () => ({
   getCampaign: (...a) => getCampaign(...a),
   getFilterOptions: (...a) => getFilterOptions(...a),
@@ -44,14 +45,15 @@ vi.mock('@/api/railway/emailCampaigns', () => ({
   sendTestEmails: (...a) => sendTestEmails(...a),
   confirmCampaign: (...a) => confirmCampaign(...a),
   cancelCampaign: (...a) => cancelCampaign(...a),
+  getGoogleContactsStatus: (...a) => getGoogleContactsStatus(...a),
 }));
 
 function draftCampaign(overrides = {}) {
   return {
     id: 'c1', name: 'Holiday Greeting', status: 'draft', subject: 'Happy Holidays {{first_name}}',
     body_html: '<p>Hi {{first_name}}</p>', body_text: 'Hi {{first_name}}', preheader: null,
-    recipient_filter: { mode: 'filter', scope: 'sold_customers' }, scheduled_at: null, approved_by: null,
-    counts: { will_send: 5, manually_excluded: 0, skipped: 1, sent: 0, failed: 0, unsubscribed: 0 },
+    recipient_filter: { mode: 'filter', scope: 'sold_customers', source: 'both' }, scheduled_at: null, approved_by: null,
+    counts: { will_send: 5, manually_excluded: 0, skipped: 1, sent: 0, failed: 0, unsubscribed: 0, crm_count: 4, google_count: 2, duplicate_count: 1, excluded_count: 1, final_count: 5 },
     ...overrides,
   };
 }
@@ -65,13 +67,17 @@ beforeEach(() => {
   mockParams = { id: 'c1' };
   mockNavigate.mockReset();
   toastFn.mockReset();
-  [getCampaign, getFilterOptions, updateCampaign, previewCampaign, listRecipients, getRecipientCounts, setRecipientExclusion, sendTestEmails, confirmCampaign, cancelCampaign]
+  [getCampaign, getFilterOptions, updateCampaign, previewCampaign, listRecipients, getRecipientCounts, setRecipientExclusion, sendTestEmails, confirmCampaign, cancelCampaign, getGoogleContactsStatus]
     .forEach((fn) => fn.mockReset());
   getCampaign.mockResolvedValue({ campaign: draftCampaign() });
   getFilterOptions.mockResolvedValue({ projectTypes: [], owners: [], statuses: [], regions: [{ value: 'northern_california', label: 'Northern California' }, { value: 'southern_california', label: 'Southern California' }] });
   previewCampaign.mockResolvedValue({ preview: { subject: 'Happy Holidays Jane', html: '<html><body>Hi Jane</body></html>', text: 'Hi Jane' } });
   listRecipients.mockResolvedValue({ recipients: [] });
-  getRecipientCounts.mockResolvedValue({ will_send: 5, manually_excluded: 0, skipped: 1, sent: 0, failed: 0, unsubscribed: 0 });
+  // NOTE: the real endpoint wraps counts as { counts: {...} } (routes/emailCampaigns.js
+  // -> recipientsLib.getRecipientCounts) and the page reads countsRes.counts — a bare
+  // object here would silently render every tile as 0, defeating any count assertion.
+  getRecipientCounts.mockResolvedValue({ counts: { will_send: 5, manually_excluded: 0, skipped: 1, sent: 0, failed: 0, unsubscribed: 0, crm_count: 4, google_count: 2, duplicate_count: 1, excluded_count: 1, final_count: 5 } });
+  getGoogleContactsStatus.mockResolvedValue({ configured: true, mailboxes: [] });
 });
 
 describe('EmailCampaignDetail — access gating and loading', () => {
@@ -168,6 +174,74 @@ describe('EmailCampaignDetail — Recipients tab', () => {
     await waitFor(() => expect(screen.getByText('alice@example.com')).toBeInTheDocument());
     expect(screen.queryByText('Exclude')).not.toBeInTheDocument();
     expect(screen.queryByText('Apply & Build Recipient List')).not.toBeInTheDocument();
+  });
+
+  it('shows the CRM/Google/Duplicate/Excluded/Final breakdown before the existing operational counts', async () => {
+    renderPage();
+    await waitFor(() => expect(screen.getByText('Holiday Greeting')).toBeInTheDocument());
+    fireEvent.click(screen.getByText('Recipients'));
+    await waitFor(() => expect(screen.getByText('CRM contacts')).toBeInTheDocument());
+    expect(screen.getByText('Google contacts')).toBeInTheDocument();
+    expect(screen.getByText('Duplicates')).toBeInTheDocument();
+    expect(screen.getByText('Final recipients')).toBeInTheDocument();
+  });
+
+  it('defaults to "All Contacts" (both sources) and offers CRM-only/Google-only options; selecting Google-only and rebuilding sends source:google', async () => {
+    updateCampaign.mockResolvedValue({ campaign: draftCampaign() });
+    renderPage();
+    await waitFor(() => expect(screen.getByText('Holiday Greeting')).toBeInTheDocument());
+    fireEvent.click(screen.getByText('Recipients'));
+    await waitFor(() => expect(screen.getByText(/All Contacts — CRM \+ Google Contacts/)).toBeInTheDocument());
+    expect(screen.getByText(/All Contacts — CRM \+ Google Contacts/).closest('label').querySelector('input')).toBeChecked();
+
+    fireEvent.click(screen.getByText('Google Contacts Only'));
+    fireEvent.click(screen.getByText('Apply & Build Recipient List'));
+    await waitFor(() => expect(updateCampaign).toHaveBeenCalledWith('c1', { recipientFilter: expect.objectContaining({ source: 'google' }) }));
+  });
+
+  it('the Google Contacts status panel is on-demand only (not fetched until "Check Google Accounts" is clicked) and reports per-mailbox reachability', async () => {
+    getGoogleContactsStatus.mockResolvedValue({
+      configured: true,
+      mailboxes: [
+        { email: 'rep@ecconstructiongroup.com', label: 'Rep One', ok: true, contactCount: 12 },
+        { email: 'other@ecconstructiongroup.com', label: 'Other Rep', ok: false, reason: 'contacts_scope_not_configured' },
+      ],
+    });
+    renderPage();
+    await waitFor(() => expect(screen.getByText('Holiday Greeting')).toBeInTheDocument());
+    fireEvent.click(screen.getByText('Recipients'));
+    await waitFor(() => expect(screen.getByText('Check Google Accounts')).toBeInTheDocument());
+    expect(getGoogleContactsStatus).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByText('Check Google Accounts'));
+    await waitFor(() => expect(screen.getByText('Rep One')).toBeInTheDocument());
+    expect(screen.getByText('12 contacts')).toBeInTheDocument();
+    expect(screen.getByText('Other Rep')).toBeInTheDocument();
+    expect(screen.getByText(/unreachable — contacts_scope_not_configured/)).toBeInTheDocument();
+  });
+
+  it('the status panel is hidden for CRM-only, since no Google mailbox is ever consulted in that mode', async () => {
+    renderPage();
+    await waitFor(() => expect(screen.getByText('Holiday Greeting')).toBeInTheDocument());
+    fireEvent.click(screen.getByText('Recipients'));
+    await waitFor(() => expect(screen.getByText('CRM Contacts Only')).toBeInTheDocument());
+    fireEvent.click(screen.getByText('CRM Contacts Only'));
+    expect(screen.queryByText('Check Google Accounts')).not.toBeInTheDocument();
+  });
+
+  it('shows each recipient\'s source (CRM vs Google)', async () => {
+    listRecipients.mockResolvedValue({
+      recipients: [
+        { id: 'r1', email: 'alice@example.com', status: 'queued', excluded_manually: false, skip_reason: null, source: 'crm' },
+        { id: 'r2', email: 'gina@example.com', status: 'queued', excluded_manually: false, skip_reason: null, source: 'google', google_source_mailbox: 'rep@ecconstructiongroup.com' },
+      ],
+    });
+    renderPage();
+    await waitFor(() => expect(screen.getByText('Holiday Greeting')).toBeInTheDocument());
+    fireEvent.click(screen.getByText('Recipients'));
+    await waitFor(() => expect(screen.getByText('alice@example.com')).toBeInTheDocument());
+    expect(screen.getByText('CRM')).toBeInTheDocument();
+    expect(screen.getByText('Google')).toBeInTheDocument();
   });
 });
 

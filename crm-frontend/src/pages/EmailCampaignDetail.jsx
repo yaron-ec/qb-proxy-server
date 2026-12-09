@@ -132,9 +132,57 @@ function ContentTab({ campaign, onSaved, editable }) {
   );
 }
 
+const SOURCE_OPTIONS = [
+  { value: "both", label: "All Contacts — CRM + Google Contacts (default)" },
+  { value: "crm", label: "CRM Contacts Only" },
+  { value: "google", label: "Google Contacts Only" },
+];
+
+function GoogleContactsStatusPanel() {
+  const [status, setStatus] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState(null);
+
+  const check = async () => {
+    setLoading(true); setError(null);
+    try {
+      const res = await campaignsApi.getGoogleContactsStatus();
+      setStatus(res);
+    } catch (e) {
+      setError(e?.data?.message || e.message);
+    } finally { setLoading(false); }
+  };
+
+  return (
+    <div className="border border-slate-200 rounded-lg p-3 bg-slate-50">
+      <div className="flex items-center justify-between">
+        <div className="text-xs font-semibold text-slate-600">Which Google accounts does this draw from?</div>
+        <Button variant="outline" onClick={check} disabled={loading}>{loading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : "Check Google Accounts"}</Button>
+      </div>
+      <HelperText>Reads every active rep's own Google Contacts (via this CRM's existing Google integration) plus the configured fallback mailbox — never assumes one account covers everything.</HelperText>
+      {error && <div className="text-xs text-red-600 mt-2">{error}</div>}
+      {status && !status.configured && (
+        <div className="text-xs text-slate-500 mt-2">No active owner or fallback mailbox is configured — Google Contacts has nothing to read from yet.</div>
+      )}
+      {status && status.configured && (
+        <ul className="mt-2 space-y-1 text-xs">
+          {status.mailboxes.map((m) => (
+            <li key={m.email} className="flex items-center justify-between">
+              <span className="text-slate-700">{m.label || m.email}</span>
+              {m.ok
+                ? <span className="text-emerald-700 font-semibold">{m.contactCount} contact{m.contactCount === 1 ? "" : "s"}{m.truncated ? " (truncated)" : ""}</span>
+                : <span className="text-red-600 font-semibold">unreachable — {m.reason}</span>}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 function RecipientsTab({ campaign, filterOptions, editable, onChanged }) {
   const { toast } = useToast();
-  const [filter, setFilter] = useState(campaign.recipient_filter || { mode: "filter", scope: "sold_customers", regions: [], projectTypes: [], ownerIds: [] });
+  const [filter, setFilter] = useState(campaign.recipient_filter || { mode: "filter", scope: "sold_customers", source: "both", regions: [], projectTypes: [], ownerIds: [] });
   const [individualEmails, setIndividualEmails] = useState((campaign.recipient_filter?.emails || []).join("\n"));
   const [counts, setCounts] = useState(campaign.counts || {});
   const [recipients, setRecipients] = useState([]);
@@ -200,6 +248,20 @@ function RecipientsTab({ campaign, filterOptions, editable, onChanged }) {
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="md:col-span-2">
+                <label className="text-xs font-semibold text-slate-500">Recipient source</label>
+                <div className="mt-1 space-y-1">
+                  {SOURCE_OPTIONS.map((opt) => (
+                    <label key={opt.value} className="flex items-center gap-1.5 text-sm">
+                      <input type="radio" disabled={!editable} checked={(filter.source || "both") === opt.value}
+                        onChange={() => setFilter((f) => ({ ...f, source: opt.value }))} />
+                      {opt.label}
+                    </label>
+                  ))}
+                </div>
+                <HelperText>Google Contacts are combined with CRM leads and deduplicated by email — a shared email keeps the CRM record (richer, real lead data).</HelperText>
+                {(filter.source || "both") !== "crm" && <div className="mt-2"><GoogleContactsStatusPanel /></div>}
+              </div>
               <div>
                 <label className="text-xs font-semibold text-slate-500">Scope</label>
                 <select disabled={!editable} value={filter.scope} onChange={(e) => setFilter((f) => ({ ...f, scope: e.target.value }))}
@@ -207,7 +269,10 @@ function RecipientsTab({ campaign, filterOptions, editable, onChanged }) {
                   <option value="sold_customers">Existing &amp; former customers (Sold leads)</option>
                   <option value="all_leads">All leads (any status)</option>
                 </select>
-                <HelperText>This CRM has no separate "customer" record from a Sold lead — both options the business asked for resolve to the same list.</HelperText>
+                <HelperText>
+                  This CRM has no separate "customer" record from a Sold lead — both options the business asked for resolve to the same list.
+                  {(filter.source || "both") !== "crm" && " Scope, region, project type, and owner filters apply to CRM leads only — Google Contacts have no such fields and are never filtered out by them."}
+                </HelperText>
               </div>
               <div>
                 <label className="text-xs font-semibold text-slate-500">Region</label>
@@ -250,8 +315,14 @@ function RecipientsTab({ campaign, filterOptions, editable, onChanged }) {
       <Card>
         <CardContent className="p-4">
           <SectionTitle>Recipient summary</SectionTitle>
-          <div className="grid grid-cols-3 md:grid-cols-6 gap-3 mt-2 text-center">
-            {[["Will send", counts.will_send], ["Excluded", counts.manually_excluded], ["Skipped", counts.skipped], ["Sent", counts.sent], ["Failed", counts.failed], ["Unsubscribed", counts.unsubscribed]].map(([label, val]) => (
+          <HelperText>Before sending: review the exact breakdown below, then the full list in the table.</HelperText>
+          <div className="grid grid-cols-3 md:grid-cols-5 gap-3 mt-2 text-center">
+            {[["CRM contacts", counts.crm_count], ["Google contacts", counts.google_count], ["Duplicates", counts.duplicate_count], ["Excluded", counts.excluded_count], ["Final recipients", counts.final_count]].map(([label, val]) => (
+              <div key={label} className="bg-amber-50 border border-amber-100 rounded-lg py-2"><div className="text-lg font-bold text-amber-800">{val ?? 0}</div><div className="text-[10px] text-slate-600">{label}</div></div>
+            ))}
+          </div>
+          <div className="grid grid-cols-3 md:grid-cols-6 gap-3 mt-3 text-center">
+            {[["Will send", counts.will_send], ["Manually excluded", counts.manually_excluded], ["Skipped", counts.skipped], ["Sent", counts.sent], ["Failed", counts.failed], ["Unsubscribed", counts.unsubscribed]].map(([label, val]) => (
               <div key={label} className="bg-slate-50 rounded-lg py-2"><div className="text-lg font-bold text-slate-800">{val ?? 0}</div><div className="text-[10px] text-slate-500">{label}</div></div>
             ))}
           </div>
@@ -267,13 +338,14 @@ function RecipientsTab({ campaign, filterOptions, editable, onChanged }) {
               <table className="w-full text-sm">
                 <thead className="sticky top-0 bg-white">
                   <tr className="border-b border-slate-100 text-left text-xs font-semibold text-slate-400 uppercase">
-                    <th className="px-4 py-2">Email</th><th className="px-4 py-2">Status</th><th className="px-4 py-2">Reason</th><th className="px-4 py-2"></th>
+                    <th className="px-4 py-2">Email</th><th className="px-4 py-2">Source</th><th className="px-4 py-2">Status</th><th className="px-4 py-2">Reason</th><th className="px-4 py-2"></th>
                   </tr>
                 </thead>
                 <tbody>
                   {recipients.map((r) => (
                     <tr key={r.id} className="border-b border-slate-50">
                       <td className="px-4 py-2 text-slate-700">{r.email}</td>
+                      <td className="px-4 py-2 text-slate-500 text-xs" title={r.google_source_mailbox || ""}>{r.source === "google" ? "Google" : "CRM"}</td>
                       <td className="px-4 py-2 text-slate-600">{r.excluded_manually ? "excluded" : r.status}</td>
                       <td className="px-4 py-2 text-slate-400 text-xs">{r.skip_reason || r.last_error || ""}</td>
                       <td className="px-4 py-2">
