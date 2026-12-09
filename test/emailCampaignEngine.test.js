@@ -70,7 +70,7 @@ const TEMPLATES_STUB = {
   renderCampaignEmail: async ({ subject, bodyHtml, bodyText }) => ({ subject, html: bodyHtml, text: bodyText }),
   esc: (s) => String(s),
 };
-const EMAIL_SERVICE_STUB = { send: async () => ({ gmailMessageId: 'msg-1' }) };
+const EMAIL_SERVICE_STUB = { send: async () => ({ gmailMessageId: 'msg-1' }), defaultSender: () => 'yaron@ecconstructiongroup.com' };
 const DAILY_TRACKER_STUB = { recordSend: async () => {}, checkDailyCapacity: async () => ({ allowed: true, sentToday: 0, cap: 1500, remaining: 1500 }) };
 
 function stubAllDeps({ dbQuery, recipientsOverrides, templatesOverrides, emailServiceOverrides, notificationRecipientsOverrides } = {}) {
@@ -391,6 +391,9 @@ test('sendTestEmails: sends to both Michelle and Yaron, reports a per-recipient 
     assert.strictEqual(sendCalls.length, 2);
     assert.ok(sendCalls[0].subject.startsWith('[TEST] '));
     assert.strictEqual(recipientRowsTouched, false, 'a test send must never write to email_campaign_recipients');
+    for (const call of sendCalls) {
+      assert.strictEqual(call.replyTo, 'yaron@ecconstructiongroup.com', 'customers must be able to reply — Reply-To is the real, monitored inbox, never a no-reply address');
+    }
   } finally { restore(); }
 });
 

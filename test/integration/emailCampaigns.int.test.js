@@ -83,6 +83,7 @@ test.before(async () => {
       sentEmails.push(msg);
       return { ok: true, gmailMessageId: `m${sentEmails.length}` };
     },
+    defaultSender: () => 'yaron@ecconstructiongroup.com',
   });
   delete require.cache[require.resolve(path.join(ROOT, 'lib/emailCampaignEngine'))];
   delete require.cache[require.resolve(path.join(ROOT, 'lib/emailCampaignRecipients'))];
@@ -240,6 +241,7 @@ test('confirm(send_now) sends to every queued recipient, logs an activity row, c
   assert.ok(sentEmail.htmlBody.includes('Hi Sendy'));
   assert.ok(sentEmail.htmlBody.includes('123 Main St'), 'the compliance footer with the real business address must be present');
   assert.ok(sentEmail.htmlBody.includes('Unsubscribe'));
+  assert.strictEqual(sentEmail.replyTo, 'yaron@ecconstructiongroup.com', 'customers must be able to reply directly — Reply-To is the real, monitored inbox, never a no-reply address');
 
   const activityRow = await db.query(`SELECT * FROM activities WHERE lead_id = $1 AND type = 'email' ORDER BY created_at DESC LIMIT 1`, [leadId]);
   assert.strictEqual(activityRow.rows.length, 1);
@@ -279,7 +281,10 @@ test('confirm(send_now) marks a recipient failed (never retried within the same 
   const restoreSend = (() => {
     const p = require.resolve(path.join(ROOT, 'lib/emailService'));
     const prev = require.cache[p];
-    require.cache[p] = { id: p, filename: p, loaded: true, exports: { send: async () => { throw new Error('simulated terminal send failure'); } } };
+    require.cache[p] = {
+      id: p, filename: p, loaded: true,
+      exports: { send: async () => { throw new Error('simulated terminal send failure'); }, defaultSender: () => 'yaron@ecconstructiongroup.com' },
+    };
     delete require.cache[require.resolve(path.join(ROOT, 'lib/emailCampaignEngine'))];
     return () => { require.cache[p] = prev; delete require.cache[require.resolve(path.join(ROOT, 'lib/emailCampaignEngine'))]; };
   })();
