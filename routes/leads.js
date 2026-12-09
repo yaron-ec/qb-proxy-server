@@ -251,16 +251,29 @@ async function fetchActiveAppointment(leadId) {
 // a customer-facing Google Calendar screenshot. Never written anywhere,
 // never auto-applied — promotion (if warranted) is always the explicit,
 // human-confirmed POST /:id/promote-follow-up-to-appointment action.
+// PRODUCTION FIX (December 2026 "Murray Davis" incident): this used to also
+// compare a Phone Call-type follow-up against the active appointment — but
+// only a Meeting follow-up ever drives (or is driven by) the real
+// `appointments` row (lib/booking/followUpAppointmentSync.js's own
+// `wantsMeeting` gate; "A Phone Call is never an appointment" is a
+// permanent rule elsewhere in this codebase). A Phone Call/Text/Email/Other
+// follow-up living alongside an active Meeting appointment is, BY DESIGN,
+// two intentionally independent events — e.g. a Meeting that already took
+// place plus a separate follow-up phone call booked afterward — never a
+// divergence needing review. Comparing it anyway produced a false-positive
+// warning on every such lead. Only a Meeting follow-up can ever be "the
+// same event" as a real appointment, so only a Meeting follow-up is
+// compared here now.
 function followUpAppointmentMismatch(row, appt) {
   if (!appt) return null;
   const fuDated = !!row.follow_up_date;
-  const fuScheduled = fuDated && ['Meeting', 'Phone Call'].includes(row.follow_up_type);
+  const fuScheduled = fuDated && row.follow_up_type === 'Meeting';
   if (!fuScheduled) return null;
   const fuDate = String(row.follow_up_date).slice(0, 10);
   const fuTime = row.follow_up_time ? String(row.follow_up_time).slice(0, 5) : null;
   const sameDate = fuDate === appt.date;
   const sameTime = fuTime === appt.time;
-  const sameKind = row.follow_up_type === appt.kind;
+  const sameKind = appt.kind === 'Meeting';
   if (sameDate && sameTime && sameKind) return null; // identical — a MIRROR, not a divergence needing a warning
   return {
     reason: !sameDate ? 'different_date' : !sameTime ? 'different_time' : 'kind_only',

@@ -51,6 +51,42 @@ describe('EstimateFollowUpPanel', () => {
     await waitFor(() => expect(screen.getByText(/Automatic reply detection is not yet enabled/)).toBeInTheDocument());
   });
 
+  it('a canceled_obsolete post-appointment sync row is labeled distinctly, never shown as plain "pending" and never shown a Next check line (Saleem Sheriff fix)', async () => {
+    getState.mockResolvedValue({
+      state: 'not_eligible', eligibilityReasons: ['no_pending_estimate'],
+      replyMonitoring: HEALTHY_MONITORING,
+      postAppointmentSyncs: [{
+        id: 'sync-1', status: 'canceled_obsolete', stoppedReason: 'appointment_rescheduled',
+        attemptNumber: 1, nextAttemptAt: null, lastAttemptAt: '2026-12-06T21:30:00Z',
+        lastResult: 'error',
+        appointment: { id: 'appt-old', startAt: '2026-12-06T21:30:00Z', endAt: '2026-12-06T22:30:00Z', status: 'rescheduled', typeName: 'General Meeting' },
+        estimate: null,
+      }],
+    });
+    render(<EstimateFollowUpPanel lead={lead()} currentUser={admin()} />);
+    await waitFor(() => expect(screen.getByText(/Canceled — obsolete appointment job/)).toBeInTheDocument());
+    expect(screen.getByText(/This appointment was rescheduled/)).toBeInTheDocument();
+    expect(screen.queryByText(/Next check:/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/^pending$/)).not.toBeInTheDocument();
+  });
+
+  it('a pending post-appointment sync row with a recent error is labeled "Temporary failure", distinct from a never-failed pending row', async () => {
+    getState.mockResolvedValue({
+      state: 'not_eligible', eligibilityReasons: ['no_pending_estimate'],
+      replyMonitoring: HEALTHY_MONITORING,
+      postAppointmentSyncs: [{
+        id: 'sync-2', status: 'pending', stoppedReason: null,
+        attemptNumber: 1, nextAttemptAt: '2026-12-09T22:30:00Z', lastAttemptAt: '2026-12-08T21:30:00Z',
+        lastResult: 'error',
+        appointment: { id: 'appt-active', startAt: '2026-12-13T21:30:00Z', endAt: '2026-12-13T22:30:00Z', status: 'scheduled', typeName: 'General Meeting' },
+        estimate: null,
+      }],
+    });
+    render(<EstimateFollowUpPanel lead={lead()} currentUser={admin()} />);
+    await waitFor(() => expect(screen.getByText(/Temporary failure — will retry/)).toBeInTheDocument());
+    expect(screen.getByText(/Next check:/)).toBeInTheDocument();
+  });
+
   it('reply monitoring enabled but degraded: surfaces the not-healthy warning with its status', async () => {
     getState.mockResolvedValue({
       state: 'not_eligible', eligibilityReasons: ['no_pending_estimate'],

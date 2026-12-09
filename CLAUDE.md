@@ -7041,6 +7041,114 @@ Schedule. Full existing backend unit suite and frontend vitest suite
 re-run clean with every change in this section applied; `npm run
 build:exit` confirmed clean after every `.jsx` edit.
 
+## Appointment/Follow-Up sync fixes — "Murray Davis" false mismatch + "Saleem Sheriff" stale reverse sync + obsolete post-appointment QB sync job (December 2026)
+
+Three related production reports on the Follow-Up <-> Appointment sync
+subsystem (`routes/leads.js`#followUpAppointmentMismatch,
+`lib/booking/followUpAppointmentSync.js`, `lib/postAppointmentEstimateSync.js`),
+investigated and fixed together.
+
+- **"Murray Davis" — false "doesn't match" warning for two intentionally
+  independent events.** `followUpAppointmentMismatch` compared ANY dated
+  Meeting-or-Phone-Call follow-up against the active appointment — but only
+  a Meeting follow-up can ever be "the same event" as a real appointment
+  (`lib/booking/followUpAppointmentSync.js`'s own `wantsMeeting` gate; "A
+  Phone Call is never an appointment" is a permanent rule elsewhere in this
+  document). A Phone Call follow-up booked independently of an already-
+  completed or still-active Meeting appointment is, by design, a SEPARATE
+  event — comparing it anyway produced a false positive on every such lead.
+  **Fixed**: the comparison now only ever runs for `follow_up_type ===
+  'Meeting'`. A legacy, pre-rule Phone-Call-*kind* appointment row (an old,
+  unbuffered `appointments` row — never a new one, per that same permanent
+  rule) is the one case a Meeting follow-up can still legitimately diverge
+  in kind from its appointment, and is still correctly flagged.
+- **"Saleem Sheriff" — rescheduling an appointment through the Appointment
+  editor left the Follow-Up silently stale.**
+  `lib/booking/followUpAppointmentSync.js` only ever synced Follow-Up ->
+  Appointment (editing the Follow-Up could move the real appointment);
+  nothing synced the other direction, so rescheduling via the Appointment
+  editor (or the generic `/bookings` reschedule route) left a Follow-Up
+  that WAS tracking that exact appointment pointing at the old date/time
+  forever, triggering the newly-corrected mismatch warning for a genuine
+  staleness this time. **Fixed**: `lib/booking/bookingService.js`
+  #rescheduleAppointment now reads the lead's current Meeting follow-up
+  (locked, in the same transaction) and, ONLY when its date/time is an
+  EXACT match of the OLD appointment's current date/time (i.e. it was
+  genuinely tracking the specific appointment being moved — never a
+  coincidental match, never a different type, never a completed/historical
+  follow-up silently reopened), moves it to the new date/time and logs an
+  activity note. An unrelated follow-up (Murray Davis's shape, or any
+  Meeting follow-up on a date that never matched this appointment) is
+  never touched — the comparison can only match the one follow-up that
+  actually represented this exact appointment.
+  **Existing-data backfill**: `scripts/auditFollowUpAppointmentDrift.js`
+  (report-first, `--apply --confirm-host=<host>`) finds every lead whose
+  Meeting follow-up currently mismatches its active appointment, walks that
+  appointment's immutable reschedule lineage
+  (`appointment_events`'s own `rescheduled_from` chain — a rescheduled row
+  is flipped to `status='rescheduled'` and kept, never deleted) to find
+  objective, non-guessed evidence the follow-up was tracking an ancestor of
+  the current appointment before it moved (`CONFIRMED_STALE`, safely
+  repaired) versus no such evidence (`AMBIGUOUS`, left untouched for manual
+  review — never guessed, per explicit instruction). Not yet run against
+  production from this environment (no production database access here).
+- **Obsolete post-appointment QuickBooks sync jobs.** Saleem's lead also
+  showed "QuickBooks check failed — will retry / Next check: ..." computed
+  from an appointment that had already been superseded by a later
+  reschedule. Root cause: `post_appointment_estimate_syncs` rows (the
+  "Automatic Post-Appointment QuickBooks Estimate Sync" feature) are keyed
+  1:1 to a specific `appointment_id`; a reschedule creates a BRAND NEW
+  appointment row (a different id — the old one flips to
+  `status='rescheduled'`, never deleted) with its own fresh sync row once
+  IT becomes eligible, but nothing ever re-examined the OLD row once its
+  appointment left the eligible-status set (`'scheduled'|'confirmed'|
+  'completed'`), so it kept retrying a dead schedule forever. **Fixed**:
+  `lib/postAppointmentEstimateSync.js#reconcileObsoleteRows` (migration
+  `2026-92`, new terminal status `'canceled_obsolete'`, distinct from
+  `completed`/`stopped`/`expired` since the row was never resolved on its
+  own merits — it was invalidated by an external event) runs on EVERY
+  worker tick, marking any `pending`/`processing` row whose appointment is
+  no longer `scheduled`/`confirmed`/`completed` as `canceled_obsolete` with
+  `stopped_reason` set to `appointment_rescheduled` or
+  `appointment_cancelled`. A `completed` appointment
+  (`lib/booking/bookingService.js#supersedeAppointment` — an old
+  appointment superseded by a newly booked one for the same lead) is
+  deliberately NEVER marked obsolete — it genuinely happened, so its own
+  sync row stays eligible exactly as before. Running on every tick also
+  means this is the complete, automatic backfill for every row that went
+  stale BEFORE this fix shipped — no separate one-off script needed.
+  **CRM UI** (`crm-frontend/src/components/EstimateFollowUpPanel.jsx`) now
+  clearly distinguishes the full required taxonomy — Pending / Successful
+  synchronization / No estimate found (yet) / Temporary failure (a
+  `pending` row with a recent error) / Permanent failure (`expired` — the
+  7-day search window exhausted) / Canceled-or-obsolete-appointment-job —
+  instead of a bare, ambiguous status string, with a friendly explanation
+  for why an obsolete row stopped.
+
+Regression coverage: `test/followUpAppointmentMismatch.test.js` (rewritten
+for the Meeting-only gate, including the Murray Davis shape and the legacy
+Phone-Call-kind-appointment carve-out);
+`test/meetingFollowUpNotAppointment.test.js` (ALLOWED-list carve-outs added
+for `routes/leads.js` and `lib/booking/bookingService.js`, with an explicit
+rationale distinguishing this read/propagate-only use from the bug class
+the structural guard exists to catch);
+`test/integration/followUpAppointmentReverseSync.int.test.js` (new, 3
+tests, real Postgres — the Saleem Sheriff reverse-sync fix, the Murray
+Davis independent-events proof, and the never-reopen-a-completed-follow-up
+guard); `test/integration/auditFollowUpAppointmentDrift.int.test.js` (new,
+2 tests, real Postgres — the CONFIRMED_STALE lineage-walk repair and the
+AMBIGUOUS never-touched case, both driven through the actual CLI);
+`test/postAppointmentEstimateSync.test.js` (+2 —
+`reconcileObsoleteRows`'s query shape and its wiring into the worker tick's
+summary); `test/integration/postAppointmentEstimateSync.int.test.js` (+3,
+real Postgres — reschedule, cancellation, and the superseded/never-
+obsoleted carve-out); `crm-frontend/src/components/
+EstimateFollowUpPanel.test.jsx` (+2 — the canceled_obsolete rendering and
+the temporary-failure-vs-plain-pending distinction). Full existing backend
+unit suite (2032 pass, 0 fail, 1 pre-existing unrelated todo) and frontend
+vitest suite (617 pass) re-run clean with every change in this section
+applied; `npm run build:exit` confirmed clean.
+
 ## Open, known-limitation items
 
 - **Google Contacts automatic sync** — the original `routes/publicCapture.js`
