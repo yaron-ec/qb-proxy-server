@@ -15,8 +15,9 @@ import { render, screen, waitFor } from '@testing-library/react';
 import HandoffEstimatesPanel from './HandoffEstimatesPanel';
 
 const listEstimates = vi.fn();
+const getPdfUrl = vi.fn();
 vi.mock('@/api/railway', () => ({
-  handoffEstimates: { list: (...args) => listEstimates(...args) },
+  handoffEstimates: { list: (...args) => listEstimates(...args), getPdfUrl: (...args) => getPdfUrl(...args) },
 }));
 
 const syncQBEstimatesForLead = vi.fn();
@@ -36,6 +37,7 @@ beforeEach(() => {
   syncQBEstimatesForLead.mockReset().mockResolvedValue({ success: true });
   diagnoseLeadEstimates.mockReset();
   fetchEstimatePdf.mockReset();
+  getPdfUrl.mockReset();
   sessionStorage.clear();
 });
 
@@ -73,5 +75,74 @@ describe('HandoffEstimatesPanel — no direct Handoff API dependency in the norm
     render(<HandoffEstimatesPanel lead={lead} onLeadUpdate={vi.fn()} />);
     await waitFor(() => expect(screen.getByText('Kitchen Remodel Estimate')).toBeInTheDocument());
     expect(screen.getByText('EST-100')).toBeInTheDocument();
+  });
+});
+
+describe('HandoffEstimatesPanel — PDF view/download/retry (December 2026 "stuck Saving PDF..." fix)', () => {
+  const readyEstimate = {
+    id: 'est-ready', qb_estimate_id: 'QB1', qb_estimate_number: 'EST-100',
+    sync_source: 'QuickBooks', match_status: 'matched', estimate_amount: 5000,
+    estimate_date: '2026-10-01', document_title: 'Kitchen Remodel Estimate',
+    pdf_status: 'ready', pdf_url: '/api/v1/handoff-estimates/est-ready/pdf',
+  };
+  const pendingEstimate = {
+    ...readyEstimate, id: 'est-pending', pdf_status: 'pending', pdf_url: null,
+  };
+  const failedEstimate = {
+    ...readyEstimate, id: 'est-failed', pdf_status: 'failed', pdf_url: null,
+  };
+
+  it('a ready estimate renders real View PDF / Download buttons, never the old bare QuickBooks-app link', async () => {
+    listEstimates.mockResolvedValue({ items: [readyEstimate] });
+    render(<HandoffEstimatesPanel lead={lead} onLeadUpdate={vi.fn()} />);
+    await waitFor(() => expect(screen.getByText('View PDF')).toBeInTheDocument());
+    expect(screen.getByText('Download')).toBeInTheDocument();
+  });
+
+  it('clicking View PDF fetches a fresh signed URL through the authenticated API and opens it — never a bare unauthenticated link', async () => {
+    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => {});
+    getPdfUrl.mockResolvedValue({ url: 'https://signed.example.com/estimate.pdf?sig=abc' });
+    listEstimates.mockResolvedValue({ items: [readyEstimate] });
+    render(<HandoffEstimatesPanel lead={lead} onLeadUpdate={vi.fn()} />);
+    const viewBtn = await screen.findByText('View PDF');
+    viewBtn.closest('button').click();
+    await waitFor(() => expect(getPdfUrl).toHaveBeenCalledWith('est-ready', 'inline'));
+    await waitFor(() => expect(openSpy).toHaveBeenCalledWith('https://signed.example.com/estimate.pdf?sig=abc', '_blank', 'noopener,noreferrer'));
+    openSpy.mockRestore();
+  });
+
+  it('clicking Download requests the attachment disposition', async () => {
+    vi.spyOn(window, 'open').mockImplementation(() => {});
+    getPdfUrl.mockResolvedValue({ url: 'https://signed.example.com/estimate.pdf?sig=abc' });
+    listEstimates.mockResolvedValue({ items: [readyEstimate] });
+    render(<HandoffEstimatesPanel lead={lead} onLeadUpdate={vi.fn()} />);
+    const downloadBtn = await screen.findByText('Download');
+    downloadBtn.closest('button').click();
+    await waitFor(() => expect(getPdfUrl).toHaveBeenCalledWith('est-ready', 'attachment'));
+  });
+
+  it('a view/download failure shows a clear error, never an indefinite loading state', async () => {
+    getPdfUrl.mockRejectedValue(new Error('pdf_not_ready'));
+    listEstimates.mockResolvedValue({ items: [readyEstimate] });
+    render(<HandoffEstimatesPanel lead={lead} onLeadUpdate={vi.fn()} />);
+    const viewBtn = await screen.findByText('View PDF');
+    viewBtn.closest('button').click();
+    await waitFor(() => expect(screen.getByText(/pdf_not_ready/)).toBeInTheDocument());
+  });
+
+  it('a pending estimate shows a clickable retry, never an indefinite spinner with no escape', async () => {
+    listEstimates.mockResolvedValue({ items: [pendingEstimate] });
+    render(<HandoffEstimatesPanel lead={lead} onLeadUpdate={vi.fn()} />);
+    const retryBtn = await screen.findByText(/Saving PDF… \(click to retry now\)/);
+    expect(retryBtn.closest('button')).not.toBeNull();
+  });
+
+  it('a failed estimate shows Retry PDF, and retrying calls fetchEstimatePdf again', async () => {
+    fetchEstimatePdf.mockResolvedValue({ ok: true, pdf_status: 'ready' });
+    listEstimates.mockResolvedValue({ items: [failedEstimate] });
+    render(<HandoffEstimatesPanel lead={lead} onLeadUpdate={vi.fn()} />);
+    const retryBtn = await screen.findByText('Retry PDF');
+    retryBtn.click();
+    await waitFor(() => expect(fetchEstimatePdf).toHaveBeenCalledWith('est-failed'));
   });
 });

@@ -119,6 +119,41 @@ router.get('/:id', async (req, res) => {
   }
 });
 
+// GET /:id/pdf?disposition=inline|attachment — the ONE CRM-authenticated
+// route that serves an estimate's PDF (December 2026 "stuck Saving
+// PDF..." fix). Returns a short-lived signed R2/S3 URL for the frontend
+// to open/download directly — never a redirect, so the frontend's own
+// authenticated apiCall() is what reaches this route (a bare <a href>
+// here would carry no Railway JWT and 401, the exact bug this replaces).
+// Never requires a Handoff or QuickBooks login — the signed URL itself
+// carries its own short-lived auth (10 minutes, lib/r2Client.js).
+router.get('/:id/pdf', async (req, res) => {
+  try {
+    const { rows } = await query('SELECT id, pdf_status, pdf_storage_key, qb_estimate_id FROM handoff_estimates WHERE id = $1', [req.params.id]);
+    const row = rows[0];
+    if (!row) return res.status(404).json({ error: 'not_found' });
+    if (row.pdf_status !== 'ready' || !row.pdf_storage_key) {
+      return res.status(409).json({
+        error: 'pdf_not_ready',
+        pdf_status: row.pdf_status || 'pending',
+        message: row.pdf_status === 'failed'
+          ? 'Saving this PDF failed — use Retry PDF to try again.'
+          : 'This PDF is still being saved — it will be available shortly.',
+      });
+    }
+    const disposition = req.query.disposition === 'attachment' ? 'attachment' : 'inline';
+    const r2Client = require('../lib/r2Client');
+    if (!r2Client.isConfigured()) {
+      return res.status(503).json({ error: 'storage_not_configured', message: 'Document storage is not configured for this installation.' });
+    }
+    const url = await r2Client.getSignedDownloadUrl(row.pdf_storage_key, disposition);
+    res.json({ url });
+  } catch (e) {
+    console.error('[handoff-estimates] pdf error:', e.message);
+    res.status(500).json({ error: 'unexpected_error' });
+  }
+});
+
 router.put('/:id', async (req, res) => {
   try {
     const updates = [];

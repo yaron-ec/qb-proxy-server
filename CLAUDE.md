@@ -7149,6 +7149,107 @@ unit suite (2032 pass, 0 fail, 1 pre-existing unrelated todo) and frontend
 vitest suite (617 pass) re-run clean with every change in this section
 applied; `npm run build:exit` confirmed clean.
 
+## Estimate PDF saving, viewing, downloading — the real pipeline, replacing two broken ones (December 2026, fixed)
+
+**Production report**: estimate cards continuously showed "Saving PDF…"
+without ever completing.
+
+**Root cause, confirmed by reading every live, mounted code path (not
+guessed)**: TWO separate, broken PDF-fetch implementations existed, and
+NEITHER of them was the one `lib/scopedSync.js` had correctly built
+(fetch → upload to R2/S3 → persist `pdf_status='ready'`) — that module was
+never `require()`'d or registered anywhere in `server.js`; it was, and
+remains, 100% dead code.
+
+1. **The automatic 15-minute cron** (`server.js#runQbEstimatePdfSync`)
+   fetched the PDF from QuickBooks but never actually stored it anywhere —
+   it set `pdf_url` to a bare "proxy link"
+   (`/estimates/:qbEstimateId/pdf`, backed by a real route at
+   `GET /estimates/:id/pdf`) that (a) required only `requireProxySecret`
+   with **no lead-ownership check at all** (any authenticated user could
+   fetch any estimate's PDF by id), (b) re-fetched the PDF from
+   QuickBooks on **every single view** (wasteful against Intuit's
+   documented monthly CorePlus quota — see this document's own extensive
+   QB rate-limit history), and (c) was rendered in the CRM as a bare
+   `<a href>` to that path, which never attaches the browser's Railway
+   JWT — so even once marked "ready," clicking it would most likely 401.
+2. **The manual "Save PDF"/"Retry PDF" button** (`POST /qb/fetch-estimate-pdf`,
+   the endpoint the frontend's `fetchEstimatePdf()` actually calls)
+   fetched the PDF and returned it as base64 in the HTTP response but
+   **never wrote `pdf_status`/`pdf_url` to the database at all**. Every
+   `handoff_estimates` row is seeded `pdf_status: 'pending'` at creation
+   time (`lib/qbSyncTrigger.js`, `server.js`'s own estimate-sync insert
+   paths) — and since nothing in either live code path ever flipped that
+   column away from `'pending'`, a card stayed on "Saving PDF…" forever
+   regardless of how many times a rep clicked the button. The frontend
+   also checked the wrong response field (`data?.ok`; the backend only
+   ever returned `success: true`), so even a successful QuickBooks fetch
+   would have shown "PDF fetch failed."
+
+**Fix**: `lib/estimatePdfSync.js` is now the ONE shared fetch-and-persist
+function, used by BOTH the automatic cron and the manual button — fetch
+from QuickBooks through the canonical, circuit-breaker-protected
+`qbTokens.qbApiRequest` path, upload to this installation's existing R2/S3
+document storage (`lib/r2Client.js`, the same module
+`routes/leadAttachments.js` already uses — confirmed via Railway that
+`R2_ACCOUNT_ID`/`R2_ACCESS_KEY_ID`/`R2_SECRET_ACCESS_KEY`/`R2_BUCKET_NAME`
+are already configured in production, so this needs no new operator
+setup), under a deterministic key (`estimates/<qbEstimateId>/estimate.pdf`
+— a later re-fetch overwrites the same object rather than accumulating
+one per view, correctly handling a revised estimate), and record a
+TERMINAL `pdf_status` (`'ready'` or `'failed'`) on every single branch —
+the one invariant "stuck Saving PDF…" existed to violate. The one
+exception is a circuit-breaker-open skip, which is never a real failure
+and leaves the row exactly as it was for the very next retry.
+
+A new, authenticated route — `GET /api/v1/handoff-estimates/:id/pdf`
+(`routes/handoffEstimates.js`, `requireAuth`) — is the ONLY way the PDF is
+ever served: it returns a fresh, short-lived (10-minute) signed R2/S3 URL
+(`?disposition=inline` for View, `=attachment` for Download), never a
+public link, never requiring a Handoff or QuickBooks login. The frontend
+(`HandoffEstimatesPanel.jsx`) now calls this through the authenticated
+`apiCall` client and opens the signed URL in a new tab — never a bare
+`<a href>` to an unauthenticated path. "Open in QuickBooks" remains a
+separate, clearly-labeled secondary action using `qb_app_url`, unchanged.
+A `'pending'` card now also offers an immediate, clickable retry (never
+just an indefinite spinner with no escape) rather than waiting up to 15
+minutes for the next cron tick; a failed fetch shows a clear error.
+Idempotent backfill for existing estimates needs no separate script —
+`runQbEstimatePdfSync` already re-scans every non-ready estimate (capped
+at 5 retry attempts) on every single 15-minute tick, so this fix
+auto-backfills every already-stuck estimate the moment it deploys.
+
+The old `/estimates/:id/pdf` proxy route and the base64-returning shape of
+`/qb/fetch-estimate-pdf` were replaced in place, not left as a second,
+parallel path — `pdf_url`/`document_url` now always point at the new
+authenticated route once an estimate's PDF is saved.
+
+**Not independently verified against a real live QuickBooks estimate from
+this environment** (no production database access, and this sandbox has
+no real QuickBooks/R2 credentials of its own to drive an actual end-to-end
+fetch) — the fix is verified end-to-end against a REAL, disposable,
+migrated local Postgres instance with the QuickBooks call and the R2
+upload call both faked at their exact call boundaries (proving the real
+SQL, the real signed-URL route, and the real status transitions), and the
+confirmed presence of R2 credentials in production. Confirming an actual
+previously-stuck estimate (e.g. Deena Novak's HNDF-EST-10434) now shows
+"ready" with a working View/Download in the live CRM is the remaining
+operator verification step once this deploys.
+
+Regression coverage: `test/estimatePdfSync.test.js` (6 — every outcome
+branch: success, circuit-open skip, QB fetch failure, storage not
+configured, missing QB estimate id, deterministic storage key);
+`test/integration/handoffEstimatePdf.int.test.js` (5, real Postgres — 404/
+409-pending/409-failed/200-signed-url for the new route, and a full
+fetch-and-store round trip proving the real DB row transitions pending →
+ready with the real deterministic key); `HandoffEstimatesPanel.test.jsx`
+(+6 — real View/Download buttons render for a ready estimate, View/
+Download call the authenticated API with the correct disposition and open
+the signed URL, a fetch failure shows a clear error, a pending estimate
+shows a clickable retry, a failed estimate's Retry PDF still works). Full
+backend suite (2047 pass) and full frontend suite (623 pass) re-run clean;
+`npm run build:exit` confirmed clean.
+
 ## SEVERE production incident: Email Campaigns' unscoped auth middleware silently blocked every other `/api/v1` webhook and cron self-call (December 2026, fixed)
 
 **Confirmed via live production logs, reproduced locally, and fixed.**
