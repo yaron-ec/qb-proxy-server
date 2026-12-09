@@ -1,0 +1,135 @@
+/* eslint-disable no-undef */
+'use strict';
+
+/**
+ * handoffEstimatePdf.int.test.js — real-Postgres, real-HTTP coverage for
+ * the December 2026 "stuck Saving PDF..." fix: GET /api/v1/handoff-estimates/:id/pdf
+ * (routes/handoffEstimates.js) and lib/estimatePdfSync.js together.
+ *
+ * Runs only when TEST_DATABASE_URL points at a disposable, migrated
+ * Postgres instance:
+ *   TEST_DATABASE_URL=postgres://postgres@localhost:5432/crm_int \
+ *     node --test test/integration/handoffEstimatePdf.int.test.js
+ */
+const test = require('node:test');
+const assert = require('node:assert');
+
+const DB_URL = process.env.TEST_DATABASE_URL;
+const skip = !DB_URL ? 'TEST_DATABASE_URL not set (needs a disposable, migrated Postgres)' : false;
+
+let db, server, base, token, rda, r2Client, estimatePdfSync;
+const ADMIN = { id: '00000000-0000-0000-0000-00000000a001', email: 'yaron@ecconstructiongroup.com', role: 'admin' };
+
+async function request(path, opts = {}) {
+  const res = await fetch(`${base}${path}`, {
+    method: opts.method || 'GET',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, ...(opts.headers || {}) },
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  });
+  let body = null;
+  try { body = await res.json(); } catch { /* no body */ }
+  return { status: res.status, body };
+}
+
+test.before(async () => {
+  if (skip) return;
+  const express = require('express');
+  db = require('../../db/client');
+  rda = require('../../lib/railwayDataAccess');
+  r2Client = require('../../lib/r2Client');
+  estimatePdfSync = require('../../lib/estimatePdfSync');
+  const { issueAccessToken } = require('../../lib/authService');
+  await db.query(`INSERT INTO company_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING`).catch(() => {});
+  token = issueAccessToken(ADMIN);
+  const app = express();
+  app.use(express.json());
+  app.use('/api/v1/handoff-estimates', require('../../routes/handoffEstimates'));
+  await new Promise(r => { server = app.listen(0, '127.0.0.1', r); });
+  base = `http://127.0.0.1:${server.address().port}`;
+});
+
+test.after(async () => {
+  if (skip) return;
+  await new Promise(r => server.close(r));
+});
+
+test('GET /:id/pdf — 404 for an estimate that does not exist', { skip }, async () => {
+  const { status, body } = await request('/api/v1/handoff-estimates/00000000-0000-0000-0000-000000000000/pdf');
+  assert.strictEqual(status, 404);
+  assert.strictEqual(body.error, 'not_found');
+});
+
+test('GET /:id/pdf — 409 pdf_not_ready for a genuinely pending estimate (never a silent empty success)', { skip }, async () => {
+  const { rows } = await db.query(
+    `INSERT INTO handoff_estimates (customer_name, qb_estimate_id, pdf_status)
+     VALUES ('Test Customer', 'qb-pending-1', 'pending') RETURNING id`);
+  const id = rows[0].id;
+  const { status, body } = await request(`/api/v1/handoff-estimates/${id}/pdf`);
+  assert.strictEqual(status, 409);
+  assert.strictEqual(body.error, 'pdf_not_ready');
+  assert.strictEqual(body.pdf_status, 'pending');
+});
+
+test('GET /:id/pdf — 409 with a failed-specific message for a genuinely failed estimate', { skip }, async () => {
+  const { rows } = await db.query(
+    `INSERT INTO handoff_estimates (customer_name, qb_estimate_id, pdf_status)
+     VALUES ('Test Customer', 'qb-failed-1', 'failed') RETURNING id`);
+  const id = rows[0].id;
+  const { status, body } = await request(`/api/v1/handoff-estimates/${id}/pdf`);
+  assert.strictEqual(status, 409);
+  assert.ok(/retry/i.test(body.message));
+});
+
+test('GET /:id/pdf — a ready estimate with a stored key returns a real signed URL (storage stubbed configured)', { skip }, async () => {
+  const { rows } = await db.query(
+    `INSERT INTO handoff_estimates (customer_name, qb_estimate_id, pdf_status, pdf_storage_key)
+     VALUES ('Test Customer', 'qb-ready-1', 'ready', 'estimates/qb-ready-1/estimate.pdf') RETURNING id`);
+  const id = rows[0].id;
+  const origIsConfigured = r2Client.isConfigured;
+  const origGetSigned = r2Client.getSignedDownloadUrl;
+  let calledWith = null;
+  r2Client.isConfigured = () => true;
+  r2Client.getSignedDownloadUrl = async (key, disposition) => { calledWith = { key, disposition }; return 'https://signed.example.com/x?sig=abc'; };
+  try {
+    const { status, body } = await request(`/api/v1/handoff-estimates/${id}/pdf?disposition=attachment`);
+    assert.strictEqual(status, 200);
+    assert.strictEqual(body.url, 'https://signed.example.com/x?sig=abc');
+    assert.deepStrictEqual(calledWith, { key: 'estimates/qb-ready-1/estimate.pdf', disposition: 'attachment' });
+  } finally {
+    r2Client.isConfigured = origIsConfigured;
+    r2Client.getSignedDownloadUrl = origGetSigned;
+  }
+});
+
+test('fetchAndStoreEstimatePdf end-to-end: real DB row transitions pending -> ready with a real stored key', { skip }, async () => {
+  const { rows } = await db.query(
+    `INSERT INTO handoff_estimates (customer_name, qb_estimate_id, pdf_status)
+     VALUES ('Test Customer', 'qb-e2e-1', 'pending') RETURNING *`);
+  const estimateRow = rows[0];
+  const origIsConfigured = r2Client.isConfigured;
+  const origUpload = r2Client.uploadBufferAtKey;
+  r2Client.isConfigured = () => true;
+  r2Client.uploadBufferAtKey = async () => {};
+  try {
+    const fakePdfBytes = Buffer.from('%PDF-1.4 fake estimate pdf');
+    const result = await estimatePdfSync.fetchAndStoreEstimatePdf({
+      estimateRow,
+      qbApiRequest: async () => ({
+        res: {
+          ok: true, status: 200,
+          arrayBuffer: async () => fakePdfBytes.buffer.slice(fakePdfBytes.byteOffset, fakePdfBytes.byteOffset + fakePdfBytes.byteLength),
+        },
+      }),
+      qbApiBase: 'https://fake-qb', qbEnvironment: 'sandbox',
+    });
+    assert.strictEqual(result.ok, true);
+    assert.strictEqual(result.pdf_status, 'ready');
+    const { rows: after } = await db.query('SELECT pdf_status, pdf_storage_key, pdf_url FROM handoff_estimates WHERE id = $1', [estimateRow.id]);
+    assert.strictEqual(after[0].pdf_status, 'ready');
+    assert.strictEqual(after[0].pdf_storage_key, 'estimates/qb-e2e-1/estimate.pdf');
+    assert.ok(after[0].pdf_url.includes('/handoff-estimates/'));
+  } finally {
+    r2Client.isConfigured = origIsConfigured;
+    r2Client.uploadBufferAtKey = origUpload;
+  }
+});

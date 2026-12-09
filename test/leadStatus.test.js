@@ -9,6 +9,8 @@ const {
   isTerminalLostStatus,
   isEnteringTerminalLostStatus,
   isEnteringClosedLost,
+  CANCELED_WAITING_RESCHEDULE_STATUS,
+  isEnteringCanceledWaitingReschedule,
 } = require('../lib/leadStatus');
 
 test('CLOSED_LOST_STATUS is the exact literal used throughout the CRM', () => {
@@ -76,4 +78,34 @@ test('isEnteringClosedLost (deprecated alias) is kept backward compatible: now c
   // same alias, so any caller still using the old name is automatically
   // fixed rather than silently continuing to miss the common case.
   assert.strictEqual(isEnteringClosedLost('New', 'Lost'), true);
+});
+
+test('CANCELED_WAITING_RESCHEDULE_STATUS is the exact literal, single-"l", distinct from the double-"l" terminal "Cancelled"', () => {
+  assert.strictEqual(CANCELED_WAITING_RESCHEDULE_STATUS, 'Canceled – Waiting for Reschedule');
+  assert.notStrictEqual(CANCELED_WAITING_RESCHEDULE_STATUS, 'Cancelled');
+});
+
+test('"Canceled – Waiting for Reschedule" is NEVER a terminal-lost status — it is an active lead', () => {
+  assert.strictEqual(TERMINAL_LOST_STATUSES.includes(CANCELED_WAITING_RESCHEDULE_STATUS), false);
+  assert.strictEqual(isTerminalLostStatus(CANCELED_WAITING_RESCHEDULE_STATUS), false);
+});
+
+test('isEnteringCanceledWaitingReschedule: true only on the actual edge into the exact status', () => {
+  assert.strictEqual(isEnteringCanceledWaitingReschedule('Appointment scheduled', CANCELED_WAITING_RESCHEDULE_STATUS), true);
+  assert.strictEqual(isEnteringCanceledWaitingReschedule('New', CANCELED_WAITING_RESCHEDULE_STATUS), true);
+  assert.strictEqual(isEnteringCanceledWaitingReschedule(null, CANCELED_WAITING_RESCHEDULE_STATUS), true);
+});
+
+test('isEnteringCanceledWaitingReschedule: false when already in the status (not a re-entry)', () => {
+  assert.strictEqual(isEnteringCanceledWaitingReschedule(CANCELED_WAITING_RESCHEDULE_STATUS, CANCELED_WAITING_RESCHEDULE_STATUS), false);
+});
+
+test('isEnteringCanceledWaitingReschedule: false when leaving the status (e.g. rebooking to Appointment scheduled)', () => {
+  assert.strictEqual(isEnteringCanceledWaitingReschedule(CANCELED_WAITING_RESCHEDULE_STATUS, 'Appointment scheduled'), false);
+  assert.strictEqual(isEnteringCanceledWaitingReschedule(CANCELED_WAITING_RESCHEDULE_STATUS, 'Lost'), false);
+});
+
+test('isEnteringCanceledWaitingReschedule: false for any unrelated status change, including entering the double-"l" "Cancelled"', () => {
+  assert.strictEqual(isEnteringCanceledWaitingReschedule('New', 'Cancelled'), false);
+  assert.strictEqual(isEnteringCanceledWaitingReschedule('New', 'Active'), false);
 });

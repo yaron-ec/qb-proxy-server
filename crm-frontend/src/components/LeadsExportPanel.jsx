@@ -108,6 +108,7 @@ export default function LeadsExportPanel({ onClose, currentFilters = {}, selecte
                 <option value="all">Any status</option>
                 <option value="New">New</option>
                 <option value="Appointment scheduled">Appointment scheduled</option>
+                <option value="Canceled – Waiting for Reschedule">Canceled – Waiting for Reschedule</option>
                 <option value="Sold">Sold</option>
                 <option value="Lost">Lost</option>
                 <option value="DNQ">DNQ</option>

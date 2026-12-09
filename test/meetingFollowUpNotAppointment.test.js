@@ -196,7 +196,25 @@ test('9. No backend runtime code selects on follow_up_type = Meeting (SQL or JS)
   // availability display shows, or a slot shown blocked could still be
   // double-booked (see test 12's carve-out below and
   // test/appointmentAvailabilityParity.test.js).
-  const ALLOWED = ['lib/booking/availabilityService.js', 'routes/routing.js', 'lib/booking/appointmentWriter.js'];
+  // routes/leads.js and lib/booking/bookingService.js are a FOURTH and
+  // FIFTH, narrower carve-out (December 2026 "Murray Davis"/"Saleem
+  // Sheriff" incidents): routes/leads.js#followUpAppointmentMismatch reads
+  // follow_up_type === 'Meeting' purely to decide whether a Meeting
+  // follow-up's date/time should be COMPARED against the active
+  // appointment for a read-only "doesn't match" warning; bookingService.js
+  // #rescheduleAppointment reads it to decide whether the follow-up was
+  // TRACKING the exact appointment being moved, so it can move the
+  // follow-up's date/time field along with it (the missing reverse sync).
+  // Neither ever blocks availability, creates a route stop, sends a
+  // reminder, or influences booking/write-conflict logic. This is the
+  // opposite direction of the bug this rule guards against: the earlier
+  // bugs read a Meeting follow-up AS an appointment; these read the
+  // follow-up ALONGSIDE the appointment to keep the two from drifting
+  // apart (or to warn when they already have).
+  const ALLOWED = [
+    'lib/booking/availabilityService.js', 'routes/routing.js', 'lib/booking/appointmentWriter.js',
+    'routes/leads.js', 'lib/booking/bookingService.js',
+  ];
   const offenders = [];
   for (const f of runtimeFiles()) {
     if (ALLOWED.includes(f)) continue;

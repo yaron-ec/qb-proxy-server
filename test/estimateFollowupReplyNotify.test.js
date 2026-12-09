@@ -27,15 +27,20 @@ function freshModule() {
   return require('../lib/estimateFollowupReplyNotify');
 }
 
-test('replyNotificationsEnabled reflects ESTIMATE_FOLLOWUP_REPLY_NOTIFICATIONS_ENABLED exactly', () => {
+test('replyNotificationsEnabled reflects ESTIMATE_FOLLOWUP_REPLY_NOTIFICATIONS_ENABLED exactly (env fallback — no app_settings row)', async () => {
+  // lib/estimateFollowupRuntimeConfig.js (December 2026) makes this function
+  // async and DB-backed, falling back to this exact env var whenever no
+  // app_settings row exists for 'estimate_followup_runtime_flags' — which
+  // is the case here (this test never seeds one), so the env-var behavior
+  // this test documents is unchanged.
   const prev = process.env.ESTIMATE_FOLLOWUP_REPLY_NOTIFICATIONS_ENABLED;
   try {
     delete process.env.ESTIMATE_FOLLOWUP_REPLY_NOTIFICATIONS_ENABLED;
-    assert.strictEqual(freshModule().replyNotificationsEnabled(), false);
+    assert.strictEqual(await freshModule().replyNotificationsEnabled(), false);
     process.env.ESTIMATE_FOLLOWUP_REPLY_NOTIFICATIONS_ENABLED = 'true';
-    assert.strictEqual(freshModule().replyNotificationsEnabled(), true);
+    assert.strictEqual(await freshModule().replyNotificationsEnabled(), true);
     process.env.ESTIMATE_FOLLOWUP_REPLY_NOTIFICATIONS_ENABLED = 'false';
-    assert.strictEqual(freshModule().replyNotificationsEnabled(), false);
+    assert.strictEqual(await freshModule().replyNotificationsEnabled(), false);
   } finally {
     if (prev === undefined) delete process.env.ESTIMATE_FOLLOWUP_REPLY_NOTIFICATIONS_ENABLED;
     else process.env.ESTIMATE_FOLLOWUP_REPLY_NOTIFICATIONS_ENABLED = prev;

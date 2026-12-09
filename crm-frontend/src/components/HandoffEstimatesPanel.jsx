@@ -60,6 +60,7 @@ export default function HandoffEstimatesPanel({ lead, onLeadUpdate }) {
   const [syncMsg, setSyncMsg] = useState(null);
   const [lastSyncedAt, setLastSyncedAt] = useState(null);
   const [pdfLoading, setPdfLoading] = useState({});
+  const [pdfViewError, setPdfViewError] = useState(null);
   const [newEstimateBanner, setNewEstimateBanner] = useState(null); // { count, names }
   const [diagnosing, setDiagnosing] = useState(false);
   const [diagData, setDiagData] = useState(null);
@@ -205,7 +206,7 @@ export default function HandoffEstimatesPanel({ lead, onLeadUpdate }) {
     try {
       const data = await fetchEstimatePdf(est.id);
       if (data?.ok) {
-        setSyncMsg({ type: 'success', text: 'PDF saved to Deal & Attachments' });
+        setSyncMsg({ type: 'success', text: 'PDF saved' });
         await load();
       } else {
         setSyncMsg({ type: 'error', text: data?.error || 'PDF fetch failed' });
@@ -214,6 +215,22 @@ export default function HandoffEstimatesPanel({ lead, onLeadUpdate }) {
       setSyncMsg({ type: 'error', text: normalizeIntegrationError(e) });
     } finally {
       setPdfLoading(prev => ({ ...prev, [est.id]: false }));
+    }
+  };
+
+  // Opens the already-saved PDF directly in the CRM — never requires a
+  // Handoff or QuickBooks login. Fetches a fresh, short-lived signed
+  // storage URL (via the authenticated apiCall, carrying the Railway JWT)
+  // and opens it in a new tab, where the browser's own native PDF viewer
+  // renders it. A bare <a href> here would never work: the stored
+  // document lives in private storage with no public URL of its own.
+  const handleViewOrDownloadPdf = async (est, disposition) => {
+    setPdfViewError(null);
+    try {
+      const { url } = await railwayHandoffEstimates.getPdfUrl(est.id, disposition);
+      window.open(url, '_blank', 'noopener,noreferrer');
+    } catch (e) {
+      setPdfViewError({ id: est.id, text: normalizeIntegrationError(e) });
     }
   };
 
@@ -452,11 +469,17 @@ export default function HandoffEstimatesPanel({ lead, onLeadUpdate }) {
 
                   {/* Action buttons — aligned consistently */}
                   <div className="flex items-center gap-1.5 flex-wrap">
-                    {hasPdf && est.qb_app_url && (
-                      <a href={est.qb_app_url} target="_blank" rel="noreferrer"
-                        className="flex items-center gap-1 px-2 py-1 text-[10px] font-bold rounded border border-emerald-200/60 bg-emerald-50/60 text-emerald-600 hover:bg-emerald-50 transition-colors">
-                        <Download className="w-2.5 h-2.5" /> View PDF
-                      </a>
+                    {hasPdf && (
+                      <>
+                        <button onClick={() => handleViewOrDownloadPdf(est, 'inline')}
+                          className="flex items-center gap-1 px-2 py-1 text-[10px] font-bold rounded border border-emerald-200/60 bg-emerald-50/60 text-emerald-600 hover:bg-emerald-50 transition-colors">
+                          <FileText className="w-2.5 h-2.5" /> View PDF
+                        </button>
+                        <button onClick={() => handleViewOrDownloadPdf(est, 'attachment')}
+                          className="flex items-center gap-1 px-2 py-1 text-[10px] font-bold rounded border border-emerald-200/60 bg-emerald-50/60 text-emerald-600 hover:bg-emerald-50 transition-colors">
+                          <Download className="w-2.5 h-2.5" /> Download
+                        </button>
+                      </>
                     )}
                     {!hasPdf && !pdfPending && est.qb_estimate_id && (
                       <button onClick={() => handleSavePdf(est)} disabled={isLoadingPdf}
@@ -471,7 +494,17 @@ export default function HandoffEstimatesPanel({ lead, onLeadUpdate }) {
                         <AlertTriangle className="w-2.5 h-2.5" /> Retry PDF
                       </button>
                     )}
-                    {(pdfPending || isLoadingPdf) && !hasPdf && (
+                    {/* A 'pending'/'syncing' estimate is picked up automatically
+                        by the next 15-minute QB sync tick — but a rep shouldn't
+                        have to wait that long, so this is also a real, clickable
+                        retry (never just a spinner with no way out). */}
+                    {pdfPending && !isLoadingPdf && !hasPdf && est.qb_estimate_id && (
+                      <button onClick={() => handleSavePdf(est)}
+                        className="flex items-center gap-1 px-2 py-1 text-[10px] font-bold rounded border border-blue-200 bg-blue-50 text-blue-600 hover:bg-blue-100 transition-colors">
+                        <Loader2 className="w-2.5 h-2.5 animate-spin" /> Saving PDF… (click to retry now)
+                      </button>
+                    )}
+                    {isLoadingPdf && (
                       <span className="flex items-center gap-1 px-2 py-1 text-[10px] font-bold rounded border border-blue-200 bg-blue-50 text-blue-600">
                         <Loader2 className="w-2.5 h-2.5 animate-spin" /> Saving PDF…
                       </span>
@@ -487,6 +520,9 @@ export default function HandoffEstimatesPanel({ lead, onLeadUpdate }) {
                         className="flex items-center gap-1 px-2 py-1 text-[10px] font-bold rounded border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 transition-colors ml-auto">
                         <ExternalLink className="w-2.5 h-2.5" /> Open in QB
                       </a>
+                    )}
+                    {pdfViewError?.id === est.id && (
+                      <p className="w-full text-[10px] text-red-600 mt-1">{pdfViewError.text}</p>
                     )}
                   </div>
 

@@ -42,7 +42,7 @@ function SettingsLoadWarning({ loadError }) {
 }
 
 const DEFAULT_STATUSES = [
-  "Appointment scheduled", "Answered, no appointment set", "No answer", "Proposal Sent", "No show", "DNQ", "Sold", "Lost"
+  "Appointment scheduled", "Canceled – Waiting for Reschedule", "Answered, no appointment set", "No answer", "Proposal Sent", "No show", "DNQ", "Sold", "Lost"
 ];
 const DEFAULT_PROJECT_TYPES = EC_PROJECT_TYPES;
 // PRODUCTIZATION: generic, universal lead-source categories — no named

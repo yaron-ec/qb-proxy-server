@@ -46,7 +46,7 @@ import RightSidebarAccordion from "../components/RightSidebarAccordion";
 import SubmissionHistory from "../components/SubmissionHistory";
 import ErrorBoundary from "../components/ErrorBoundary";
 
-const STATUSES = ["New", "Appointment scheduled", "Answered, no appointment set", "No answer", "Proposal Sent", "No show", "DNQ", "Sold", "Lost"];
+const STATUSES = ["New", "Appointment scheduled", "Canceled – Waiting for Reschedule", "Answered, no appointment set", "No answer", "Proposal Sent", "No show", "DNQ", "Sold", "Lost"];
 const DEFAULT_PROJECT_TYPES = EC_PROJECT_TYPES;
 // Same default list pages/Settings.jsx's Lead Sources tab (the admin config
 // surface for this value) already pre-populates — reused here, not invented,

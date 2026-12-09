@@ -11,6 +11,7 @@ const STATUSES = [
   { id: "No answer",                    label: "No Answer",            color: "#94a3b8", bg: "#f1f5f9", border: "#cbd5e1" },
   { id: "Answered, no appointment set", label: "Answered",             color: "#d97706", bg: "#fffbeb", border: "#fcd34d" },
   { id: "Appointment scheduled",        label: "Appt Scheduled",       color: "#2563eb", bg: "#eff6ff", border: "#93c5fd" },
+  { id: "Canceled – Waiting for Reschedule", label: "Canceled — Reschedule", color: "#ea580c", bg: "#fff7ed", border: "#fed7aa" },
   { id: "No show",                      label: "No Show",              color: "#f97316", bg: "#fff7ed", border: "#fdba74" },
   { id: "Proposal Sent",                label: "Proposal Sent",        color: "#7c3aed", bg: "#f5f3ff", border: "#c4b5fd" },
   { id: "Sold",                         label: "Sold ✓",               color: "#16a34a", bg: "#f0fdf4", border: "#86efac" },

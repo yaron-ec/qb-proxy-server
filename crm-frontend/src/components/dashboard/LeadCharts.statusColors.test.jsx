@@ -12,7 +12,7 @@ import path from 'path';
 
 const src = fs.readFileSync(path.join(__dirname, 'LeadCharts.jsx'), 'utf8');
 const REAL_STATUSES = [
-  "New", "Appointment scheduled", "Answered, no appointment set", "No answer",
+  "New", "Appointment scheduled", "Canceled – Waiting for Reschedule", "Answered, no appointment set", "No answer",
   "Proposal Sent", "No show", "DNQ", "Sold", "Lost",
 ];
 

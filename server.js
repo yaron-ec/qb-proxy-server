@@ -235,6 +235,7 @@ function requireProxySecret(req, res, next) {
 // persisted credential is the source of truth; storedTokens below is only the
 // last value this process saw (auth callback / disconnect bookkeeping).
 const qbTokens = require('./lib/qbTokenManager');
+const estimatePdfSync = require('./lib/estimatePdfSync');
 const { ReconnectRequiredError } = qbTokens;
 
 // Admin/manager-restricted variant of requireProxySecret (see
@@ -1357,17 +1358,35 @@ app.post('/qb/diagnose-lead-estimates', requireProxySecret, async (req, res) => 
   } catch (e) { return handleQBError(e, res); }
 });
 
+// Manual "Save PDF"/"Retry PDF" trigger from HandoffEstimatesPanel.jsx —
+// MUST use the exact same fetch-and-persist logic as the automatic
+// 15-minute cron (lib/estimatePdfSync.js), not a one-off base64-return-only
+// path. The previous version here fetched the PDF and returned it as
+// base64 in the response but never wrote pdf_status/pdf_url at all — so a
+// card seeded pdf_status='pending' at estimate-creation time stayed
+// 'pending' forever regardless of how many times this was called
+// (December 2026 "stuck Saving PDF..." root cause, confirmed in
+// production). `estimate_id` here is the handoff_estimates ROW id (the
+// frontend's est.id), never the raw QuickBooks estimate id.
 app.post('/qb/fetch-estimate-pdf', requireProxySecret, async (req, res) => {
   const { estimate_id } = req.body;
   if (!estimate_id) return res.status(400).json({ error: 'estimate_id required' });
   try {
-    const { res: pdfRes } = await qbTokens.qbApiRequest(QB_ENVIRONMENT,
-      (t) => `${QB_API_BASE}/${t.realm_id}/estimate/${estimate_id}/pdf?minorversion=65`,
-      { headers: { Accept: 'application/pdf' }, raw: true });
-    if (!pdfRes.ok) return res.status(pdfRes.status).json({ error: `PDF fetch failed: ${pdfRes.status}` });
-    const buffer = await pdfRes.arrayBuffer();
-    const base64 = Buffer.from(buffer).toString('base64');
-    res.json({ success: true, pdf_base64: base64, content_type: 'application/pdf' });
+    const estimateRow = await rda.get('HandoffEstimate', estimate_id);
+    if (!estimateRow) return res.status(404).json({ ok: false, error: 'estimate_not_found' });
+    const outcome = await estimatePdfSync.fetchAndStoreEstimatePdf({
+      estimateRow,
+      qbApiRequest: qbTokens.qbApiRequest,
+      qbApiBase: QB_API_BASE,
+      qbEnvironment: QB_ENVIRONMENT,
+    });
+    if (outcome.skipped) {
+      return res.status(503).json({ ok: false, error: 'QuickBooks is temporarily rate-limited — this will retry automatically shortly.', reason: outcome.reason });
+    }
+    if (!outcome.ok) {
+      return res.status(502).json({ ok: false, error: outcome.reason, pdf_status: outcome.pdf_status });
+    }
+    res.json({ success: true, ok: true, pdf_status: outcome.pdf_status, pdf_url: outcome.pdf_url });
   } catch (e) { return handleQBError(e, res); }
 });
 
@@ -2654,9 +2673,19 @@ async function runQbEstimateSyncJob(jobId, forceFull) {
   }
 }
 
-// Ported from base44/functions/fetchEstimatePdfs/entry.ts (batch path).
-// Fetches each pending estimate's PDF from QB, marks the record ready, and stores
-// the proxy PDF link. No Base44 function invoked — zero Base44 credits.
+// Fetches every non-ready estimate's PDF from QuickBooks and persists it to
+// this installation's R2/S3 document storage via lib/estimatePdfSync.js —
+// replacing the old "proxy link" design (December 2026 "stuck Saving
+// PDF..." investigation: that design never actually stored the PDF
+// anywhere, re-fetched from QuickBooks on every single view through an
+// unauthenticated-by-lead route, and is why a card could show
+// "Saving PDF…" forever once a tick stopped early for any reason). Runs
+// automatically on the same 15-minute QB Estimate Sync cron tick as
+// runQbEstimateSync, and can also be triggered on demand via
+// POST /sync/qb-estimate-pdfs — this is also the idempotent backfill for
+// existing estimates: it re-scans every non-ready row (capped at 5 retry
+// attempts) on every single tick, so nothing needs a separate one-off
+// migration script.
 async function runQbEstimatePdfSync() {
   if (!rda.isConfigured()) throw new Error('DATABASE_URL not configured on Railway');
 
@@ -2664,55 +2693,30 @@ async function runQbEstimatePdfSync() {
   const needsPdf = all.filter(e => e.qb_estimate_id && e.pdf_status !== 'ready' && (e.pdf_retry_count || 0) < 5);
   console.log(`[qb-pdf] ${needsPdf.length} estimates need PDF fetch`);
 
-  const results = { success: 0, failed: 0, stopped_early: false };
-  // Public base for the stored proxy PDF link. Set QB_PROXY_URL on the Railway
-  // service to its own public URL (same value as the Base44 secret) for resolvable links.
-  const proxyBaseUrl = process.env.QB_PROXY_URL || '';
-  // Same pacing/early-exit rationale as runQbEstimateSyncInner above — this
-  // loop also had zero pacing and ran on the identical 15-minute schedule.
+  const results = { success: 0, failed: 0, skipped: 0, stopped_early: false };
+  // Same pacing rationale as runQbEstimateSyncInner above — never hammer
+  // QuickBooks' API in a tight loop on the same 15-minute schedule.
   const PDF_SYNC_PACING_MS = 150;
 
   for (let idx = 0; idx < needsPdf.length; idx++) {
     const estimate = needsPdf[idx];
-    const id = estimate.id;
-    const qbId = estimate.qb_estimate_id;
     const qbNumber = estimate.qb_estimate_number;
-    try {
-      await rda.update('HandoffEstimate', id, { pdf_status: 'syncing' }).catch(() => {});
-      const { res: pdfRes } = await qbTokens.qbApiRequest(QB_ENVIRONMENT,
-        (t) => `${QB_API_BASE}/${t.realm_id}/estimate/${qbId}/pdf?minorversion=65`,
-        { headers: { Accept: 'application/pdf' }, raw: true });
-      if (!pdfRes.ok) {
-        if (pdfRes.status === 'circuit_open') {
-          // A synthetic, no-network skip from the shared breaker — never a
-          // real PDF-fetch failure, so never mark pdf_status 'failed' or
-          // burn a retry attempt against it. Stop the whole tick here.
-          console.warn(`[qb-pdf] circuit breaker OPEN — stopping PDF sync early at ${idx + 1}/${needsPdf.length}`);
-          results.stopped_early = true;
-          break;
-        }
-        const errText = await pdfRes.text().catch(() => '');
-        console.warn(`[qb-pdf] PDF fetch failed (${pdfRes.status}) for ${qbNumber}: ${errText.slice(0, 150)}`);
-        await rda.update('HandoffEstimate', id, { pdf_status: 'failed', pdf_retry_count: (estimate.pdf_retry_count || 0) + 1 });
-        results.failed++;
-        if (idx < needsPdf.length - 1) await sleep(PDF_SYNC_PACING_MS);
-        continue;
-      }
-      // Confirm a real PDF came back (consume bytes — UI uses the proxy link, not the bytes)
-      await pdfRes.arrayBuffer();
-      const pdfUrl = proxyBaseUrl ? `${proxyBaseUrl}/estimates/${qbId}/pdf` : `/estimates/${qbId}/pdf`;
-      await rda.update('HandoffEstimate', id, {
-        pdf_url: pdfUrl,
-        document_url: pdfUrl,
-        pdf_status: 'ready',
-        pdf_fetched_at: new Date().toISOString(),
-        qb_app_url: `https://qbo.intuit.com/app/estimate?txnId=${qbId}`,
-        pdf_retry_count: (estimate.pdf_retry_count || 0) + 1,
-      });
+    const outcome = await estimatePdfSync.fetchAndStoreEstimatePdf({
+      estimateRow: estimate,
+      qbApiRequest: qbTokens.qbApiRequest,
+      qbApiBase: QB_API_BASE,
+      qbEnvironment: QB_ENVIRONMENT,
+    });
+    if (outcome.skipped && outcome.reason === 'circuit_open') {
+      console.warn(`[qb-pdf] circuit breaker OPEN — stopping PDF sync early at ${idx + 1}/${needsPdf.length}`);
+      results.stopped_early = true;
+      results.skipped++;
+      break;
+    }
+    if (outcome.ok) {
       results.success++;
-    } catch (e) {
-      console.error(`[qb-pdf] Error on estimate ${qbNumber}:`, e.message);
-      await rda.update('HandoffEstimate', id, { pdf_status: 'failed', pdf_retry_count: (estimate.pdf_retry_count || 0) + 1 }).catch(() => {});
+    } else {
+      console.warn(`[qb-pdf] PDF fetch failed for ${qbNumber}: ${outcome.reason}`);
       results.failed++;
     }
     if (idx < needsPdf.length - 1) await sleep(PDF_SYNC_PACING_MS);

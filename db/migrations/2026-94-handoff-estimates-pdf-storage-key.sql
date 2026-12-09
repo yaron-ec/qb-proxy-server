@@ -1,0 +1,17 @@
+-- lib/estimatePdfSync.js (December 2026) replaces the old pdf_url shapes —
+-- a bare /estimates/:qbId/pdf "proxy link" (requireProxySecret-only, no
+-- lead-ownership check, re-fetched from QuickBooks live on every single
+-- view) and the manual /qb/fetch-estimate-pdf endpoint (fetched the PDF
+-- but never persisted it anywhere at all) — with real, private storage:
+-- the PDF is fetched from QuickBooks ONCE, uploaded to this installation's
+-- existing R2/S3 document storage (lib/r2Client.js, the same module
+-- routes/leadAttachments.js already uses), and served back only via a
+-- short-lived signed URL from an authenticated, admin-gated CRM route
+-- (GET /api/v1/handoff-estimates/:id/pdf).
+--
+-- pdf_storage_key holds the R2/S3 object key (never a public URL) so a
+-- fresh signed URL can always be generated on demand; the pre-existing
+-- pdf_url/document_url columns are left in place for backward
+-- compatibility but are no longer the authoritative source once this key
+-- is set.
+ALTER TABLE handoff_estimates ADD COLUMN IF NOT EXISTS pdf_storage_key TEXT;

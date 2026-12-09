@@ -100,6 +100,29 @@ const SYNC_RESULT_LABEL = {
   error: "QuickBooks check failed — will retry",
 };
 
+// Required distinction (December 2026 "Saleem Sheriff" incident): the CRM
+// must clearly tell apart Pending / Successful / No estimate found /
+// Temporary failure / Permanent failure / Canceled-or-obsolete-appointment-
+// job — never collapse a genuine retryable error into the same plain
+// "Pending" badge a row that simply hasn't failed yet would show, and never
+// confuse a row invalidated because ITS OWN appointment was rescheduled/
+// cancelled with any of the above. See lib/postAppointmentEstimateSync.js
+// #reconcileObsoleteRows for the backend fix this label surfaces.
+function displayStatusLabel(s) {
+  if (s.status === "canceled_obsolete") return "Canceled — obsolete appointment job";
+  if (s.status === "completed") return "Successful synchronization";
+  if (s.status === "expired") return "Permanent failure — no estimate found within the 7-day window";
+  if (s.status === "stopped") return "Stopped — lead no longer eligible";
+  if (s.status === "processing") return "Checking now";
+  if (s.status === "pending") return s.lastResult === "error" ? "Temporary failure — will retry" : "Pending";
+  return s.status;
+}
+
+const OBSOLETE_REASON_LABEL = {
+  appointment_rescheduled: "This appointment was rescheduled — the new appointment time gets its own sync job automatically.",
+  appointment_cancelled: "This appointment was cancelled.",
+};
+
 function fmtDateTime(iso) {
   if (!iso) return "—";
   try { return new Date(iso).toLocaleString("en-US", { dateStyle: "medium", timeStyle: "short" }); } catch { return iso; }
@@ -124,9 +147,11 @@ function PostAppointmentSyncSection({ syncs }) {
               <span className="flex items-center gap-1">
                 {s.status === "completed" && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />}
                 {s.status === "stopped" && <XCircle className="w-3.5 h-3.5 text-slate-400" />}
-                {s.status === "expired" && <AlertTriangle className="w-3.5 h-3.5 text-amber-500" />}
-                {(s.status === "pending" || s.status === "processing") && <Loader2 className="w-3.5 h-3.5 text-blue-500" />}
-                <span className="text-slate-500">{s.status}</span>
+                {s.status === "expired" && <AlertTriangle className="w-3.5 h-3.5 text-red-500" />}
+                {s.status === "canceled_obsolete" && <XCircle className="w-3.5 h-3.5 text-slate-400" />}
+                {s.status === "pending" && s.lastResult === "error" && <AlertTriangle className="w-3.5 h-3.5 text-amber-500" />}
+                {(s.status === "processing" || (s.status === "pending" && s.lastResult !== "error")) && <Loader2 className="w-3.5 h-3.5 text-blue-500" />}
+                <span className="text-slate-500">{displayStatusLabel(s)}</span>
               </span>
             </div>
             <div className="text-slate-500 mt-0.5">
@@ -135,6 +160,9 @@ function PostAppointmentSyncSection({ syncs }) {
             </div>
             {s.status === "pending" && s.nextAttemptAt && (
               <div className="text-slate-400">Next check: {fmtDateTime(s.nextAttemptAt)}</div>
+            )}
+            {s.status === "canceled_obsolete" && (
+              <div className="text-slate-400 mt-0.5">{OBSOLETE_REASON_LABEL[s.stoppedReason] || "This appointment is no longer active."}</div>
             )}
             {s.estimate && (
               <div className="mt-0.5">
@@ -154,7 +182,7 @@ function PostAppointmentSyncSection({ syncs }) {
                 )}
               </div>
             )}
-            {s.stoppedReason && <div className="text-slate-400 mt-0.5">Reason: {s.stoppedReason}</div>}
+            {s.stoppedReason && s.status !== "canceled_obsolete" && <div className="text-slate-400 mt-0.5">Reason: {s.stoppedReason}</div>}
           </div>
         ))}
       </div>

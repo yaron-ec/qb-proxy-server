@@ -413,3 +413,65 @@ test('HTTP: admin post-appointment-sync-status surfaces overdue rows', { skip },
     server.close();
   }
 });
+
+// ── December 2026 "Saleem Sheriff" incident ─────────────────────────────────
+test('reconcileObsoleteRows: a schedule row for an appointment that gets RESCHEDULED is marked canceled_obsolete, never left retrying against a dead schedule', { skip }, async () => {
+  const bookingService = require(path.join(ROOT, 'lib/booking/bookingService'));
+  const leadId = await makeLead();
+  const apptId = await makeAppointment(leadId, { kind: 'meeting' }); // ended 4h ago, eligible
+  await sync.enqueueEligibleAppointments();
+  const before = await scheduleRowFor(apptId);
+  assert.strictEqual(before.status, 'pending', 'sanity: the row exists and is pending before the reschedule');
+
+  // Reschedule the SAME appointment (via the canonical booking function —
+  // the exact path the Appointment editor and /bookings reschedule route
+  // both use) to a brand-new, future date — simulating the lead being
+  // re-booked after their visit was moved out, exactly like Saleem
+  // Sheriff's report (Dec 6 -> Dec 13).
+  const futureStart = new Date(Date.now() + 1000 * 60 * 60 * 24 * 200).toISOString();
+  const resch = await bookingService.rescheduleAppointment(apptId, { new_start_at: futureStart, actor: 'test' });
+  const newApptId = resch.appointment.id;
+
+  const n = await sync.reconcileObsoleteRows();
+  assert.ok(n >= 1);
+
+  const oldRow = await scheduleRowFor(apptId);
+  assert.strictEqual(oldRow.status, 'canceled_obsolete');
+  assert.strictEqual(oldRow.stopped_reason, 'appointment_rescheduled');
+
+  // The NEW appointment is in the future, so it is not yet eligible — no
+  // schedule row for it yet, and running enqueue again must not somehow
+  // resurrect the old, now-obsolete row.
+  await sync.enqueueEligibleAppointments();
+  const newRow = await scheduleRowFor(newApptId);
+  assert.strictEqual(newRow, null, 'the rescheduled (future) appointment is not yet eligible for its own sync row');
+  const oldRowAfter = await scheduleRowFor(apptId);
+  assert.strictEqual(oldRowAfter.status, 'canceled_obsolete', 'the obsolete row must never be reset back to pending');
+});
+
+test('reconcileObsoleteRows: a schedule row for a CANCELLED appointment is marked canceled_obsolete with the correct reason', { skip }, async () => {
+  const bookingService = require(path.join(ROOT, 'lib/booking/bookingService'));
+  const leadId = await makeLead();
+  const apptId = await makeAppointment(leadId, { kind: 'meeting' });
+  await sync.enqueueEligibleAppointments();
+
+  await bookingService.cancelAppointment(apptId, 'test');
+  const n = await sync.reconcileObsoleteRows();
+  assert.ok(n >= 1);
+
+  const row = await scheduleRowFor(apptId);
+  assert.strictEqual(row.status, 'canceled_obsolete');
+  assert.strictEqual(row.stopped_reason, 'appointment_cancelled');
+});
+
+test('reconcileObsoleteRows: a SUPERSEDED (completed) appointment keeps its schedule row eligible — never marked obsolete', { skip }, async () => {
+  const bookingService = require(path.join(ROOT, 'lib/booking/bookingService'));
+  const leadId = await makeLead();
+  const apptId = await makeAppointment(leadId, { kind: 'meeting' });
+  await sync.enqueueEligibleAppointments();
+
+  await bookingService.supersedeAppointment(apptId, 'test');
+  await sync.reconcileObsoleteRows();
+  const row = await scheduleRowFor(apptId);
+  assert.strictEqual(row.status, 'pending', 'a superseded appointment genuinely happened — its sync row stays eligible, not obsolete');
+});

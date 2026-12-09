@@ -7041,6 +7041,491 @@ Schedule. Full existing backend unit suite and frontend vitest suite
 re-run clean with every change in this section applied; `npm run
 build:exit` confirmed clean after every `.jsx` edit.
 
+## Appointment/Follow-Up sync fixes — "Murray Davis" false mismatch + "Saleem Sheriff" stale reverse sync + obsolete post-appointment QB sync job (December 2026)
+
+Three related production reports on the Follow-Up <-> Appointment sync
+subsystem (`routes/leads.js`#followUpAppointmentMismatch,
+`lib/booking/followUpAppointmentSync.js`, `lib/postAppointmentEstimateSync.js`),
+investigated and fixed together.
+
+- **"Murray Davis" — false "doesn't match" warning for two intentionally
+  independent events.** `followUpAppointmentMismatch` compared ANY dated
+  Meeting-or-Phone-Call follow-up against the active appointment — but only
+  a Meeting follow-up can ever be "the same event" as a real appointment
+  (`lib/booking/followUpAppointmentSync.js`'s own `wantsMeeting` gate; "A
+  Phone Call is never an appointment" is a permanent rule elsewhere in this
+  document). A Phone Call follow-up booked independently of an already-
+  completed or still-active Meeting appointment is, by design, a SEPARATE
+  event — comparing it anyway produced a false positive on every such lead.
+  **Fixed**: the comparison now only ever runs for `follow_up_type ===
+  'Meeting'`. A legacy, pre-rule Phone-Call-*kind* appointment row (an old,
+  unbuffered `appointments` row — never a new one, per that same permanent
+  rule) is the one case a Meeting follow-up can still legitimately diverge
+  in kind from its appointment, and is still correctly flagged.
+- **"Saleem Sheriff" — rescheduling an appointment through the Appointment
+  editor left the Follow-Up silently stale.**
+  `lib/booking/followUpAppointmentSync.js` only ever synced Follow-Up ->
+  Appointment (editing the Follow-Up could move the real appointment);
+  nothing synced the other direction, so rescheduling via the Appointment
+  editor (or the generic `/bookings` reschedule route) left a Follow-Up
+  that WAS tracking that exact appointment pointing at the old date/time
+  forever, triggering the newly-corrected mismatch warning for a genuine
+  staleness this time. **Fixed**: `lib/booking/bookingService.js`
+  #rescheduleAppointment now reads the lead's current Meeting follow-up
+  (locked, in the same transaction) and, ONLY when its date/time is an
+  EXACT match of the OLD appointment's current date/time (i.e. it was
+  genuinely tracking the specific appointment being moved — never a
+  coincidental match, never a different type, never a completed/historical
+  follow-up silently reopened), moves it to the new date/time and logs an
+  activity note. An unrelated follow-up (Murray Davis's shape, or any
+  Meeting follow-up on a date that never matched this appointment) is
+  never touched — the comparison can only match the one follow-up that
+  actually represented this exact appointment.
+  **Existing-data backfill**: `scripts/auditFollowUpAppointmentDrift.js`
+  (report-first, `--apply --confirm-host=<host>`) finds every lead whose
+  Meeting follow-up currently mismatches its active appointment, walks that
+  appointment's immutable reschedule lineage
+  (`appointment_events`'s own `rescheduled_from` chain — a rescheduled row
+  is flipped to `status='rescheduled'` and kept, never deleted) to find
+  objective, non-guessed evidence the follow-up was tracking an ancestor of
+  the current appointment before it moved (`CONFIRMED_STALE`, safely
+  repaired) versus no such evidence (`AMBIGUOUS`, left untouched for manual
+  review — never guessed, per explicit instruction). Not yet run against
+  production from this environment (no production database access here).
+- **Obsolete post-appointment QuickBooks sync jobs.** Saleem's lead also
+  showed "QuickBooks check failed — will retry / Next check: ..." computed
+  from an appointment that had already been superseded by a later
+  reschedule. Root cause: `post_appointment_estimate_syncs` rows (the
+  "Automatic Post-Appointment QuickBooks Estimate Sync" feature) are keyed
+  1:1 to a specific `appointment_id`; a reschedule creates a BRAND NEW
+  appointment row (a different id — the old one flips to
+  `status='rescheduled'`, never deleted) with its own fresh sync row once
+  IT becomes eligible, but nothing ever re-examined the OLD row once its
+  appointment left the eligible-status set (`'scheduled'|'confirmed'|
+  'completed'`), so it kept retrying a dead schedule forever. **Fixed**:
+  `lib/postAppointmentEstimateSync.js#reconcileObsoleteRows` (migration
+  `2026-92`, new terminal status `'canceled_obsolete'`, distinct from
+  `completed`/`stopped`/`expired` since the row was never resolved on its
+  own merits — it was invalidated by an external event) runs on EVERY
+  worker tick, marking any `pending`/`processing` row whose appointment is
+  no longer `scheduled`/`confirmed`/`completed` as `canceled_obsolete` with
+  `stopped_reason` set to `appointment_rescheduled` or
+  `appointment_cancelled`. A `completed` appointment
+  (`lib/booking/bookingService.js#supersedeAppointment` — an old
+  appointment superseded by a newly booked one for the same lead) is
+  deliberately NEVER marked obsolete — it genuinely happened, so its own
+  sync row stays eligible exactly as before. Running on every tick also
+  means this is the complete, automatic backfill for every row that went
+  stale BEFORE this fix shipped — no separate one-off script needed.
+  **CRM UI** (`crm-frontend/src/components/EstimateFollowUpPanel.jsx`) now
+  clearly distinguishes the full required taxonomy — Pending / Successful
+  synchronization / No estimate found (yet) / Temporary failure (a
+  `pending` row with a recent error) / Permanent failure (`expired` — the
+  7-day search window exhausted) / Canceled-or-obsolete-appointment-job —
+  instead of a bare, ambiguous status string, with a friendly explanation
+  for why an obsolete row stopped.
+
+Regression coverage: `test/followUpAppointmentMismatch.test.js` (rewritten
+for the Meeting-only gate, including the Murray Davis shape and the legacy
+Phone-Call-kind-appointment carve-out);
+`test/meetingFollowUpNotAppointment.test.js` (ALLOWED-list carve-outs added
+for `routes/leads.js` and `lib/booking/bookingService.js`, with an explicit
+rationale distinguishing this read/propagate-only use from the bug class
+the structural guard exists to catch);
+`test/integration/followUpAppointmentReverseSync.int.test.js` (new, 3
+tests, real Postgres — the Saleem Sheriff reverse-sync fix, the Murray
+Davis independent-events proof, and the never-reopen-a-completed-follow-up
+guard); `test/integration/auditFollowUpAppointmentDrift.int.test.js` (new,
+2 tests, real Postgres — the CONFIRMED_STALE lineage-walk repair and the
+AMBIGUOUS never-touched case, both driven through the actual CLI);
+`test/postAppointmentEstimateSync.test.js` (+2 —
+`reconcileObsoleteRows`'s query shape and its wiring into the worker tick's
+summary); `test/integration/postAppointmentEstimateSync.int.test.js` (+3,
+real Postgres — reschedule, cancellation, and the superseded/never-
+obsoleted carve-out); `crm-frontend/src/components/
+EstimateFollowUpPanel.test.jsx` (+2 — the canceled_obsolete rendering and
+the temporary-failure-vs-plain-pending distinction). Full existing backend
+unit suite (2032 pass, 0 fail, 1 pre-existing unrelated todo) and frontend
+vitest suite (617 pass) re-run clean with every change in this section
+applied; `npm run build:exit` confirmed clean.
+
+## Estimate PDF saving, viewing, downloading — the real pipeline, replacing two broken ones (December 2026, fixed)
+
+**Production report**: estimate cards continuously showed "Saving PDF…"
+without ever completing.
+
+**Root cause, confirmed by reading every live, mounted code path (not
+guessed)**: TWO separate, broken PDF-fetch implementations existed, and
+NEITHER of them was the one `lib/scopedSync.js` had correctly built
+(fetch → upload to R2/S3 → persist `pdf_status='ready'`) — that module was
+never `require()`'d or registered anywhere in `server.js`; it was, and
+remains, 100% dead code.
+
+1. **The automatic 15-minute cron** (`server.js#runQbEstimatePdfSync`)
+   fetched the PDF from QuickBooks but never actually stored it anywhere —
+   it set `pdf_url` to a bare "proxy link"
+   (`/estimates/:qbEstimateId/pdf`, backed by a real route at
+   `GET /estimates/:id/pdf`) that (a) required only `requireProxySecret`
+   with **no lead-ownership check at all** (any authenticated user could
+   fetch any estimate's PDF by id), (b) re-fetched the PDF from
+   QuickBooks on **every single view** (wasteful against Intuit's
+   documented monthly CorePlus quota — see this document's own extensive
+   QB rate-limit history), and (c) was rendered in the CRM as a bare
+   `<a href>` to that path, which never attaches the browser's Railway
+   JWT — so even once marked "ready," clicking it would most likely 401.
+2. **The manual "Save PDF"/"Retry PDF" button** (`POST /qb/fetch-estimate-pdf`,
+   the endpoint the frontend's `fetchEstimatePdf()` actually calls)
+   fetched the PDF and returned it as base64 in the HTTP response but
+   **never wrote `pdf_status`/`pdf_url` to the database at all**. Every
+   `handoff_estimates` row is seeded `pdf_status: 'pending'` at creation
+   time (`lib/qbSyncTrigger.js`, `server.js`'s own estimate-sync insert
+   paths) — and since nothing in either live code path ever flipped that
+   column away from `'pending'`, a card stayed on "Saving PDF…" forever
+   regardless of how many times a rep clicked the button. The frontend
+   also checked the wrong response field (`data?.ok`; the backend only
+   ever returned `success: true`), so even a successful QuickBooks fetch
+   would have shown "PDF fetch failed."
+
+**Fix**: `lib/estimatePdfSync.js` is now the ONE shared fetch-and-persist
+function, used by BOTH the automatic cron and the manual button — fetch
+from QuickBooks through the canonical, circuit-breaker-protected
+`qbTokens.qbApiRequest` path, upload to this installation's existing R2/S3
+document storage (`lib/r2Client.js`, the same module
+`routes/leadAttachments.js` already uses — confirmed via Railway that
+`R2_ACCOUNT_ID`/`R2_ACCESS_KEY_ID`/`R2_SECRET_ACCESS_KEY`/`R2_BUCKET_NAME`
+are already configured in production, so this needs no new operator
+setup), under a deterministic key (`estimates/<qbEstimateId>/estimate.pdf`
+— a later re-fetch overwrites the same object rather than accumulating
+one per view, correctly handling a revised estimate), and record a
+TERMINAL `pdf_status` (`'ready'` or `'failed'`) on every single branch —
+the one invariant "stuck Saving PDF…" existed to violate. The one
+exception is a circuit-breaker-open skip, which is never a real failure
+and leaves the row exactly as it was for the very next retry.
+
+A new, authenticated route — `GET /api/v1/handoff-estimates/:id/pdf`
+(`routes/handoffEstimates.js`, `requireAuth`) — is the ONLY way the PDF is
+ever served: it returns a fresh, short-lived (10-minute) signed R2/S3 URL
+(`?disposition=inline` for View, `=attachment` for Download), never a
+public link, never requiring a Handoff or QuickBooks login. The frontend
+(`HandoffEstimatesPanel.jsx`) now calls this through the authenticated
+`apiCall` client and opens the signed URL in a new tab — never a bare
+`<a href>` to an unauthenticated path. "Open in QuickBooks" remains a
+separate, clearly-labeled secondary action using `qb_app_url`, unchanged.
+A `'pending'` card now also offers an immediate, clickable retry (never
+just an indefinite spinner with no escape) rather than waiting up to 15
+minutes for the next cron tick; a failed fetch shows a clear error.
+Idempotent backfill for existing estimates needs no separate script —
+`runQbEstimatePdfSync` already re-scans every non-ready estimate (capped
+at 5 retry attempts) on every single 15-minute tick, so this fix
+auto-backfills every already-stuck estimate the moment it deploys.
+
+The old `/estimates/:id/pdf` proxy route and the base64-returning shape of
+`/qb/fetch-estimate-pdf` were replaced in place, not left as a second,
+parallel path — `pdf_url`/`document_url` now always point at the new
+authenticated route once an estimate's PDF is saved.
+
+**Not independently verified against a real live QuickBooks estimate from
+this environment** (no production database access, and this sandbox has
+no real QuickBooks/R2 credentials of its own to drive an actual end-to-end
+fetch) — the fix is verified end-to-end against a REAL, disposable,
+migrated local Postgres instance with the QuickBooks call and the R2
+upload call both faked at their exact call boundaries (proving the real
+SQL, the real signed-URL route, and the real status transitions), and the
+confirmed presence of R2 credentials in production. Confirming an actual
+previously-stuck estimate (e.g. Deena Novak's HNDF-EST-10434) now shows
+"ready" with a working View/Download in the live CRM is the remaining
+operator verification step once this deploys.
+
+Regression coverage: `test/estimatePdfSync.test.js` (6 — every outcome
+branch: success, circuit-open skip, QB fetch failure, storage not
+configured, missing QB estimate id, deterministic storage key);
+`test/integration/handoffEstimatePdf.int.test.js` (5, real Postgres — 404/
+409-pending/409-failed/200-signed-url for the new route, and a full
+fetch-and-store round trip proving the real DB row transitions pending →
+ready with the real deterministic key); `HandoffEstimatesPanel.test.jsx`
+(+6 — real View/Download buttons render for a ready estimate, View/
+Download call the authenticated API with the correct disposition and open
+the signed URL, a fetch failure shows a clear error, a pending estimate
+shows a clickable retry, a failed estimate's Retry PDF still works). Full
+backend suite (2047 pass) and full frontend suite (623 pass) re-run clean;
+`npm run build:exit` confirmed clean.
+
+## SEVERE production incident: Email Campaigns' unscoped auth middleware silently blocked every other `/api/v1` webhook and cron self-call (December 2026, fixed)
+
+**Confirmed via live production logs, reproduced locally, and fixed.**
+From the moment PR #102 (Email Campaigns) deployed (`2026-12-08T23:27Z`)
+until this fix, `routes/emailCampaigns.js`'s `router.use(requireAuth);`
+had **no path argument** — in Express, `router.use()` with no path matches
+EVERY request reaching that router instance, not just the routes it later
+defines. This router is mounted at the **bare** `/api/v1` prefix in
+`server.js` — the SAME prefix several completely unrelated,
+non-JWT-authenticated routers also share: `routes/cronJobs.js`'s internal,
+worker-secret-gated cron self-calls, and every inbound webhook (QuickBooks,
+Meta/Facebook, website leads, Twilio SMS). Since `requireAuth` responds
+`401 {"error":"missing bearer token"}` and does **not** call `next()` when
+there's no valid Railway JWT, and Express processes same-prefix routers in
+registration order, this one unscoped line silently terminated **every**
+`/api/v1/*` request mounted after it in `server.js` that didn't carry a
+JWT — before the request ever reached its own, correctly-implemented
+router.
+
+**Confirmed live impact**: the QB Inbound Reconciliation cron
+(`[qb-inbound-cron]`) failed with exactly this error on **every single
+tick** from deploy until fix — meaning QuickBooks invoice/payment data
+stopped syncing into this CRM for roughly 15+ hours. The identical
+mechanism would have silently rejected the QuickBooks webhook, the
+Meta/Facebook Lead Ads webhook, the website-lead-intake webhook, and the
+Twilio SMS webhook for the same window — every one of these uses its own,
+non-JWT auth (signature/shared-secret), none of which this blanket
+`requireAuth` would ever satisfy. Ordinary authenticated CRM browser
+traffic was **not** affected (the browser always sends a valid JWT, so it
+passed this gate exactly as before) — this is why the incident surfaced as
+"QuickBooks sync/webhooks silently stopped," never as "the CRM is down."
+
+**Fix** (`routes/emailCampaigns.js`): scoped the call to the exact two
+path families this router actually defines routes for —
+`router.use(['/email-campaigns', '/email-campaign-templates'], requireAuth)`
+— so it narrows to this router's own traffic and leaves every other
+`/api/v1/*` router mounted later in `server.js` (cron self-calls, every
+webhook) completely untouched. Verified against a real Express server
+built in the exact `server.js` mount order: before the fix, a
+worker-secret-authenticated cron request reproduced the exact reported
+`401 missing bearer token`; after the fix, it returns `200` and
+EmailCampaigns' own routes still correctly require a Bearer JWT (the fix
+only narrows scope — it never removes EmailCampaigns' own auth).
+
+**No other router in this codebase has the same bug**: every other router
+mounted at the bare `/api/v1` prefix (`routes/emails.js`,
+`routes/sms.js`, `routes/reminderDiagnostics.js`,
+`routes/estimateFollowups.js`, `routes/soldWelcomeEmail.js`,
+`routes/bookings.js`, `routes/leadsExport.js`) applies auth per-route, not
+as a blanket `router.use()`. Several OTHER routers (e.g. `routes/deals.js`
+and its siblings, all sharing `/api/v1/deals`) DO use an unscoped
+`router.use(requireAuth)` — but that is safe there, since every router
+sharing that specific prefix genuinely requires the same JWT auth for
+every path under it; no webhook or worker-secret path lives under
+`/api/v1/deals/*`. The danger is specific to a shared prefix where
+different routers need genuinely different auth mechanisms, which is
+exactly `/api/v1` itself.
+
+**Not independently re-verified against live production data from this
+environment** (no production database access here): whether any real
+QuickBooks webhook delivery, Meta Lead Ads webhook, or website-lead
+webhook was actually dropped during the affected window — the QB
+inbound-reconcile cron failure is directly confirmed via Railway logs: the
+webhooks' identical exposure is a code-level deduction from the same
+unscoped-middleware mechanism, not independently observed from a specific
+failed webhook delivery log. Confirming no customer-facing data (a new
+website lead, a Meta lead, an SMS reply) was silently lost during the
+window is the remaining operator verification step — Intuit/Meta/Twilio's
+own webhook-delivery dashboards (if available) would show any failed
+deliveries during `2026-12-08T23:27Z`–deploy-of-this-fix.
+
+Regression coverage: `test/emailCampaignsAuthScoping.test.js` (new, 4
+tests — the exact production shape reproduced with both routers mounted
+in `server.js`'s real order: the cron-shaped request now reaches its own
+route; EmailCampaigns' own routes still correctly 401 without a JWT for
+both its path families; a source-level guard against ever reverting to an
+unscoped `router.use(requireAuth)` in this file again).
+
+## Estimate-followup runtime flags: shared config source, closing a cross-service drift bug (December 2026)
+
+**Production report**: the CRM's "Automatic reply detection is not yet
+enabled" banner (admin automation-status panel) was showing for every lead
+while live Railway logs from `artistic-determination` (the reminder-
+worker, which actually runs the send loop and the Gmail poll) showed
+`"replyMonitoringHealthy":true,"replyMonitoringReason":"ok"` on every tick
+— the real engine was running correctly.
+
+**Root cause**: `ESTIMATE_FOLLOWUP_DRY_RUN`, `ESTIMATE_FOLLOWUP_REPLY_DETECTION_ENABLED`,
+and `ESTIMATE_FOLLOWUP_REPLY_NOTIFICATIONS_ENABLED` were each read
+independently via `process.env` on BOTH Railway services —
+`artistic-determination` (which needs them to actually gate sending/
+polling) and `qb-proxy-server` (which only ever reads them to serve the
+CRM's own status endpoints). `artistic-determination` had all three
+configured; `qb-proxy-server` had none of them set, so its own copy
+silently defaulted — correctly for `dryRun` (defaults `true`, safe) but
+incorrectly for `replyDetectionEnabled` (defaults `false`), making the
+display wrong even though nothing was functionally broken.
+
+**Fix**: `lib/estimateFollowupRuntimeConfig.js` is now the ONE shared
+source of truth for all three flags, backed by a single `app_settings`
+row (`estimate_followup_runtime_flags` — same key-value table
+`lib/estimateFollowupActivationCutoff.js` already uses for a sibling piece
+of this subsystem's config), seeded once via
+`db/migrations/2026-93-estimate-followup-runtime-config-seed.sql` with the
+values confirmed via live production log evidence on 2026-12-09 (dryRun:
+true, replyDetectionEnabled: true, replyNotificationsEnabled: true —
+inferred from the var's presence, not independently reply-tested at seed
+time). Both services connect to the same Postgres instance, so once this
+code is deployed to both, they read the identical row — this is a
+structural fix, not a one-time value sync: no per-service env var can ever
+cause this specific drift again. `lib/estimateFollowupEngine.js#isDryRunEffective`,
+`lib/estimateFollowupReplyDetection.js#replyDetectionEnabled/replyNotificationsEnabled`,
+and `lib/estimateFollowupReplyNotify.js#replyNotificationsEnabled` all now
+read through this module first, falling back to the original env var
+(with its original default) whenever the DB row — or a specific field
+within it — is absent or a DB read fails, so an install that hasn't run
+migration 2026-93 yet, or hits a transient DB error, keeps byte-for-byte
+its prior behavior. The admin automation-status response
+(`GET /estimate-followups/admin/automation-status`) now also reports
+`configSource` (`'app_settings'` | `'env_fallback'`) so an operator can
+always tell which source is governing. The per-service Railway env vars
+become inert once this ships — safe to leave in place or remove, never
+read again by either flag.
+
+No actual sending/activation behavior changed by this fix — it only makes
+qb-proxy-server's own status reporting match the real, already-running
+worker state; the worker's own send-gating logic (`isReplyMonitoringHealthy`,
+`processEstimateFollowups`'s dry-run check) reads the exact same shared
+source now, so its real behavior is also unchanged (same confirmed-safe
+values, just from one place instead of two).
+
+Regression coverage: `test/estimateFollowupRuntimeConfig.test.js` (new,
+DB-stubbed — env fallback, DB-row-wins-over-env, fail-open on a DB error,
+`setRuntimeFlags`'s merge-never-reset semantics, the `setBy`-required
+guard); `test/estimateFollowupReplyNotify.test.js` (updated for the
+now-async gate, env-fallback behavior re-confirmed). Full backend unit
+suite re-run clean; the seeded row read back correctly end-to-end against
+a real, freshly-migrated local Postgres instance.
+
+## New lead status: "Canceled – Waiting for Reschedule" (December 2026)
+
+Added per explicit request: a representative sometimes has to cancel a
+scheduled appointment (the customer can't make it, a scheduling conflict,
+etc.) with every intention of getting back on the calendar — the only
+statuses available before this change were "Appointment scheduled" (wrong
+— there is no longer an active appointment) or something in
+`TERMINAL_LOST_STATUSES` (wrong — the lead is not dead, just between
+appointments).
+
+- **`lib/leadStatus.js#CANCELED_WAITING_RESCHEDULE_STATUS`** = the exact
+  literal `'Canceled – Waiting for Reschedule'` — spelled with a single
+  "l" ("Canceled"), deliberately distinct from the existing double-"l"
+  `'Cancelled'` literal already inside `TERMINAL_LOST_STATUSES` (a real
+  appointment-status value, and a legacy lead-status value from before
+  the "Lost" generalization) — the two must never be confused or merged.
+  **Never added to `TERMINAL_LOST_STATUSES`**: this is an ACTIVE lead
+  status, not a lost/disqualified one — `isTerminalLostStatus` and the
+  terminal-lost appointment-cancellation/estimate-followup-stop machinery
+  never fire for it. `isEnteringCanceledWaitingReschedule(old, new)`
+  follows the same `isEnteringX` edge-detection shape as every other
+  status-transition check in this codebase (fires only on the actual
+  edge, never on staying in or moving between unrelated statuses).
+- **Wired into both of `routes/leads.js`'s status-write paths** (`PUT
+  /:id` and `PUT /by-external/:externalRef`) exactly like the existing
+  terminal-lost and Sold-welcome-email edge checks: computed alongside
+  them, independent of them (neither
+  `enteringTerminalLost`/`enteringEstimateFollowupStop`/`enteringSold`
+  ever fires for this status, and this check never fires for theirs).
+  On the actual edge, post-commit: every active appointment for the lead
+  is cancelled through the EXACT SAME canonical path the terminal-lost
+  transition already uses —
+  `cancelActiveAppointmentsForTerminalLost(leadId, actor)` (reused as-is;
+  despite its terminal-lost-specific name, its own body has nothing
+  terminal-lost-specific in it — it just cancels every active appointment
+  for a lead via `bookingService.cancelAppointment`). That one call
+  already handles: reminder cancellation, the durable Google Calendar
+  outbox cancel (so the CRM and Google Calendar stay synchronized), and
+  — since the earlier "Automatic Post-Appointment QuickBooks
+  Synchronization" fix above — marking any `post_appointment_estimate_syncs`
+  row `canceled_obsolete`, so a cancelled appointment never produces a
+  spurious post-appointment follow-up or a QuickBooks sync job retrying a
+  dead appointment forever. A dedicated activity-log note
+  (`logCanceledWaitingRescheduleTransition`) records the status change and
+  how many appointments were cancelled (or that there was none to
+  cancel), explicitly stating estimate follow-up sequences are unaffected.
+- **Estimate follow-up sequences are deliberately NEVER touched by this
+  status** — `lib/estimateFollowupEligibility.js#DISQUALIFYING_LEAD_STATUSES`
+  does not include this status (only `Sold` + the terminal-lost set do),
+  so a valid, in-progress estimate follow-up sequence keeps running
+  exactly as it was. This was a explicit requirement: appointment
+  cancellation alone must never cancel a valid estimate follow-up
+  sequence.
+- **Follow-up (`follow_up_*`) is left completely untouched** — unlike the
+  terminal-lost transition (which force-clears it), a rep marking a lead
+  Canceled – Waiting for Reschedule may still want the existing follow-up
+  for the eventual reschedule conversation; this status's own post-commit
+  step is scoped to appointment cancellation only.
+- **Auto-transition back to "Appointment scheduled" on rebooking**
+  (`lib/booking/bookingService.js`): both of the two appointment-creation
+  code paths — `createAppointmentForLead` (the admin/rep Appointment
+  editor, under its own `SELECT ... FOR UPDATE` lock) and `createBooking`'s
+  lead-reuse-with-appointment branch (public capture, the Meta webhook,
+  an existing lead rebooking) — check the lead's CURRENT status, read
+  fresh under the same transaction, and flip it to `'Appointment scheduled'`
+  ONLY when it is still exactly the `CANCELED_WAITING_RESCHEDULE_STATUS`
+  literal. This is narrowly scoped and defensive: a lead a rep had
+  already moved to some other status (e.g. `'Proposal Sent'`, or even
+  `'Lost'`) before the new appointment's transaction commits is never
+  silently overwritten back — booking an appointment for any OTHER status
+  leaves that status completely untouched, exactly as it always has. The
+  standard reminder-generation path for a brand-new appointment (already
+  correct, unmodified by this feature) then produces the appropriate new
+  reminders automatically.
+- **Included in every status-enumerating surface**: the status dropdown
+  (`LeadDetailModern.jsx#STATUSES`, immediately after "Appointment
+  scheduled"), Kanban board column (`KanbanBoard.jsx#COLUMNS`, matching
+  orange styling), drag-and-drop overlay (`DragStatusOverlay.jsx`), the
+  status color token (`design-system.js#STATUS_STYLES`, distinct orange —
+  `bg-orange-100 text-orange-800 border border-orange-300`), both
+  status-color maps used by dashboard charts (`LeadCharts.jsx`,
+  `Reports.jsx` — `#f97316`), the Leads export filter
+  (`LeadsExportPanel.jsx`), the Settings page's default status list
+  (`Settings.jsx#DEFAULT_STATUSES`), and the Dashboard's status filter
+  dropdown (`Dashboard.jsx`). Also added to `routes/cronJobs.js`'s
+  `mark-invalid-contacts` exclusion list (alongside the pre-existing
+  `'Sold'`/`'Appointment scheduled'` exclusions) — an active lead waiting
+  on a reschedule must never be silently reclassified as a non-actionable
+  `Contact` record for lacking a valid phone/email, the same reasoning
+  that already excluded `'Appointment scheduled'`.
+  **Deliberately left unchanged**: `MobileDayView.jsx`'s
+  `excluded`/`excludedForOverdue` arrays — those are the TERMINAL-LOST
+  set (double-"l" `'Cancelled'` among them), unrelated to this new,
+  active, single-"l" status; and `Reports.jsx`'s `KEY_STATUSES` (a
+  deliberately curated subset for a summary visualization, not every
+  status needs to appear there).
+- **No DB migration needed** — confirmed via a grep of every
+  `db/migrations/*.sql` file that `leads.status` carries no `CHECK`
+  constraint (the two superficially-similar matches found,
+  `google_contact_sync_status` and `follow_up_status`, are unrelated
+  columns), so the new literal string is safe to write without widening
+  any constraint.
+- **No new automated customer email or SMS was added for this status**,
+  per explicit instruction — the only side effects of entering it are the
+  appointment cancellation (with its existing, already-tested
+  reminder-cancellation/Google-Calendar-sync/post-appointment-sync-
+  obsoleting behavior) and the one internal activity-log note.
+
+Regression coverage: `test/leadStatus.test.js` (+7 — the exact literal,
+never a terminal-lost status, the full `isEnteringCanceledWaitingReschedule`
+edge-detection matrix including the double-"l" `'Cancelled'` non-collision
+case); `test/integration/canceledWaitingReschedule.int.test.js` (new, 5
+real-Postgres tests — appointment cancellation with CRM+Google Calendar
+sync and activity logging, never classified as terminal-lost, the
+auto-transition back to "Appointment scheduled" on rebooking, an unrelated
+status completely unaffected by booking an appointment, and a lead
+already moved to a different status before a new appointment's
+transaction commits is never silently overwritten back);
+`crm-frontend/src/lib/canceledWaitingReschedule.test.jsx` (new, 10
+source-level tests — every status-enumerating surface listed above, plus
+the single-vs-double-"l" spelling guard);
+`crm-frontend/src/components/dashboard/LeadCharts.statusColors.test.jsx`
+(updated `REAL_STATUSES` to include the new status, keeping its own
+structural guard accurate). Full existing backend unit suite re-run clean
+(2053 pass, 0 fail, 1 pre-existing unrelated todo) and full frontend
+vitest suite re-run clean (643 pass) with every change in this section
+applied; `npm run build:exit` confirmed clean.
+
+**Found and fixed in the same pass**: the auto-transition's lead-row read
+in `createBooking`'s reuse-with-appointment branch could in theory be
+undefined for a synthetically-constructed caller (never in real
+production, where `leadId` always refers to a row the transaction holds a
+lock on, but a defensive gap all the same) — guarded with
+`leadRow && leadRow.status === ...` rather than an unguarded dereference,
+matching `createAppointmentForLead`'s own already-guarded
+(`if (!lead) throw ...`) pattern.
+
 ## Open, known-limitation items
 
 - **Google Contacts automatic sync** — the original `routes/publicCapture.js`

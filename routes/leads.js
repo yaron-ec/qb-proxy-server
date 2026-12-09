@@ -34,7 +34,7 @@ const { lockLeadIdentity } = require('../lib/booking/leadResolution');
 const { serializeAppointment, fetchActiveAppointmentsForLeads } = require('../lib/booking/appointmentView');
 const { isPhoneCallAppointment } = require('../lib/booking/appointmentKind');
 const { normalizeFollowUp, FOLLOW_UP_FIELDS } = require('../lib/followUp');
-const { isEnteringTerminalLostStatus, isTerminalLostStatus } = require('../lib/leadStatus');
+const { isEnteringTerminalLostStatus, isTerminalLostStatus, isEnteringCanceledWaitingReschedule } = require('../lib/leadStatus');
 const { isEnteringDisqualifyingStatus } = require('../lib/estimateFollowupEligibility');
 const { isEnteringSoldStatus } = require('../lib/soldWelcomeEmail');
 const recordAccess = require('../lib/recordAccess');
@@ -215,6 +215,36 @@ async function logTerminalLostTransition(leadId, actor, apptResult, newStatus) {
   } catch (e) { console.warn('[leads] terminal-lost activity note failed (non-fatal):', e.message); }
 }
 
+// "Canceled – Waiting for Reschedule" (December 2026) — an ACTIVE status,
+// never TERMINAL_LOST: the follow-up is left exactly as-is (a rep may
+// still want it for the eventual reschedule conversation), and estimate
+// follow-up sequences are NEVER stopped solely because the appointment was
+// cancelled (lib/estimateFollowupEligibility.js's own DISQUALIFYING_LEAD_STATUSES
+// does not include this status, by design). The ONLY action is cancelling
+// any active appointment through the exact same canonical path the
+// terminal-lost transition already uses — cancelActiveAppointmentsForTerminalLost
+// (reused as-is; its own body has nothing terminal-lost-specific in it, it
+// just cancels every active appointment for a lead) — which already
+// handles reminder cancellation, the durable Google Calendar outbox
+// cancel, and marking any post-appointment QuickBooks sync job obsolete
+// (lib/postAppointmentEstimateSync.js's own reconcileObsoleteRows), so a
+// cancelled appointment never produces a post-appointment follow-up.
+async function logCanceledWaitingRescheduleTransition(leadId, actor, apptResult) {
+  try {
+    const parts = [];
+    if (apptResult.cancelled.length) {
+      parts.push(`${apptResult.cancelled.length} active appointment(s) cancelled (reminders stopped, Google Calendar event removal queued)`);
+    }
+    if (apptResult.failures.length) {
+      parts.push(`${apptResult.failures.length} appointment(s) FAILED to cancel — needs manual review`);
+    }
+    await query(
+      `INSERT INTO activities (lead_id, type, content, author, source) VALUES ($1, 'note', $2, $3, 'manual')`,
+      [leadId, `Lead marked Canceled – Waiting for Reschedule: ${parts.length ? parts.join('; ') : 'no active appointment to cancel'}. Estimate follow-up sequences, if any, are unaffected.`, actor || null]
+    );
+  } catch (e) { console.warn('[leads] canceled-waiting-reschedule activity note failed (non-fatal):', e.message); }
+}
+
 // ── Owner-scope resolution ───────────────────────────────────────────────────
 // admin/manager: no filter. office: no filter (read-only). sales_rep: own owner.
 // Single shared implementation — lib/recordAccess.js#resolveOwnerScope.
@@ -251,16 +281,29 @@ async function fetchActiveAppointment(leadId) {
 // a customer-facing Google Calendar screenshot. Never written anywhere,
 // never auto-applied — promotion (if warranted) is always the explicit,
 // human-confirmed POST /:id/promote-follow-up-to-appointment action.
+// PRODUCTION FIX (December 2026 "Murray Davis" incident): this used to also
+// compare a Phone Call-type follow-up against the active appointment — but
+// only a Meeting follow-up ever drives (or is driven by) the real
+// `appointments` row (lib/booking/followUpAppointmentSync.js's own
+// `wantsMeeting` gate; "A Phone Call is never an appointment" is a
+// permanent rule elsewhere in this codebase). A Phone Call/Text/Email/Other
+// follow-up living alongside an active Meeting appointment is, BY DESIGN,
+// two intentionally independent events — e.g. a Meeting that already took
+// place plus a separate follow-up phone call booked afterward — never a
+// divergence needing review. Comparing it anyway produced a false-positive
+// warning on every such lead. Only a Meeting follow-up can ever be "the
+// same event" as a real appointment, so only a Meeting follow-up is
+// compared here now.
 function followUpAppointmentMismatch(row, appt) {
   if (!appt) return null;
   const fuDated = !!row.follow_up_date;
-  const fuScheduled = fuDated && ['Meeting', 'Phone Call'].includes(row.follow_up_type);
+  const fuScheduled = fuDated && row.follow_up_type === 'Meeting';
   if (!fuScheduled) return null;
   const fuDate = String(row.follow_up_date).slice(0, 10);
   const fuTime = row.follow_up_time ? String(row.follow_up_time).slice(0, 5) : null;
   const sameDate = fuDate === appt.date;
   const sameTime = fuTime === appt.time;
-  const sameKind = row.follow_up_type === appt.kind;
+  const sameKind = appt.kind === 'Meeting';
   if (sameDate && sameTime && sameKind) return null; // identical — a MIRROR, not a divergence needing a warning
   return {
     reason: !sameDate ? 'different_date' : !sameTime ? 'different_time' : 'kind_only',
@@ -464,6 +507,12 @@ router.put('/by-external/:externalRef', requireAuth, async (req, res) => {
     // than only via the next scheduled per-send eligibility re-check.
     const enteringEstimateFollowupStop = body.status !== undefined
       && isEnteringDisqualifyingStatus(existingById.rows[0] ? existingById.rows[0].status : null, body.status);
+    // "Canceled – Waiting for Reschedule" — an ACTIVE status, independent
+    // of enteringTerminalLost/enteringEstimateFollowupStop (neither of
+    // which this status ever triggers) — see
+    // logCanceledWaitingRescheduleTransition's own header above.
+    const enteringCanceledWaitingReschedule = body.status !== undefined
+      && isEnteringCanceledWaitingReschedule(existingById.rows[0] ? existingById.rows[0].status : null, body.status);
     // A completely separate, decoupled automation (lib/soldWelcomeEmail.js)
     // — fires only on the actual edge INTO 'Sold', never overlaps with the
     // terminal-lost/estimate-followup-stop checks above (those never fire
@@ -726,6 +775,10 @@ router.put('/by-external/:externalRef', requireAuth, async (req, res) => {
     if (enteringTerminalLost) {
       terminalLostApptResult = await cancelActiveAppointmentsForTerminalLost(fullRow.id, req.user?.email);
       await logTerminalLostTransition(fullRow.id, req.user?.email, terminalLostApptResult, fullRow.status);
+    }
+    if (enteringCanceledWaitingReschedule) {
+      const canceledApptResult = await cancelActiveAppointmentsForTerminalLost(fullRow.id, req.user?.email);
+      await logCanceledWaitingRescheduleTransition(fullRow.id, req.user?.email, canceledApptResult);
     }
     if ((enteringTerminalLost || enteringSold) && typeof body.closingReason === 'string' && body.closingReason.trim()) {
       // Optional, never required — a request with no closingReason behaves
@@ -1760,6 +1813,9 @@ router.put('/:id', requireAuth, async (req, res) => {
     // See the identical comment on PUT /by-external/:externalRef's own copy
     // of this check — a separate, decoupled automation (lib/soldWelcomeEmail.js).
     const enteringSold = body.status !== undefined && isEnteringSoldStatus(oldLead.status, body.status);
+    // See the identical comment on PUT /by-external/:externalRef's own
+    // copy of this check.
+    const enteringCanceledWaitingReschedule = body.status !== undefined && isEnteringCanceledWaitingReschedule(oldLead.status, body.status);
     const updates = [];
     const params = [];
     let p = 1;
@@ -1957,6 +2013,10 @@ router.put('/:id', requireAuth, async (req, res) => {
     if (enteringTerminalLost) {
       terminalLostApptResult = await cancelActiveAppointmentsForTerminalLost(fullRow.id, req.user?.email);
       await logTerminalLostTransition(fullRow.id, req.user?.email, terminalLostApptResult, fullRow.status);
+    }
+    if (enteringCanceledWaitingReschedule) {
+      const canceledApptResult = await cancelActiveAppointmentsForTerminalLost(fullRow.id, req.user?.email);
+      await logCanceledWaitingRescheduleTransition(fullRow.id, req.user?.email, canceledApptResult);
     }
     if ((enteringTerminalLost || enteringSold) && typeof body.closingReason === 'string' && body.closingReason.trim()) {
       // Optional, never required — a request with no closingReason behaves

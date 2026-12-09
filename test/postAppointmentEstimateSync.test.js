@@ -70,6 +70,45 @@ test('computeAdvance: expires if the next computed attempt would exceed window_e
   assert.strictEqual(advance2.expired, true);
 });
 
+test('reconcileObsoleteRows: marks pending/processing rows whose appointment left the eligible-status set as canceled_obsolete, computing stopped_reason per status (December 2026 "Saleem Sheriff" fix)', async () => {
+  let capturedSql = null;
+  const restoreDb = stub('../db/client', {
+    query: async (sql) => {
+      capturedSql = sql;
+      return { rows: [{ id: 'row-1' }, { id: 'row-2' }] };
+    },
+  });
+  try {
+    const m = freshModule();
+    const n = await m.reconcileObsoleteRows();
+    assert.strictEqual(n, 2);
+    assert.match(capturedSql, /canceled_obsolete/);
+    assert.match(capturedSql, /appointment_rescheduled/);
+    assert.match(capturedSql, /appointment_cancelled/);
+    assert.match(capturedSql, /status IN \('scheduled', 'confirmed', 'completed'\)|status NOT IN \('scheduled', 'confirmed', 'completed'\)/);
+    assert.match(capturedSql, /status IN \('pending', 'processing'\)/);
+  } finally { restoreDb(); }
+});
+
+test('processPostAppointmentEstimateSyncs: calls reconcileObsoleteRows every tick and surfaces its count in the summary', async () => {
+  const calls = [];
+  const restoreDb = stub('../db/client', {
+    query: async (sql) => {
+      calls.push(sql);
+      if (/UPDATE post_appointment_estimate_syncs\s+SET status = 'pending'/.test(sql)) return { rows: [] }; // reapStuckProcessingRows
+      if (/canceled_obsolete/.test(sql)) return { rows: [{ id: 'obsolete-1' }] }; // reconcileObsoleteRows
+      if (/SELECT a\.id, a\.lead_id/.test(sql)) return { rows: [] }; // enqueueEligibleAppointments
+      if (/SELECT \* FROM post_appointment_estimate_syncs\s+WHERE status = 'pending' AND next_attempt_at/.test(sql)) return { rows: [] }; // due rows
+      throw new Error('unexpected query: ' + sql);
+    },
+  });
+  try {
+    const m = freshModule();
+    const summary = await m.processPostAppointmentEstimateSyncs({ triggeredBy: 'test' });
+    assert.strictEqual(summary.obsoleted, 1);
+  } finally { restoreDb(); }
+});
+
 test('attemptSync: a lead in a terminal-lost status is immediately stopped, never synced', async () => {
   const restoreDb = stub('../db/client', {
     query: async (sql) => {
