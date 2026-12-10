@@ -393,9 +393,17 @@ export default function HandoffEstimatesPanel({ lead, onLeadUpdate }) {
           <div className="space-y-2 px-3 pb-2 pt-2">
             {estimates.map(est => {
               const sourceLabel = getSourceLabel(est);
-              const hasPdf = est.pdf_status === 'ready' && !!est.pdf_url;
+              // December 2026 fix: pdf_available (server-computed — true
+              // only when the PDF is genuinely stored, never just
+              // pdf_status==='ready') is the one flag the badge/buttons
+              // trust now — a row can show pdf_status='ready' from the
+              // old, pre-R2-storage code path with no file actually
+              // stored, which used to render a green "ready" badge whose
+              // View PDF click always 409'd pdf_not_ready.
+              const hasPdf = !!est.pdf_available;
               const pdfPending = est.pdf_status === 'syncing' || est.pdf_status === 'pending';
-              const pdfFailed = est.pdf_status === 'failed';
+              const pdfStaleReady = est.pdf_status === 'ready' && !est.pdf_available;
+              const pdfFailed = est.pdf_status === 'failed' || pdfStaleReady;
               const isLoadingPdf = pdfLoading[est.id];
               const customerDisplayName = est.customer_name
                 ? (est.customer_name.includes(':') ? est.customer_name.split(':')[0].trim() : est.customer_name)
@@ -481,7 +489,7 @@ export default function HandoffEstimatesPanel({ lead, onLeadUpdate }) {
                         </button>
                       </>
                     )}
-                    {!hasPdf && !pdfPending && est.qb_estimate_id && (
+                    {!hasPdf && !pdfPending && !pdfFailed && est.qb_estimate_id && (
                       <button onClick={() => handleSavePdf(est)} disabled={isLoadingPdf}
                         className="flex items-center gap-1 px-2 py-1 text-[10px] font-bold rounded border border-orange/30 bg-orange/5 text-orange hover:bg-orange/10 transition-colors disabled:opacity-50">
                         {isLoadingPdf ? <Loader2 className="w-2.5 h-2.5 animate-spin" /> : <Zap className="w-2.5 h-2.5" />}
@@ -490,6 +498,7 @@ export default function HandoffEstimatesPanel({ lead, onLeadUpdate }) {
                     )}
                     {pdfFailed && !isLoadingPdf && est.qb_estimate_id && (
                       <button onClick={() => handleSavePdf(est)}
+                        title={pdfStaleReady ? 'This PDF was never actually saved — click to fetch and store it now.' : undefined}
                         className="flex items-center gap-1 px-2 py-1 text-[10px] font-bold rounded border border-red-200 bg-red-50 text-red-600 hover:bg-red-100 transition-colors">
                         <AlertTriangle className="w-2.5 h-2.5" /> Retry PDF
                       </button>

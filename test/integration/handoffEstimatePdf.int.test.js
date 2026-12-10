@@ -11,13 +11,15 @@
  *   TEST_DATABASE_URL=postgres://postgres@localhost:5432/crm_int \
  *     node --test test/integration/handoffEstimatePdf.int.test.js
  */
+process.env.RAILWAY_JWT_SECRET = process.env.RAILWAY_JWT_SECRET || 'int-test-secret-int-test-secret-0123456789';
+
 const test = require('node:test');
 const assert = require('node:assert');
 
 const DB_URL = process.env.TEST_DATABASE_URL;
 const skip = !DB_URL ? 'TEST_DATABASE_URL not set (needs a disposable, migrated Postgres)' : false;
 
-let db, server, base, token, rda, r2Client, estimatePdfSync;
+let db, server, base, token, rda, r2Client, estimatePdfSync, testLeadId;
 const ADMIN = { id: '00000000-0000-0000-0000-00000000a001', email: 'yaron@ecconstructiongroup.com', role: 'admin' };
 
 async function request(path, opts = {}) {
@@ -33,6 +35,7 @@ async function request(path, opts = {}) {
 
 test.before(async () => {
   if (skip) return;
+  process.env.DATABASE_URL = DB_URL;
   const express = require('express');
   db = require('../../db/client');
   rda = require('../../lib/railwayDataAccess');
@@ -40,6 +43,13 @@ test.before(async () => {
   estimatePdfSync = require('../../lib/estimatePdfSync');
   const { issueAccessToken } = require('../../lib/authService');
   await db.query(`INSERT INTO company_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING`).catch(() => {});
+  const { rows: ownerRows } = await db.query(
+    `INSERT INTO owners (email, display_name) VALUES ('handoff-pdf-test@ecconstructiongroup.com', 'Handoff PDF Test')
+     ON CONFLICT (email) DO UPDATE SET email = EXCLUDED.email RETURNING id`);
+  const { rows: leadRows } = await db.query(
+    `INSERT INTO leads (first_name, last_name, owner_id, status) VALUES ('Test', 'Lead', $1, 'New') RETURNING id`,
+    [ownerRows[0].id]);
+  testLeadId = leadRows[0].id;
   token = issueAccessToken(ADMIN);
   const app = express();
   app.use(express.json());
@@ -99,6 +109,37 @@ test('GET /:id/pdf — a ready estimate with a stored key returns a real signed 
     r2Client.isConfigured = origIsConfigured;
     r2Client.getSignedDownloadUrl = origGetSigned;
   }
+});
+
+test('GET / (list) — pdf_available is false for a legacy "ready" row with no pdf_storage_key (the exact Deena Novak production shape), never just mirroring pdf_status', { skip }, async () => {
+  const { rows } = await db.query(
+    `INSERT INTO handoff_estimates (customer_name, lead_id, qb_estimate_id, pdf_status, pdf_url)
+     VALUES ('Deena Novak', $1, 'qb-stale-ready-1', 'ready', '/estimates/qb-stale-ready-1/pdf') RETURNING id`,
+    [testLeadId]);
+  const id = rows[0].id;
+  const { status, body } = await request(`/api/v1/handoff-estimates?lead_id=${testLeadId}`);
+  assert.strictEqual(status, 200);
+  const item = body.items.find((i) => i.id === id);
+  assert.ok(item, 'expected the inserted estimate in the list response');
+  assert.strictEqual(item.pdf_status, 'ready', 'pdf_status itself is unchanged — still the legacy, misleading value');
+  assert.strictEqual(item.pdf_available, false, 'pdf_available must be false when pdf_storage_key is missing, regardless of pdf_status');
+
+  // And the existing PDF-serving route already correctly refuses it —
+  // confirming this is a display/badge fix, not a change to that gate.
+  const pdfRes = await request(`/api/v1/handoff-estimates/${id}/pdf`);
+  assert.strictEqual(pdfRes.status, 409);
+  assert.strictEqual(pdfRes.body.error, 'pdf_not_ready');
+});
+
+test('GET / (list) — pdf_available is true only once pdf_storage_key is actually set', { skip }, async () => {
+  const { rows } = await db.query(
+    `INSERT INTO handoff_estimates (customer_name, lead_id, qb_estimate_id, pdf_status, pdf_storage_key)
+     VALUES ('Test Customer', $1, 'qb-genuinely-ready-1', 'ready', 'estimates/qb-genuinely-ready-1/estimate.pdf') RETURNING id`,
+    [testLeadId]);
+  const id = rows[0].id;
+  const { body } = await request(`/api/v1/handoff-estimates?lead_id=${testLeadId}`);
+  const item = body.items.find((i) => i.id === id);
+  assert.strictEqual(item.pdf_available, true);
 });
 
 test('fetchAndStoreEstimatePdf end-to-end: real DB row transitions pending -> ready with a real stored key', { skip }, async () => {

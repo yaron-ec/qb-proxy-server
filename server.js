@@ -2690,7 +2690,17 @@ async function runQbEstimatePdfSync() {
   if (!rda.isConfigured()) throw new Error('DATABASE_URL not configured on Railway');
 
   const all = await rda.list('HandoffEstimate', '-created_date', 500, 0);
-  const needsPdf = all.filter(e => e.qb_estimate_id && e.pdf_status !== 'ready' && (e.pdf_retry_count || 0) < 5);
+  // December 2026 fix: a row can be stuck at pdf_status='ready' with no
+  // pdf_storage_key — the OLD, pre-R2-storage code path set pdf_status
+  // to 'ready' without ever actually persisting the PDF (see
+  // db/migrations/2026-94-handoff-estimates-pdf-storage-key.sql's own
+  // header). This filter previously excluded any 'ready' row outright,
+  // so those legacy rows were never retried and stayed permanently
+  // broken (a green "ready" badge whose View PDF 409s pdf_not_ready
+  // forever). Re-including them here is what actually self-heals them —
+  // genuinely-ready rows have pdf_storage_key set and are correctly
+  // excluded, so this adds no repeat work once a row is really fixed.
+  const needsPdf = all.filter(e => e.qb_estimate_id && (e.pdf_status !== 'ready' || !e.pdf_storage_key) && (e.pdf_retry_count || 0) < 5);
   console.log(`[qb-pdf] ${needsPdf.length} estimates need PDF fetch`);
 
   const results = { success: 0, failed: 0, skipped: 0, stopped_early: false };
