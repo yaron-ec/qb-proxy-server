@@ -7041,6 +7041,102 @@ Schedule. Full existing backend unit suite and frontend vitest suite
 re-run clean with every change in this section applied; `npm run
 build:exit` confirmed clean after every `.jsx` edit.
 
+## Saleem Sheriff drift never actually repaired in production; worker missing QB_PROXY_URL; Additional Work policy re-confirmed (December 2026)
+
+**Saleem Sheriff's stale follow-up mismatch persisted weeks after the PR
+#103 reverse-sync fix because the repair script was never run against
+production.** `scripts/auditFollowUpAppointmentDrift.js`'s own header
+already said as much: it was written and tested in a sandboxed
+environment with no production database access, so it fixes every NEW
+reschedule going forward but never touched existing stale records,
+Saleem's included. Fixed the same way the holiday-campaign seed was
+fixed earlier: extracted the find/classify/apply logic into
+`lib/followUpAppointmentDriftRepair.js#runRepair()` (byte-for-byte the
+same CONFIRMED_STALE-only-auto-repair / AMBIGUOUS-never-touched /
+row-locked-apply logic as the original script — zero behavior change,
+confirmed by the pre-existing integration test passing unmodified) and
+call it once, idempotently, from `server.js`'s boot sequence, wrapped in
+try/catch so a failure never blocks startup. Safe to run on every boot —
+an already-repaired lead simply stops matching the candidate query.
+
+**`QB_PROXY_URL`/`PROXY_SECRET` were never set on `artistic-determination`
+(the reminder-worker service) — only on `qb-proxy-server` itself.**
+`lib/postAppointmentEstimateSync.js` (runs inside the WORKER) calls
+`lib/leadEstimateSync.js` → `lib/qbInternal.js`, which needs these two
+variables to reach the backend over Railway's private network
+(`http://qb-proxy-server.railway.internal:8080`). Confirmed via Railway
+that the worker had neither variable configured at all — exactly matching
+the reported `QB_PROXY_URL not configured` error on Fayez Mansour, Murray
+Davis, Deena Novak, Sam Morris, and Alissa Kruse's post-appointment sync
+jobs. Fixed by setting both on `artistic-determination`
+(`PROXY_SECRET` as a cross-service reference to `qb-proxy-server`'s own
+value, so the secret itself was never read in plaintext) — no code
+change, no credential rotation, no QuickBooks behavior touched. The
+existing worker-tick retry schedule (not a manual replay) picks these
+jobs back up on its own normal cadence.
+
+**Additional Work estimate-level follow-up eligibility — re-confirmed
+already fully implemented, no code change needed.** Read
+`lib/estimateFollowupEligibility.js` in full against every point of the
+approved policy:
+- "A confirmed-sent, pending additional-work estimate... is eligible,
+  even on a Sold lead" — `disqualifyingStatusesForRole('additional_work')`
+  excludes `'Sold'` from its disqualifying set (only `TERMINAL_LOST_STATUSES`
+  apply); `proposal_role` is computed once at enrollment via
+  `resolveProposalRole(qbEstimateId, leadStatus)`.
+- "Never restart follow-ups for an already sold original estimate" —
+  `resolveProposalRole` inherits role from the EARLIEST sequence ever
+  created for the same `qb_estimate_id`, so a later REVISION of an
+  ORIGINAL proposal is never misclassified as `additional_work` just
+  because the lead became Sold in the interim (a revision enrolling
+  after Sold still inherits `original_sale` and IS stopped by Sold) —
+  verified directly by
+  `test/integration/estimateFollowupSyncRevision.int.test.js`'s "inherits
+  proposal_role... never misclassified as additional_work" test.
+- "Accepted/declined stops its sequence" — `ELIGIBLE_ESTIMATE_STATUS =
+  'Pending'` (QuickBooks `TxnStatus`) naturally ends a sequence once an
+  estimate leaves Pending for any reason.
+- "Lost leads remain excluded" — `TERMINAL_LOST_STATUS_SET` still applies
+  to `additional_work`; only `Sold` is exempted (confirmed by
+  `disqualifyingStatusesForRole: Lost/DNQ/Cancelled still disqualify an
+  additional_work proposal; only Sold is exempted`).
+- "Prevent duplicate/overlapping sequences" — `hasLiveSequenceForEstimate`
+  plus the DB-level partial unique index (migration `2026-74`).
+- "Six-email schedule on days 1/3/5/8/11/14" and "preserve the Sold
+  welcome email" — both unchanged; neither this policy nor this review
+  touched the schedule or `lib/soldWelcomeEmail.js` at all.
+- "Keep live sending disabled until approval" — re-confirmed via live
+  Railway logs that `ESTIMATE_FOLLOWUP_DRY_RUN` remains effectively
+  `true` in production; untouched by this review.
+
+**One honest, pre-existing limitation, disclosed rather than built
+around**: this schema has no column linking a `deals` row to the
+`handoff_estimates`/`qb_estimate_id` it originated from, so "that specific
+estimate is accepted or converted into a deal" cannot be distinguished,
+as a standalone signal, from "its QuickBooks `estimate_status` left
+Pending" — the existing Pending-status check already covers the realistic
+case (a rep marks the estimate Accepted around when the deal is created).
+Building a new deal↔estimate link is a real schema+UI change, not a
+same-day fix, and guessing the link from amount/lead matching would be
+exactly the kind of unsafe inference this codebase's own AMBIGUOUS-
+never-auto-repaired convention exists to avoid. No code was written for
+this item — `test/estimateFollowupEligibility.test.js` (48/48) and
+`test/integration/estimateFollowupStatusStopHttp.int.test.js` +
+`test/integration/estimateFollowupSyncRevision.int.test.js` (28/28,
+real Postgres) were re-run to confirm the policy already holds exactly as
+specified.
+
+Regression coverage: `test/serverDriftRepairWiring.test.js` (new,
+source-level — the boot call exists, is wrapped in try/catch, and runs
+after the QB-token-load step); `test/meetingFollowUpNotAppointment.test.js`
+(updated — the new `lib/followUpAppointmentDriftRepair.js` file added to
+the existing structural allowlist, since it legitimately reads
+`follow_up_type = 'Meeting'` to compare against an appointment, never to
+treat it as one); `test/integration/auditFollowUpAppointmentDrift.int.test.js`
+(unchanged, re-run clean — proves the extraction introduced zero
+behavioral drift). Full backend suite re-run clean (2087 pass, 0 fail, 1
+pre-existing unrelated todo).
+
 ## Appointment/Follow-Up sync fixes — "Murray Davis" false mismatch + "Saleem Sheriff" stale reverse sync + obsolete post-appointment QB sync job (December 2026)
 
 Three related production reports on the Follow-Up <-> Appointment sync
