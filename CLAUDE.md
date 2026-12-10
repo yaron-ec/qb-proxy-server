@@ -8129,3 +8129,118 @@ for CRM-only, and the recipient table's new Source column). Full backend
 suite (2078 pass, 0 fail, 1 pre-existing unrelated todo) and full frontend
 suite (638 pass) re-run clean with every change in this section applied;
 `npm run build:exit` confirmed clean.
+
+## Boot-time holiday-campaign seed silently reverted an approved/scheduled campaign (December 2026, fixed)
+
+**Production incident**: the real holiday campaign was approved and
+scheduled for Dec 10, 9:00 AM Pacific, then found reverted to an
+unapproved draft (1,031 recipients, 0 sent / 0 failed) after an unrelated
+routine deploy.
+
+**Root cause, confirmed via live Railway boot logs across three deploys**:
+`lib/seedHolidayCampaignDraft.js#ensureHolidayCampaignSeeded` runs on every
+server boot and unconditionally called `emailCampaignEngine.updateCampaign()`
+whenever the existing campaign's status was `draft` **or** `scheduled` —
+but `updateCampaign()` always resets status back to `draft` and clears
+`approved_by`/`approved_at`/`scheduled_at`, regardless of whether the
+content being written actually changed. Each routine deploy silently
+wiped any approval/schedule the user had set since the last one.
+
+**Verified no email was ever sent**: `updateCampaign()` refuses to run
+against a non-editable status (`sending`/`completed`/`cancelled`); the
+boot-time refresh call that reverted the campaign succeeded without
+hitting that refusal — proof the campaign was never promoted past
+`draft`/`scheduled` at any point. 0 sent / 0 failed, as shown live in the
+CRM, was accurate.
+
+**Fix**: the seed now only ever auto-touches a campaign whose status is
+exactly `draft`. Scheduling or sending always sets `approved_by`, so
+anything beyond plain `draft` means a human already confirmed it — left
+**completely untouched forever** from that point on, even if the template
+content later changes (a genuine content change to an already-approved
+campaign must go through a human editing it by hand in the CRM, which
+correctly demands fresh approval). Also skips the write entirely when
+content hasn't actually drifted (byte comparison of subject/body_html/
+body_text/preheader), removing unnecessary churn. Recipients, approval,
+schedule, and delivery progress were never affected by this seed either
+way, by construction — only the status/approval fields it itself wrote.
+
+Regression coverage: `test/seedHolidayCampaignDraft.test.js` (+3 — a
+`scheduled` campaign with drifted content is never touched; `sending`/
+`completed`/`cancelled` are still never touched; a `draft` campaign with
+identical content triggers zero writes). Full backend suite re-run clean.
+
+## CRM-generated branded estimate PDF, replacing the raw QuickBooks PDF (December 2026)
+
+**Follow-up to the "stuck Saving PDF..." fix above**: once View/Download
+started working, the document itself was still QuickBooks' own generic,
+unbranded PDF. This replaces it with a PDF the CRM generates itself from
+the QuickBooks Estimate's real data — logo, navy/gold branding, CSLB
+license number, and company contact info — while every financial and
+contractual figure still comes directly from QuickBooks.
+
+- **`lib/brandedEstimatePdf.js`** (new): `fetchFullQbEstimate()` replaces
+  the old raw-PDF-fetch call with a single, cheaper, read-only
+  `GET /estimate/:id` (plain JSON) through the SAME canonical,
+  circuit-breaker-protected `qbApiRequest` path every other QuickBooks call
+  in this codebase uses — QuickBooks remains the one accounting data
+  source; no write path, template, credential, or sync logic was touched.
+  `extractEstimateDetail()` is a pure function that normalizes the raw
+  Estimate object (line items, quantities, prices, discount, tax, total,
+  bill/project address, customer-facing `CustomerMemo` as "Notes & Terms" —
+  never the internal `PrivateNote`) — a field QuickBooks doesn't carry for
+  a given estimate is simply omitted, never invented or guessed.
+  `renderBrandedEstimatePdf()` draws the actual PDF via `pdfkit` (a new,
+  pure-JS dependency — no native binaries, no headless browser needed).
+  `fetchLogoBuffer()` fetches the existing official logo asset
+  (`crm-frontend/public/email-logo.png`, served the same way every other
+  branded email in this codebase already references it) over HTTP with a
+  5-second bounded timeout — a failure degrades to a text-only header,
+  never blocks PDF generation.
+- **`lib/estimatePdfSync.js`** (modified): `fetchAndStoreEstimatePdf()`'s
+  internals now fetch the Estimate JSON, render the branded PDF, and store
+  the result — the function's signature, callers (`server.js`'s cron and
+  the manual "Save PDF"/"Retry PDF" button), R2 storage key scheme,
+  `pdf_status` lifecycle, and the authenticated `GET /:id/pdf` serving
+  route are all completely unchanged. Every failure branch still writes a
+  terminal status; the circuit-breaker-open skip is still never treated as
+  a real failure.
+- **`company_settings.contractor_license_number`** (new column, migration
+  `2026-96`, additive and nullable): the one new piece of configuration
+  this needed. Seeded for EC's own row with the given value (California
+  CSLB #1132619); exposed via `lib/companyConfig.js`, editable through the
+  existing Company Settings admin API/UI
+  (`crm-frontend/src/components/CompanySettingsTab.jsx`).
+- **A real PDFKit footer bug found and fixed while building this**:
+  PDFKit auto-adds a silent, otherwise-blank extra page the instant any
+  `.text()` call's target y falls within the page's bottom margin band —
+  true even for an explicit (x, y) call. Drawing the footer (page number,
+  company name/website) on every page required temporarily zeroing
+  `doc.page.margins.bottom` around those two calls only, then restoring
+  it — confirmed by rendering and visually inspecting (via `pdftoppm`)
+  both a one-page and a multi-page sample before and after the fix.
+- **Not independently re-verified against Deena Novak's real production
+  estimates from this environment** (no production database/QuickBooks
+  access here) — the full pipeline (fetch real Estimate JSON → render →
+  upload → serve) is proven end-to-end against a real, disposable Postgres
+  instance with only the QuickBooks HTTP call faked at its exact boundary.
+  Confirming the rendered PDF for Deena Novak's actual estimates in the
+  live CRM is the remaining operator verification step.
+
+Regression coverage: `test/brandedEstimatePdf.test.js` (17 — the QB-fetch
+wrapper's success/circuit-open/failure/malformed-response branches; the
+extraction logic's full line-item/discount/tax/address/memo handling and
+its never-invent-missing-data guarantee; the formatting helpers; a real,
+unmocked PDF render proving a valid single-page output with no logo, a
+correct multi-page split with no phantom blank page from the footer bug
+above, and no throw on a content-free estimate);
+`test/estimatePdfSync.test.js` (rewritten, 7 tests — success through the
+new render pipeline, the circuit-breaker skip, a QB-fetch failure, a
+render failure, storage-not-configured, and no-qb-estimate-id, all still
+ending in the correct terminal status); `test/integration/handoffEstimatePdf.int.test.js`
+(updated — the end-to-end test now feeds a real Estimate JSON shape and
+asserts a real, valid `%PDF-`-prefixed buffer was uploaded, run against a
+real disposable Postgres instance including a real `company_settings`
+lookup). Full backend suite re-run clean (2117 pass, 0 fail, 1 pre-existing
+unrelated todo); `npm run build:exit` confirmed clean after the
+`CompanySettingsTab.jsx` edit.
