@@ -44,6 +44,15 @@ function serializeEstimate(row) {
     document_title: row.document_title,
     pdf_url: row.pdf_url,
     pdf_status: row.pdf_status,
+    // December 2026 "PDF badge shows ready but View PDF returns
+    // pdf_not_ready" fix: a row can have pdf_status='ready' from the OLD,
+    // pre-R2-storage code path (a bare proxy link, never actually
+    // persisted anywhere) with no pdf_storage_key — GET /:id/pdf already
+    // correctly 409s for that shape, but the frontend's badge/button logic
+    // only ever checked pdf_status/pdf_url, which this legacy shape still
+    // has. pdf_available is the ONE flag the frontend should trust: true
+    // only when the PDF is genuinely stored and servable right now.
+    pdf_available: row.pdf_status === 'ready' && !!row.pdf_storage_key,
     pdf_retry_count: row.pdf_retry_count || 0,
     pdf_fetched_at: row.pdf_fetched_at,
     qb_app_url: row.qb_app_url,

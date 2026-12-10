@@ -83,13 +83,22 @@ describe('HandoffEstimatesPanel — PDF view/download/retry (December 2026 "stuc
     id: 'est-ready', qb_estimate_id: 'QB1', qb_estimate_number: 'EST-100',
     sync_source: 'QuickBooks', match_status: 'matched', estimate_amount: 5000,
     estimate_date: '2026-10-01', document_title: 'Kitchen Remodel Estimate',
-    pdf_status: 'ready', pdf_url: '/api/v1/handoff-estimates/est-ready/pdf',
+    pdf_status: 'ready', pdf_url: '/api/v1/handoff-estimates/est-ready/pdf', pdf_available: true,
   };
   const pendingEstimate = {
-    ...readyEstimate, id: 'est-pending', pdf_status: 'pending', pdf_url: null,
+    ...readyEstimate, id: 'est-pending', pdf_status: 'pending', pdf_url: null, pdf_available: false,
   };
   const failedEstimate = {
-    ...readyEstimate, id: 'est-failed', pdf_status: 'failed', pdf_url: null,
+    ...readyEstimate, id: 'est-failed', pdf_status: 'failed', pdf_url: null, pdf_available: false,
+  };
+  // December 2026 production incident (Deena Novak's two estimates):
+  // pdf_status='ready' from the OLD, pre-R2-storage code path, with no
+  // file ever actually stored — the server now reports pdf_available:
+  // false for this shape, and the UI must treat it exactly like a failure
+  // (Retry PDF, never a green "ready" badge or View/Download buttons that
+  // 409 pdf_not_ready on click).
+  const staleReadyEstimate = {
+    ...readyEstimate, id: 'est-stale-ready', pdf_status: 'ready', pdf_available: false,
   };
 
   it('a ready estimate renders real View PDF / Download buttons, never the old bare QuickBooks-app link', async () => {
@@ -144,5 +153,31 @@ describe('HandoffEstimatesPanel — PDF view/download/retry (December 2026 "stuc
     const retryBtn = await screen.findByText('Retry PDF');
     retryBtn.click();
     await waitFor(() => expect(fetchEstimatePdf).toHaveBeenCalledWith('est-failed'));
+  });
+
+  it('a failed estimate shows exactly one action button, never both Save PDF and Retry PDF at once', async () => {
+    listEstimates.mockResolvedValue({ items: [failedEstimate] });
+    render(<HandoffEstimatesPanel lead={lead} onLeadUpdate={vi.fn()} />);
+    await screen.findByText('Retry PDF');
+    expect(screen.queryByText('Save PDF')).toBeNull();
+  });
+
+  it('a "ready" estimate with no file actually stored (pdf_available: false) never shows the green PDF badge or View/Download — only Retry PDF', async () => {
+    listEstimates.mockResolvedValue({ items: [staleReadyEstimate] });
+    render(<HandoffEstimatesPanel lead={lead} onLeadUpdate={vi.fn()} />);
+    await screen.findByText('Retry PDF');
+    expect(screen.queryByText('View PDF')).toBeNull();
+    expect(screen.queryByText('Download')).toBeNull();
+    expect(screen.queryByText('PDF')).toBeNull();
+  });
+
+  it('retrying a stale-ready estimate calls fetchEstimatePdf and reloads the list', async () => {
+    fetchEstimatePdf.mockResolvedValue({ ok: true, pdf_status: 'ready' });
+    listEstimates.mockResolvedValue({ items: [staleReadyEstimate] });
+    render(<HandoffEstimatesPanel lead={lead} onLeadUpdate={vi.fn()} />);
+    const retryBtn = await screen.findByText('Retry PDF');
+    retryBtn.click();
+    await waitFor(() => expect(fetchEstimatePdf).toHaveBeenCalledWith('est-stale-ready'));
+    await waitFor(() => expect(listEstimates.mock.calls.length).toBeGreaterThan(1));
   });
 });
