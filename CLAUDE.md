@@ -7308,18 +7308,25 @@ every path under it; no webhook or worker-secret path lives under
 different routers need genuinely different auth mechanisms, which is
 exactly `/api/v1` itself.
 
-**Not independently re-verified against live production data from this
-environment** (no production database access here): whether any real
-QuickBooks webhook delivery, Meta Lead Ads webhook, or website-lead
-webhook was actually dropped during the affected window — the QB
-inbound-reconcile cron failure is directly confirmed via Railway logs: the
-webhooks' identical exposure is a code-level deduction from the same
-unscoped-middleware mechanism, not independently observed from a specific
-failed webhook delivery log. Confirming no customer-facing data (a new
-website lead, a Meta lead, an SMS reply) was silently lost during the
-window is the remaining operator verification step — Intuit/Meta/Twilio's
-own webhook-delivery dashboards (if available) would show any failed
-deliveries during `2026-12-08T23:27Z`–deploy-of-this-fix.
+**CORRECTION (December 2026 QuickBooks-protection audit — this paragraph
+originally said the webhooks' exposure was an unverified code-level
+deduction; that is now independently confirmed, not merely deduced):**
+live Railway HTTP logs for `/api/v1/qb-webhook` during the exact incident
+window show two real Intuit webhook deliveries rejected with 401
+(`2026-12-09T03:46:57Z`, `2026-12-09T17:46:56Z`), proving the QuickBooks
+webhook genuinely was affected, not just theoretically exposed. No data
+was lost from this, though: the webhook's only role is to trigger an
+EARLY rescan — the QB Estimate Sync cron (confirmed, via the same log
+pull, to run entirely in-process rather than via an HTTP self-call, so it
+was **never** affected by this bug at all, and ran every 15 minutes
+throughout the incident with zero interruption) and the Inbound
+Reconciliation cron (which fully caught up via CDC the moment the fix
+deployed) are the documented, always-running recovery paths regardless of
+webhook delivery. Meta Lead Ads and website-lead webhook exposure during
+the same window remains an unverified, code-level deduction from the same
+mechanism — their own delivery logs were not pulled in this pass. See
+"QuickBooks-protection audit of the Email Campaigns feature" below for the
+full evidence trail.
 
 Regression coverage: `test/emailCampaignsAuthScoping.test.js` (new, 4
 tests — the exact production shape reproduced with both routers mounted
@@ -7761,3 +7768,204 @@ worker, cron, integration, deployment mechanism, or fallback/migration
 bridge. Base44-referencing comments and legacy column names (e.g.
 `legacy_base44_id`, `base44_entity_map`) document what was replaced or keep
 historical data readable; they are not live integration points.
+
+## QuickBooks-protection audit of the Email Campaigns feature (December 2026)
+
+**User concern**: after the Email Campaigns P0 middleware-scoping incident
+(see "SEVERE production incident" above), the business asked for a full
+audit of whether anything in the Email Campaigns implementation actually
+touched QuickBooks, and for QuickBooks to be completely isolated from
+general email campaigns going forward.
+
+**Confirmed via `git show --stat`/`git diff` on every Email Campaigns
+commit (`0152d07`, `d57a0ce`, `3c68f48`, and the P0 fix `6a616b2`), not
+assumed**: the ENTIRE feature's file list contains exactly one textual
+reference to "QuickBooks" anywhere — a code comment in
+`routes/emailCampaigns.js` explaining which *other*, unrelated routers the
+P0 bug was blocking (QuickBooks's cron among them), never a dependency,
+call, or import. The P0 fix itself is a single line
+(`router.use(requireAuth)` → `router.use(['/email-campaigns',
+'/email-campaign-templates'], requireAuth)`) — it never touched any
+`lib/qb*.js` file, `server.js`'s QB cron/route sections, a QB migration, a
+credential, a token, or an environment variable. **Nothing needed to be
+reverted** — the fix is exactly as narrow as it should be.
+
+**Accounting-integrity verification, via live Railway production logs
+(not assumed)**: pulled the full incident window
+(`2026-12-08T23:30Z`–`2026-12-09T20:45Z`, ~21 hours) for every QB-adjacent
+cron/webhook:
+- **QB Inbound Reconciliation** (Invoice/Payment CDC sync): every failed
+  tick 401'd in Express middleware *before* any database call — zero
+  writes attempted. The cursor simply didn't advance; the first successful
+  tick after the fix (`20:45:10Z`) resumed with the identical shape as
+  every tick before/after (`invoices_upserted=1 payments_upserted=1`). A
+  21-hour gap is nowhere near QuickBooks CDC's 30-day lookback cap, so
+  nothing was missed.
+- **QB Estimate Sync cron** (`[qb-cron]`/`[qb-sync]`): confirmed via code
+  read to be an in-process function call, never an HTTP self-call — it was
+  **never affected by the bug at all**, and live logs confirm it ran every
+  15 minutes throughout the entire incident with zero interruption
+  (`matched 24 ... errors 0` on every tick).
+- **QuickBooks webhook**: two real Intuit webhook deliveries WERE rejected
+  with 401 during the window (`03:46:57Z`, `17:46:56Z`, confirmed via HTTP
+  log). This is a genuine, confirmed impact — but the webhook's only job is
+  to trigger an early rescan; the always-running Estimate Sync cron
+  (unaffected) and the Inbound Reconciliation cron (fully caught up via
+  CDC) are the documented authoritative recovery paths, so no data was
+  lost — at most two changes landed on the next scheduled tick instead of
+  near-instantly.
+
+**Conclusion: no QuickBooks financial record was modified, and no
+estimate/invoice/payment/customer record was lost or duplicated by this
+incident.**
+
+### Pre-existing, UNRELATED finding: 15 duplicate `qb_estimate_id` rows in `handoff_estimates`
+
+While investigating the above, production logs
+(`[qb-sync] N handoff_estimates rows already share qb_estimate_id=X —
+pre-existing duplicate, not created by this tick. Using the most recent.`)
+surfaced that 15 distinct `qb_estimate_id` values currently have more than
+one `handoff_estimates` row (two each for ids 41, 46, 48, 71, 72, 78, 100 —
+`100` and a few others have as many as 15 duplicate rows; 2 each for 473,
+489, 493, 500, 628, 631, 633, 642, 674, 675, 677, 678, 679, 681). **This
+condition is confirmed pre-existing and entirely unrelated to Email
+Campaigns or its P0 bug** — the identical set of duplicate ids with the
+identical counts was already present in production logs on **December 7,
+2026**, a full day before Email Campaigns ever deployed.
+
+The existing sync code (`server.js#runQbEstimateSyncInner`) already
+self-diagnoses this (the log line above) and handles it safely — it always
+picks the most-recently-updated row as the one to update, never corrupts
+matching, and estimate sync continues to report `errors 0` on every tick.
+**Per explicit instruction, this is documented for future investigation
+only — no record has been deleted, merged, or modified.** A likely next
+step (not performed here) would be a read-only audit script, in the
+established `scripts/audit*.js` report-first convention, that lists every
+affected `qb_estimate_id`, its duplicate rows' `lead_id`/`match_method`/
+`created_at`, and whether any already have DIVERGENT lead attributions
+(the higher-risk case, versus two rows that happen to agree) before any
+`--apply`-gated cleanup is considered.
+
+## Email Campaigns: Google Contacts recipient source (December 2026)
+
+Per explicit business request, following the QuickBooks-protection audit
+above: general Email Campaigns must reach the CRM's **entire** business
+contact database, not only CRM leads — explicitly including every contact
+reachable through this installation's existing, already-authorized Google
+Contacts / Google People API integration, **with zero QuickBooks
+involvement of any kind** (confirmed: no file this feature touches
+references QuickBooks at all).
+
+- **No new Google permission was requested or needed.** The existing
+  domain-wide-delegation service account
+  (`lib/googleContactsClient.js#getAccessToken`, `GOOGLE_SERVICE_ACCOUNT_KEY`
+  + the `https://www.googleapis.com/auth/contacts` scope — the SAME grant
+  the existing per-lead contact sync already uses) already covers reading:
+  `people.connections.list` is a GET, and the `contacts` scope is a
+  superset that includes read access. `lib/googleContactsBulkFetch.js`
+  (new) adds exactly one function, `listAllContacts(subEmail)` — a
+  paginated `people.connections.list` call, reusing the existing
+  `getAccessToken` verbatim, never a new auth path. **Strictly read-only**:
+  this file calls no Google write-verb endpoint at all, confirmed by a
+  source-level regression guard (`test/googleContactsBulkFetch.test.js`).
+- **Which Google account(s) are actually read — answered explicitly,
+  never silently assumed to be one account**: this CRM's existing per-lead
+  Google Contacts sync (`lib/googleContactsOutbox.js`) does NOT write every
+  contact into one shared mailbox — it impersonates each lead's OWN
+  ASSIGNED REP via domain-wide delegation, falling back to
+  `GOOGLE_CONTACTS_SUB` only for an unowned lead. So this business's real
+  Google contact data is, by this CRM's own pre-existing design, spread
+  across every active rep's individual Workspace mailbox — reading only
+  one account would silently miss everything that synced into a rep's own
+  Contacts. `lib/emailCampaignGoogleContacts.js` (new) therefore queries:
+  every ACTIVE `owners` row's email (the same authoritative rep list every
+  other CRM feature already uses) PLUS the configured `GOOGLE_CONTACTS_SUB`
+  fallback mailbox, deduplicated. `getMailboxStatuses()` reports each
+  mailbox INDIVIDUALLY (reachable or not, and its real contact count) via a
+  new, admin-gated, on-demand endpoint
+  (`GET /api/v1/email-campaigns/google-contacts-status`) and CRM panel
+  ("Check Google Accounts") — a mailbox lacking domain-wide-delegation
+  access reports `contacts_scope_not_configured` individually, never
+  silently hidden behind a healthy-looking aggregate, and one unreachable
+  mailbox never hides the contacts of another that works.
+- **Three simple recipient-source options**, exactly as requested: "All
+  Contacts — CRM + Google Contacts" (default, `source: 'both'`), "CRM
+  Contacts Only" (`source: 'crm'`), "Google Contacts Only"
+  (`source: 'google'`) — stored in the existing `recipient_filter.source`
+  field (default `'both'` when unset, so every pre-existing campaign keeps
+  working unchanged). `source: 'crm'` never calls Google at all (confirmed
+  by a dedicated test); `source: 'google'` never queries the `leads` table
+  at all.
+- **Combine and deduplicate by normalized email, CRM wins an overlap**:
+  `lib/emailCampaignRecipients.js#resolveCandidates` merges the CRM-leads
+  query and the Google-contacts aggregate into one list, deduplicated by
+  lowercased email — a contact that is BOTH a CRM lead and someone's
+  Google Contact keeps the CRM record (richer, real lead data: status,
+  region, project type) and the Google copy is counted as an eliminated
+  duplicate, never a second row.
+- **All CRM lead statuses are included, unconditionally, by design that
+  already existed**: `scope: 'all_leads'` has zero status filtering in its
+  SQL (`buildCandidateQuery`) — Sold, Lost, Closed Lost, DNQ, New, every
+  status is already eligible; this needed no code change, only
+  confirmation via direct code read.
+- **Schema change required, and why** (`db/migrations/
+  2026-95-email-campaign-google-contacts.sql`): `email_campaign_recipients.lead_id`
+  is now nullable (a Google-only contact has no CRM lead to reference at
+  all), with new `source` (`'crm'|'google'`), `google_resource_name`, and
+  `google_source_mailbox` columns (diagnostic only — never used for
+  matching). The table's uniqueness moved from `(campaign_id, lead_id)` to
+  `(campaign_id, lower(email))` — email is the real identity/dedup key
+  across both sources, and two NULL `lead_id` rows would never have
+  collided under the old constraint. **Consequence**: because only ONE row
+  per email can now ever exist, a duplicate loser (whichever source it
+  came from) is no longer itself a separate, visible persisted row the way
+  a CRM-only duplicate used to be — a new
+  `email_campaigns.recipient_build_summary` JSONB column captures the raw
+  per-source counts and the eliminated-duplicate count at build time
+  instead (since the persisted table only ever holds deduped survivors),
+  surfaced by the existing `getRecipientCounts()` function as
+  `crm_count`/`google_count`/`duplicate_count`/`excluded_count`/
+  `final_count` — exactly the "CRM contact count / Google contact count /
+  Duplicate count / Excluded count / Final unique eligible recipient
+  count" breakdown requested, shown before every send alongside the full
+  recipient list (now with a visible Source column, CRM vs. Google).
+- **Existing safeguards continue to apply automatically, unchanged**:
+  suppression/unsubscribe/hard-bounce checks, invalid-email exclusion, and
+  manual per-recipient exclusion all run over the COMBINED list identically
+  regardless of source — a Google-sourced recipient who previously
+  unsubscribed from a campaign is suppressed exactly like a CRM lead would
+  be, with zero source-specific carve-out.
+- **No Google Contact is ever created, modified, or deleted by this
+  feature** — confirmed by source-level guards in both
+  `test/googleContactsBulkFetch.test.js` and
+  `test/emailCampaignGoogleContacts.test.js` asserting neither file ever
+  references a Google People API write method.
+
+Regression coverage: `test/googleContactsBulkFetch.test.js` (6 — pagination,
+email-only filtering, the `CONTACTS_SCOPE_NOT_CONFIGURED` passthrough, an
+API-level failure's clear error message, the page-count safety cap, and the
+read-only source guard); `test/emailCampaignGoogleContacts.test.js` (7 —
+the configured-mailbox list including dedup with the fallback, the
+no-active-owners-fallback-alone case, per-mailbox status reporting with one
+unreachable account never hiding another, cross-mailbox aggregation/dedup,
+a mailbox failure never dropping other mailboxes' contacts, and the
+write-method source guard); `test/emailCampaignRecipients.test.js` (rewritten
+for the new `{results, summary}` return shape — CRM-only/Google-only/both-
+source resolution, the cross-source dedup with CRM winning, the persisted
+build-summary shape, and the extended `getRecipientCounts` fields);
+`test/integration/emailCampaigns.int.test.js` (+3 new real-Postgres/real-HTTP
+tests — a Google-only build persisting a nullable-`lead_id` row with the
+correct `source`/`google_resource_name`/`google_source_mailbox`, a CRM+Google
+overlap resolving to one CRM-sourced row with the duplicate correctly
+counted, and the `google-contacts-status` endpoint's admin gating and
+per-mailbox reachability — plus the 2 pre-existing tests updated for the
+new email-based uniqueness, since a duplicate loser is no longer a
+separate persisted row). `crm-frontend/src/pages/EmailCampaignDetail.test.jsx`
+(+5 — the CRM/Google/Duplicate/Excluded/Final breakdown tiles, the 3-option
+source selector defaulting to "both" and sending the right filter value on
+rebuild, the on-demand (never auto-fetched) Google Contacts status panel
+and its per-mailbox reachability display, the panel being hidden entirely
+for CRM-only, and the recipient table's new Source column). Full backend
+suite (2078 pass, 0 fail, 1 pre-existing unrelated todo) and full frontend
+suite (638 pass) re-run clean with every change in this section applied;
+`npm run build:exit` confirmed clean.

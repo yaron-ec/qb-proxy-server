@@ -8,6 +8,7 @@
  *   GET    /api/v1/email-campaigns
  *   POST   /api/v1/email-campaigns
  *   GET    /api/v1/email-campaigns/filter-options
+ *   GET    /api/v1/email-campaigns/google-contacts-status    (December 2026 — read-only mailbox reachability check)
  *   GET    /api/v1/email-campaigns/:id
  *   PUT    /api/v1/email-campaigns/:id
  *   DELETE /api/v1/email-campaigns/:id                      (draft only)
@@ -38,6 +39,7 @@ const engine = require('../lib/emailCampaignEngine');
 const templates = require('../lib/emailCampaignTemplates');
 const campaignTemplates = require('../lib/emailCampaignTemplates');
 const recipientsLib = require('../lib/emailCampaignRecipients');
+const googleContacts = require('../lib/emailCampaignGoogleContacts');
 const { REGION_LABELS } = require('../lib/emailCampaignRegion');
 const crmUrl = require('../lib/crmUrl');
 
@@ -98,6 +100,19 @@ router.get('/email-campaigns/filter-options', requireCampaignManager, async (req
       regions: Object.entries(REGION_LABELS).map(([value, label]) => ({ value, label })),
     });
   } catch (e) { logAndRespondUnexpectedError(e, res, 'filter options'); }
+});
+
+// ── Google Contacts status — "confirm which Google accounts and contact
+// collections are accessible" (December 2026). Purely read-only: calls
+// only googleContactsBulkFetch#listAllContacts (a GET). Deliberately NOT
+// cached — this is an explicit, on-demand admin check, not a page-load
+// call, so it always reflects live reachability rather than a stale
+// snapshot.
+router.get('/email-campaigns/google-contacts-status', requireCampaignManager, async (req, res) => {
+  try {
+    const status = await googleContacts.getMailboxStatuses();
+    res.json(status);
+  } catch (e) { logAndRespondUnexpectedError(e, res, 'google contacts status'); }
 });
 
 // ── Campaign CRUD ──────────────────────────────────────────────────────────
