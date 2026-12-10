@@ -47,11 +47,13 @@ const MODULE_LABELS = {
   signnow: "SignNow", handoff: "Handoff (Direct API)",
   handoff_estimates_sync: "Handoff Estimates (via QuickBooks)",
   meta: "Meta / Facebook Lead Ads", sms: "Twilio (SMS)", website_intake: "Website Lead Intake",
+  database_backup: "Database Backup",
 };
 
 const MODULE_ORDER = [
   "quickbooks", "gmail", "google_calendar", "google_contacts", "google_sheets_export",
   "signnow", "handoff", "handoff_estimates_sync", "meta", "sms", "website_intake",
+  "database_backup",
 ];
 
 function fmt(ts) {
@@ -179,6 +181,22 @@ function IntegrationCard({ moduleKey, data }) {
               </span>
             </div>
             <div>Last webhook-triggered sync: {fmt(data.webhook_sync.last_triggered_at)}</div>
+          </div>
+        )}
+        {moduleKey === "database_backup" && data.backup_info && (
+          <div className="text-xs rounded-md px-2.5 py-2 leading-snug bg-slate-50 text-slate-600 space-y-1">
+            <div>Retention: {data.backup_info.retention_days ?? 30} days</div>
+            <div>Last successful backup: {fmt(data.backup_info.last_success_at)}</div>
+            <div>Last attempted backup: {fmt(data.backup_info.last_attempt_at)}</div>
+            {data.backup_info.last_success_at && (
+              <div>
+                {data.backup_info.last_table_count ?? 0} tables · {data.backup_info.last_row_count ?? 0} rows ·{" "}
+                {data.backup_info.last_size_bytes ? `${(data.backup_info.last_size_bytes / 1024 / 1024).toFixed(2)} MB` : "—"} (encrypted)
+              </div>
+            )}
+            {data.backup_info.last_error && (
+              <div className="text-amber-700">Most recent error: {data.backup_info.last_error}</div>
+            )}
           </div>
         )}
         {data.recency && moduleKey === "sms" && (

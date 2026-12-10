@@ -3078,4 +3078,40 @@ app.listen(PORT, async () => {
     });
     console.log('[proxy] Email Campaigns send cron scheduled every minute');
   }
+
+  // ── Automated daily database backup (December 2026) ──────────────────────
+  // Railway's native Postgres backup requires a Pro-plan upgrade; this is
+  // the requested alternative built entirely on infrastructure already in
+  // place (the pg driver + the existing R2 bucket). See
+  // lib/databaseBackup.js's own header for the full design (data-only dump,
+  // AES-256-GCM encryption, 30-day retention, restore-ordering strategy).
+  // Scheduled at an off-peak, non-round-minute time to avoid any coincidence
+  // with another cron's own :00/:15/:30/:45 ticks.
+  if (cronLib) {
+    cronLib.schedule('37 3 * * *', async () => {
+      try {
+        await require('./lib/databaseBackup').createBackup({ log: (msg) => console.log(msg) });
+      } catch (e) {
+        console.error('[db-backup] daily cron tick failed (non-fatal):', e.message);
+      }
+    });
+    console.log('[proxy] Database backup cron scheduled daily at 03:37 UTC');
+  }
+
+  // One-time, idempotent boot check: if NO backup has ever succeeded (e.g.
+  // this feature was just deployed), create the first one immediately
+  // rather than waiting up to 24 hours for the next cron tick. Safe to run
+  // on every boot — once a real success is recorded, this becomes a no-op.
+  try {
+    const databaseBackup = require('./lib/databaseBackup');
+    const status = await databaseBackup.getBackupStatus();
+    if (status.configured && !status.last_success_at) {
+      console.log('[proxy] No successful database backup on record — creating the first one now.');
+      databaseBackup.createBackup({ log: (msg) => console.log(msg) }).catch((e) => {
+        console.error('[proxy] Initial database backup failed (non-blocking):', e.message);
+      });
+    }
+  } catch (e) {
+    console.error('[proxy] Initial database backup check failed (non-blocking):', e.message);
+  }
 });

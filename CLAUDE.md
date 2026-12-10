@@ -7137,6 +7137,70 @@ treat it as one); `test/integration/auditFollowUpAppointmentDrift.int.test.js`
 behavioral drift). Full backend suite re-run clean (2087 pass, 0 fail, 1
 pre-existing unrelated todo).
 
+## Automated encrypted Postgres backups to R2 (`lib/databaseBackup.js`, December 2026)
+
+Railway's native Postgres backup requires a Pro-plan upgrade; this is the
+alternative, built entirely on infrastructure already in place (the `pg`
+driver + the existing R2 bucket, `lib/r2Client.js`). **Backs up DATA
+only, never schema** — the schema is already perfectly reproducible from
+this repo's own `db/migrate.js` + `db/migrations/*.sql`, so backing up
+data onto a fresh, already-migrated schema is simpler and needs no
+`pg_dump`/`pg_restore` binary at all (this backend's real production
+build uses Railway's RAILPACK builder, not the repo's root `Dockerfile` —
+confirmed via `describe-service` — so a Dockerfile-based system-package
+install would have had zero effect on the real image).
+
+- **Format**: JSON (one array of rows per table) -> gzip -> AES-256-GCM
+  encrypt under a dedicated `BACKUP_ENCRYPTION_KEY` (deliberately separate
+  from `ENCRYPTION_KEY`/`ENCRYPTION_KEY_V2`) -> one binary R2 object at
+  `backups/postgres/<ISO-timestamp>.bak`. GCM's built-in auth tag means a
+  corrupted/tampered backup fails to decrypt loudly rather than silently
+  restoring wrong data (`test/databaseBackup.test.js`'s tamper test).
+- **Schedule**: a daily cron (03:37 UTC, `server.js`) plus a one-time
+  boot-time catch-up if no backup has EVER succeeded. 30-day retention,
+  enforced after every successful run via the new
+  `lib/r2Client.js#listObjectsWithPrefix`/`getObjectBuffer` helpers.
+- **Restore ordering without `pg_dump`/`pg_restore`**: tries
+  `SET session_replication_role = replica` first (standard Postgres
+  bulk-load technique, works regardless of table order); falls back
+  automatically to a multi-pass retry loader (skip a table on a
+  foreign-key violation, retry until a full pass makes zero progress) if
+  the connecting role lacks that privilege. `restoreBackupFromR2` takes an
+  explicit target `pg.Pool` — it can never implicitly restore over this
+  process's own production `db/client.js` pool.
+- **Failure alerting**: reuses the existing staff `SYSTEM_FAILURE`
+  broadcast (`notificationPreferences`/`notificationRecipients`,
+  currently Michelle+Yaron per migration `2026-69`) — no new notification
+  mechanism.
+- **System Health**: a new "Database Backup" card
+  (`lib/systemHealthChecks.js#checkDatabaseBackup`,
+  `crm-frontend/src/pages/SystemHealth.jsx`) shows last success/attempt,
+  table/row/byte counts, and any recent error; flags DEGRADED if the last
+  success is over 36h old (the daily cron may not be running) — never
+  silently reports healthy from an env var existing alone.
+- **Verified (not merely designed)**: `test/integration/databaseBackup.int.test.js`
+  proves the FULL pipeline — real dump of the live schema, encrypt,
+  upload (to an in-memory R2 stand-in, since no real R2 credentials exist
+  in this environment), download, decrypt, restore — into a **genuinely
+  separate, throwaway Postgres database** created and dropped by the test
+  itself (never the shared test database, never anything resembling
+  production), including a case with two FK-related tables deliberately
+  listed in the WRONG order to prove the restore doesn't depend on dump
+  order. See `docs/DATABASE_BACKUP_RECOVERY.md` for the full,
+  operator-run disaster-recovery procedure.
+- **Not yet verified against the real Railway R2 bucket from this
+  environment** (no live R2 credentials here) — confirming the first real
+  production backup actually appears in the bucket, and that System
+  Health's card shows a recent success, is the remaining operator
+  verification step once `BACKUP_ENCRYPTION_KEY` is set and this deploys.
+
+Regression coverage: `test/databaseBackup.test.js` (10 — pure
+crypto/compression/key-format round-trip and tamper-detection tests, plus
+`checkDatabaseBackup`'s full state matrix); `test/integration/databaseBackup.int.test.js`
+(6, real Postgres — not-configured no-op, a real dump/encrypt/upload
+round-trip, retention cleanup, a genuine dump failure correctly recorded
+and alerting staff, and the two restore-pipeline tests described above).
+
 ## Appointment/Follow-Up sync fixes — "Murray Davis" false mismatch + "Saleem Sheriff" stale reverse sync + obsolete post-appointment QB sync job (December 2026)
 
 Three related production reports on the Follow-Up <-> Appointment sync
