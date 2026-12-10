@@ -2814,6 +2814,21 @@ app.listen(PORT, async () => {
     console.error('[proxy] Startup token load failed:', e.message);
   }
 
+  // December 2026: one-time, idempotent boot seed of the approved holiday
+  // campaign (template + draft campaign row) — see
+  // lib/seedHolidayCampaignDraft.js for the shared logic and why this runs
+  // here rather than only via its manual CLI script: no production
+  // database credential is available outside this deploy pipeline to run
+  // that script by hand. Safe to run on every boot — it only creates the
+  // template/campaign once and refreshes their content in place while
+  // still draft/scheduled; it never sends, approves, or schedules
+  // anything, and a failure here never blocks the server from starting.
+  try {
+    await require('./lib/seedHolidayCampaignDraft').ensureHolidayCampaignSeeded();
+  } catch (e) {
+    console.error('[proxy] Holiday campaign seed failed (non-blocking):', e.message);
+  }
+
   // ── QB Estimate Sync Cron ─────────────────────────────────────────────────
   // On by default (every 15 min: estimates sync + PDF fetch) — the sole
   // scheduled Estimate sync in production, same as the unconditional QB
