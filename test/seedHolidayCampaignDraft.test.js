@@ -66,12 +66,15 @@ test('creates the template and a brand-new draft campaign when neither exists ye
   }
 });
 
-test('is idempotent: refreshes an existing draft campaign in place rather than creating a duplicate', async () => {
+test('is idempotent: refreshes an existing draft campaign in place rather than creating a duplicate (content actually drifted)', async () => {
   let updateTemplateCalls = 0;
   let updateCampaignCalls = 0;
   let createTemplateCalls = 0;
   let createCampaignCalls = 0;
   const restoreTemplates = stub('../lib/emailCampaignTemplates', {
+    // No subject/body_html/etc on the stub row at all -> always counts as
+    // "content differs" from the real holidayContent, so the refresh path
+    // is exercised deterministically regardless of the real copy's text.
     listTemplates: async () => [{ id: 'tpl-existing', name: '2026 Christmas, Hanukkah & New Year Greeting' }],
     createTemplate: async () => { createTemplateCalls++; return { id: 'should-not-happen' }; },
     updateTemplate: async () => { updateTemplateCalls++; },
@@ -98,7 +101,51 @@ test('is idempotent: refreshes an existing draft campaign in place rather than c
   }
 });
 
-test('never touches a campaign that already progressed past draft/scheduled', async () => {
+test('skips the write entirely when a draft campaign/template already match the current content (no-op boot)', async () => {
+  const holidayContent = require('../lib/emailCampaignHolidayContent');
+  let updateTemplateCalls = 0;
+  let updateCampaignCalls = 0;
+  const matchingTemplateRow = {
+    id: 'tpl-existing', name: holidayContent.name,
+    subject: holidayContent.subject, body_html: holidayContent.bodyHtml,
+    body_text: holidayContent.bodyText, preheader: holidayContent.preheader,
+  };
+  const matchingCampaignRow = {
+    id: 'camp-existing', name: '2026 Christmas, Hanukkah & New Year Greeting', status: 'draft',
+    subject: holidayContent.subject, body_html: holidayContent.bodyHtml,
+    body_text: holidayContent.bodyText, preheader: holidayContent.preheader,
+  };
+  const restoreTemplates = stub('../lib/emailCampaignTemplates', {
+    listTemplates: async () => [matchingTemplateRow],
+    createTemplate: async () => { throw new Error('must not create'); },
+    updateTemplate: async () => { updateTemplateCalls++; },
+  });
+  const restoreEngine = stub('../lib/emailCampaignEngine', {
+    listCampaigns: async () => [matchingCampaignRow],
+    createCampaign: async () => { throw new Error('must not create a competing campaign'); },
+    updateCampaign: async () => { updateCampaignCalls++; },
+    getCampaign: async () => { throw new Error('must not fetch — no update was made'); },
+  });
+  try {
+    const { ensureHolidayCampaignSeeded } = freshModule();
+    const logs = [];
+    const result = await ensureHolidayCampaignSeeded({ log: (m) => logs.push(m) });
+
+    assert.strictEqual(updateTemplateCalls, 0, 'identical content must never trigger a write');
+    assert.strictEqual(updateCampaignCalls, 0, 'identical content must never trigger a write');
+    assert.strictEqual(result.campaign.status, 'draft');
+    assert.ok(logs.some((l) => /already matches the current approved content — no change made/.test(l)));
+  } finally {
+    restoreTemplates();
+    restoreEngine();
+  }
+});
+
+test('PRODUCTION INCIDENT REGRESSION: never touches a SCHEDULED campaign, even if content has drifted', async () => {
+  // This is the exact incident: a campaign the user approved and scheduled
+  // for Dec 10 9am Pacific must never be silently reverted to draft by a
+  // routine deploy's boot-time seed, regardless of whether the template
+  // content changed in the meantime.
   let updateCampaignCalls = 0;
   const restoreTemplates = stub('../lib/emailCampaignTemplates', {
     listTemplates: async () => [{ id: 'tpl-existing', name: '2026 Christmas, Hanukkah & New Year Greeting' }],
@@ -106,22 +153,57 @@ test('never touches a campaign that already progressed past draft/scheduled', as
     updateTemplate: async () => {},
   });
   const restoreEngine = stub('../lib/emailCampaignEngine', {
-    listCampaigns: async () => [{ id: 'camp-existing', name: '2026 Christmas, Hanukkah & New Year Greeting', status: 'completed' }],
+    listCampaigns: async () => [{
+      id: 'camp-scheduled', name: '2026 Christmas, Hanukkah & New Year Greeting', status: 'scheduled',
+      approved_by: 'yaron@ecconstructiongroup.com', scheduled_at: '2026-12-10T17:00:00.000Z',
+    }],
     createCampaign: async () => { throw new Error('must not create a competing campaign'); },
     updateCampaign: async () => { updateCampaignCalls++; },
-    getCampaign: async () => { throw new Error('must not fetch'); },
+    getCampaign: async () => { throw new Error('must not fetch — a scheduled campaign is never touched'); },
   });
   try {
     const { ensureHolidayCampaignSeeded } = freshModule();
     const logs = [];
     const result = await ensureHolidayCampaignSeeded({ log: (m) => logs.push(m) });
 
-    assert.strictEqual(updateCampaignCalls, 0, 'a completed campaign must never be modified');
-    assert.strictEqual(result.campaign.status, 'completed');
-    assert.ok(logs.some((l) => /NOT editable, making NO change/.test(l)));
+    assert.strictEqual(updateCampaignCalls, 0, 'a scheduled campaign must NEVER be reverted to draft by the boot-time seed');
+    assert.strictEqual(result.campaign.status, 'scheduled');
+    assert.strictEqual(result.campaign.approved_by, 'yaron@ecconstructiongroup.com');
+    assert.strictEqual(result.campaign.scheduled_at, '2026-12-10T17:00:00.000Z');
+    assert.ok(logs.some((l) => /COMPLETELY UNTOUCHED/.test(l)));
+    assert.ok(logs.some((l) => /reflects a human's own prior action, untouched by this run/.test(l)));
   } finally {
     restoreTemplates();
     restoreEngine();
+  }
+});
+
+test('never touches a campaign that already progressed past draft (sending/completed/cancelled)', async () => {
+  for (const status of ['sending', 'completed', 'cancelled']) {
+    let updateCampaignCalls = 0;
+    const restoreTemplates = stub('../lib/emailCampaignTemplates', {
+      listTemplates: async () => [{ id: 'tpl-existing', name: '2026 Christmas, Hanukkah & New Year Greeting' }],
+      createTemplate: async () => { throw new Error('must not create'); },
+      updateTemplate: async () => {},
+    });
+    const restoreEngine = stub('../lib/emailCampaignEngine', {
+      listCampaigns: async () => [{ id: 'camp-existing', name: '2026 Christmas, Hanukkah & New Year Greeting', status }],
+      createCampaign: async () => { throw new Error('must not create a competing campaign'); },
+      updateCampaign: async () => { updateCampaignCalls++; },
+      getCampaign: async () => { throw new Error('must not fetch'); },
+    });
+    try {
+      const { ensureHolidayCampaignSeeded } = freshModule();
+      const logs = [];
+      const result = await ensureHolidayCampaignSeeded({ log: (m) => logs.push(m) });
+
+      assert.strictEqual(updateCampaignCalls, 0, `a ${status} campaign must never be modified`);
+      assert.strictEqual(result.campaign.status, status);
+      assert.ok(logs.some((l) => /COMPLETELY UNTOUCHED/.test(l)));
+    } finally {
+      restoreTemplates();
+      restoreEngine();
+    }
   }
 });
 
