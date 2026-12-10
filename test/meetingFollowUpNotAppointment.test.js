@@ -211,9 +211,16 @@ test('9. No backend runtime code selects on follow_up_type = Meeting (SQL or JS)
   // bugs read a Meeting follow-up AS an appointment; these read the
   // follow-up ALONGSIDE the appointment to keep the two from drifting
   // apart (or to warn when they already have).
+  // lib/followUpAppointmentDriftRepair.js is a SIXTH carve-out, for the
+  // identical reason as routes/leads.js/bookingService.js above: it reads
+  // follow_up_type === 'Meeting' purely to find leads whose Meeting
+  // follow-up already drifted from its tracked appointment (the one-time,
+  // idempotent backfill for the Saleem Sheriff shape — see that file's own
+  // header), never to block availability, create a route stop, or
+  // influence booking/write-conflict logic.
   const ALLOWED = [
     'lib/booking/availabilityService.js', 'routes/routing.js', 'lib/booking/appointmentWriter.js',
-    'routes/leads.js', 'lib/booking/bookingService.js',
+    'routes/leads.js', 'lib/booking/bookingService.js', 'lib/followUpAppointmentDriftRepair.js',
   ];
   const offenders = [];
   for (const f of runtimeFiles()) {

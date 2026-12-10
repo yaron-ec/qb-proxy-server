@@ -2839,6 +2839,26 @@ app.listen(PORT, async () => {
     console.error('[proxy] Holiday campaign seed failed (non-blocking):', e.message);
   }
 
+  // December 2026: one-time, idempotent boot repair for leads whose
+  // Meeting Follow-Up went stale relative to a rescheduled Appointment
+  // before the live reverse-sync fix existed (Saleem Sheriff's own lead
+  // still showed the mismatch warning weeks after that fix shipped,
+  // because scripts/auditFollowUpAppointmentDrift.js was built and tested
+  // but never actually run against production — see
+  // lib/followUpAppointmentDriftRepair.js for why this runs here). Only
+  // ever touches CONFIRMED_STALE records (objective reschedule-history
+  // evidence); AMBIGUOUS ones are only logged for human review, never
+  // guessed at. Safe to run on every boot — an already-repaired lead
+  // simply stops matching the candidate query.
+  try {
+    await require('./lib/followUpAppointmentDriftRepair').runRepair({
+      apply: true,
+      log: (msg) => console.log(`[proxy] ${msg}`),
+    });
+  } catch (e) {
+    console.error('[proxy] Follow-up/appointment drift repair failed (non-blocking):', e.message);
+  }
+
   // ── QB Estimate Sync Cron ─────────────────────────────────────────────────
   // On by default (every 15 min: estimates sync + PDF fetch) — the sole
   // scheduled Estimate sync in production, same as the unconditional QB
