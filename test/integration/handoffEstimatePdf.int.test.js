@@ -142,24 +142,32 @@ test('GET / (list) — pdf_available is true only once pdf_storage_key is actual
   assert.strictEqual(item.pdf_available, true);
 });
 
-test('fetchAndStoreEstimatePdf end-to-end: real DB row transitions pending -> ready with a real stored key', { skip }, async () => {
+test('fetchAndStoreEstimatePdf end-to-end: real DB row transitions pending -> ready with a real BRANDED stored key (December 2026 branded-PDF follow-up)', { skip }, async () => {
   const { rows } = await db.query(
     `INSERT INTO handoff_estimates (customer_name, qb_estimate_id, pdf_status)
      VALUES ('Test Customer', 'qb-e2e-1', 'pending') RETURNING *`);
   const estimateRow = rows[0];
   const origIsConfigured = r2Client.isConfigured;
   const origUpload = r2Client.uploadBufferAtKey;
+  let uploadedBuffer = null;
   r2Client.isConfigured = () => true;
-  r2Client.uploadBufferAtKey = async () => {};
+  r2Client.uploadBufferAtKey = async (key, buf) => { uploadedBuffer = buf; };
   try {
-    const fakePdfBytes = Buffer.from('%PDF-1.4 fake estimate pdf');
+    // The real Estimate JSON QuickBooks returns — no raw PDF bytes at all
+    // anymore; fetchAndStoreEstimatePdf now renders the branded PDF itself
+    // from this data via lib/brandedEstimatePdf.js.
+    const fakeEstimateJson = {
+      Estimate: {
+        Id: 'qb-e2e-1', DocNumber: 'HNDF-EST-E2E', TxnDate: '2026-12-06',
+        CustomerRef: { name: 'Test Customer' },
+        Line: [{ DetailType: 'SalesItemLineDetail', Description: 'Work', Amount: 500, SalesItemLineDetail: { Qty: 1, UnitPrice: 500 } }],
+        TotalAmt: 500,
+      },
+    };
     const result = await estimatePdfSync.fetchAndStoreEstimatePdf({
       estimateRow,
       qbApiRequest: async () => ({
-        res: {
-          ok: true, status: 200,
-          arrayBuffer: async () => fakePdfBytes.buffer.slice(fakePdfBytes.byteOffset, fakePdfBytes.byteOffset + fakePdfBytes.byteLength),
-        },
+        res: { ok: true, status: 200, json: async () => fakeEstimateJson },
       }),
       qbApiBase: 'https://fake-qb', qbEnvironment: 'sandbox',
     });
@@ -169,6 +177,11 @@ test('fetchAndStoreEstimatePdf end-to-end: real DB row transitions pending -> re
     assert.strictEqual(after[0].pdf_status, 'ready');
     assert.strictEqual(after[0].pdf_storage_key, 'estimates/qb-e2e-1/estimate.pdf');
     assert.ok(after[0].pdf_url.includes('/handoff-estimates/'));
+    // Confirm a REAL, valid PDF was rendered and uploaded — not QuickBooks'
+    // own bytes (there were none to pass through), and not empty.
+    assert.ok(Buffer.isBuffer(uploadedBuffer));
+    assert.strictEqual(uploadedBuffer.subarray(0, 5).toString(), '%PDF-');
+    assert.ok(uploadedBuffer.length > 500);
   } finally {
     r2Client.isConfigured = origIsConfigured;
     r2Client.uploadBufferAtKey = origUpload;

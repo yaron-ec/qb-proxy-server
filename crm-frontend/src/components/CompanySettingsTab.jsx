@@ -86,6 +86,10 @@ export default function CompanySettingsTab() {
             <Field label="City" value={form.company_city || ""} onChange={v => set("company_city", v)} />
             <Field label="State" value={form.company_state || ""} onChange={v => set("company_state", v)} />
             <Field label="ZIP Code" value={form.company_zip || ""} onChange={v => set("company_zip", v)} />
+            <div>
+              <Field label="Contractor License Number" value={form.contractor_license_number || ""} onChange={v => set("contractor_license_number", v)} />
+              <p className="text-xs text-slate-400 mt-1">Shown on the CRM-generated branded estimate PDF (e.g. "1132619" for a California CSLB number).</p>
+            </div>
             <Field label="Company Logo URL" type="url" value={form.company_logo_url || ""} onChange={v => set("company_logo_url", v)} />
             <div>
               <label className="block text-xs font-semibold text-slate-600 mb-1">Brand Primary Color</label>

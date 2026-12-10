@@ -69,6 +69,10 @@ function serializeSettings(row) {
     default_owner_email: row.default_owner_email || null,
     default_owner_name: row.default_owner_name || null,
     protected_admin_emails: row.protected_admin_emails || [],
+    // Branded estimate PDF feature (migration 2026-96) — displayed on the
+    // CRM-generated document for a California-licensed contractor. NULL
+    // means not yet configured, never a fabricated number.
+    contractor_license_number: row.contractor_license_number || null,
     created_date: row.created_at,
     updated_date: row.updated_at,
   };
@@ -82,7 +86,7 @@ const FIELDS = [
   'legal_name', 'dba', 'company_slug', 'currency', 'favicon_url', 'brand_primary_color',
   'timezone', 'locale', 'business_hours', 'appointment_travel_buffer_minutes', 'enabled_modules',
   'notification_recipients', 'email_from_name', 'default_owner_email', 'default_owner_name',
-  'protected_admin_emails',
+  'protected_admin_emails', 'contractor_license_number',
 ];
 
 // Columns stored as JSONB — bound with an explicit ::jsonb cast and
