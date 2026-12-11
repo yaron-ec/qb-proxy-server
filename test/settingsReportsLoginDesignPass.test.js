@@ -70,11 +70,21 @@ test('AppointmentReminderPanel.jsx: the email-template table is untouched (not a
   assert.ok(src.includes('<table style="background:#f4f6fa'), 'the raw email HTML table markup must be unchanged');
 });
 
-test('Settings.jsx: mobile dropdown nav is grouped identically to the desktop sidebar', () => {
+// December 2026 redesign: the long secondary sidebar (and its separate
+// mobile dropdown) was replaced by a responsive card grid -- one category
+// per NAV_SECTIONS group, no secondary sidebar at any viewport width.
+test('Settings.jsx: the secondary sidebar is gone, replaced by a responsive category-card grid', () => {
   const src = read('pages/Settings.jsx');
-  const mobileNavSection = src.slice(src.indexOf('Mobile dropdown nav'), src.indexOf('Main layout: sidebar'));
-  assert.ok(mobileNavSection.includes('NAV_SECTIONS.filter'), 'mobile nav must iterate NAV_SECTIONS by group, not a flat list');
-  assert.ok(mobileNavSection.includes('{group}'), 'mobile nav must render group headers');
+  assert.ok(!src.includes('<aside'), 'the old secondary <aside> sidebar must be removed');
+  assert.ok(!/Mobile dropdown nav/.test(src), 'the old separate mobile dropdown menu must be removed -- the grid is already responsive');
+  assert.ok(src.includes('visibleSections'), 'must still apply the same role/platform-admin filtering NAV_SECTIONS always had, just presented as cards');
+  assert.ok(src.includes('grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3'), 'the landing page must render a responsive grid of category cards');
+});
+
+test('Settings.jsx: opening a category shows a breadcrumb and a Back to Settings control', () => {
+  const src = read('pages/Settings.jsx');
+  assert.ok(src.includes('Back to Settings'), 'must offer an explicit way back to the landing grid');
+  assert.ok(src.includes('backToSettings'), 'the back action must clear both activeGroup and activeTab');
 });
 
 test('Login.jsx: uses the real company logo asset instead of a generic lock icon', () => {

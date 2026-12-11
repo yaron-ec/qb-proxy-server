@@ -671,17 +671,21 @@ export default function EstimateFollowUps() {
 
   return (
     <div className="max-w-6xl mx-auto p-6">
-      <div className="flex items-center gap-3 mb-4">
-        <Link to="/settings" className="text-slate-400 hover:text-slate-600"><ArrowLeft className="w-5 h-5" /></Link>
-        <h1 className="text-xl font-bold text-slate-800">Estimate Follow-Up Automation</h1>
-      </div>
+      <Link to="/settings" className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-500 hover:text-slate-800 transition-colors mb-4">
+        <ArrowLeft className="w-3.5 h-3.5" /> Back to Settings
+      </Link>
+      <h1 className="text-xl font-bold text-slate-800 mb-4">Estimate Follow-Up Automation</h1>
 
-      <div className="flex gap-1 mb-4 border-b border-slate-200">
+      {/* Matches Settings' own category pill bar (navy-and-gold, not the
+          generic blue this tab bar used before). */}
+      <div className="flex bg-white border border-slate-200 rounded-lg p-1 gap-0.5 mb-6 flex-wrap">
         {[["overview", "Overview"], ["automation", "Automation Status"], ["dry-run", "Dry-Run Report"], ["templates", "Templates"]].map(([key, label]) => (
           <button
             key={key}
             onClick={() => setTab(key)}
-            className={`px-4 py-2 text-sm font-semibold border-b-2 -mb-px ${tab === key ? "border-blue-600 text-blue-600" : "border-transparent text-slate-500 hover:text-slate-700"}`}
+            className={`px-3 py-2 text-xs font-semibold rounded-md transition-all ${
+              tab === key ? "bg-amber-600 text-white shadow-sm" : "text-slate-500 hover:text-slate-700 hover:bg-slate-50"
+            }`}
           >
             {label}
           </button>
