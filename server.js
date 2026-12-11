@@ -236,6 +236,7 @@ function requireProxySecret(req, res, next) {
 // last value this process saw (auth callback / disconnect bookkeeping).
 const qbTokens = require('./lib/qbTokenManager');
 const estimatePdfSync = require('./lib/estimatePdfSync');
+const brandedEstimatePdf = require('./lib/brandedEstimatePdf');
 const { ReconnectRequiredError } = qbTokens;
 
 // Admin/manager-restricted variant of requireProxySecret (see
@@ -2700,8 +2701,26 @@ async function runQbEstimatePdfSync() {
   // forever). Re-including them here is what actually self-heals them —
   // genuinely-ready rows have pdf_storage_key set and are correctly
   // excluded, so this adds no repeat work once a row is really fixed.
-  const needsPdf = all.filter(e => e.qb_estimate_id && (e.pdf_status !== 'ready' || !e.pdf_storage_key) && (e.pdf_retry_count || 0) < 5);
-  console.log(`[qb-pdf] ${needsPdf.length} estimates need PDF fetch`);
+  //
+  // Second December 2026 follow-up ("regenerate all existing estimate
+  // PDFs using the new branded template... automatically... using the
+  // existing rate-limited process"): a row that is genuinely 'ready' with
+  // a real pdf_storage_key but was stored by the OLD, pre-branding code
+  // path (raw QuickBooks PDF verbatim) has no pdf_rendering_version at
+  // all — also re-included here, so the SAME paced/circuit-breaker-
+  // protected/retry-capped loop that already handles the storage-key gap
+  // above also performs the one-time branded-template backfill, with no
+  // separate script and no manual "Retry PDF" click required. A row
+  // already rendered at the current BRANDED_PDF_VERSION is excluded, so
+  // this never re-processes an estimate twice for the same template
+  // version, and never loops once every eligible row has been upgraded.
+  const needsPdf = all.filter(e => e.qb_estimate_id && (
+    e.pdf_status !== 'ready' ||
+    !e.pdf_storage_key ||
+    (e.pdf_rendering_version || 0) < brandedEstimatePdf.BRANDED_PDF_VERSION
+  ) && (e.pdf_retry_count || 0) < 5);
+  const backfillCount = needsPdf.filter(e => e.pdf_status === 'ready' && e.pdf_storage_key && (e.pdf_rendering_version || 0) < brandedEstimatePdf.BRANDED_PDF_VERSION).length;
+  console.log(`[qb-pdf] ${needsPdf.length} estimates need PDF fetch (${backfillCount} are branded-template backfill of already-ready rows)`);
 
   const results = { success: 0, failed: 0, skipped: 0, stopped_early: false };
   // Same pacing rationale as runQbEstimateSyncInner above — never hammer

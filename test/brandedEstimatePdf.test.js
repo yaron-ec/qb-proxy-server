@@ -22,6 +22,9 @@ const {
   fetchFullQbEstimate,
   extractEstimateDetail,
   renderBrandedEstimatePdf,
+  fetchOriginalQbPdfBuffer,
+  originalStorageKeyFor,
+  BRANDED_PDF_VERSION,
   fmtMoney,
   fmtSignedDollars,
   fmtAddr,
@@ -98,6 +101,86 @@ test('fetchFullQbEstimate: no qb_estimate_id -> immediate failure, no network ca
   assert.strictEqual(result.ok, false);
   assert.strictEqual(result.reason, 'no_qb_estimate_id');
   assert.strictEqual(called, false);
+});
+
+// ── fetchOriginalQbPdfBuffer — retains QuickBooks' own raw PDF separately ──
+
+test('fetchOriginalQbPdfBuffer: success returns the real PDF bytes via a plain read-only GET', async () => {
+  let calledUrl = null;
+  const result = await fetchOriginalQbPdfBuffer({
+    qbEstimateId: '42',
+    qbApiRequest: async (env, buildUrl, opts) => {
+      calledUrl = buildUrl({ realm_id: 'r1' });
+      assert.strictEqual(opts.headers.Accept, 'application/pdf');
+      assert.strictEqual(opts.raw, true);
+      return {
+        res: {
+          ok: true, status: 200,
+          arrayBuffer: async () => Buffer.from('%PDF-1.4 raw').buffer,
+        },
+      };
+    },
+    qbApiBase: 'https://x', qbEnvironment: 'production',
+  });
+  assert.strictEqual(result.ok, true);
+  assert.ok(Buffer.isBuffer(result.buffer));
+  assert.ok(result.buffer.length > 0);
+  assert.ok(calledUrl.includes('/estimate/42/pdf'));
+});
+
+test('fetchOriginalQbPdfBuffer: circuit breaker open is a skip, never a failure', async () => {
+  const result = await fetchOriginalQbPdfBuffer({
+    qbEstimateId: '42',
+    qbApiRequest: async () => ({ res: { status: 'circuit_open' } }),
+    qbApiBase: 'https://x', qbEnvironment: 'production',
+  });
+  assert.strictEqual(result.ok, false);
+  assert.strictEqual(result.skipped, true);
+  assert.strictEqual(result.reason, 'circuit_open');
+});
+
+test('fetchOriginalQbPdfBuffer: a non-ok HTTP status is a real failure with a truncated reason', async () => {
+  const result = await fetchOriginalQbPdfBuffer({
+    qbEstimateId: '42',
+    qbApiRequest: async () => ({ res: { ok: false, status: 500, text: async () => 'x'.repeat(500) } }),
+    qbApiBase: 'https://x', qbEnvironment: 'production',
+  });
+  assert.strictEqual(result.ok, false);
+  assert.ok(!result.skipped);
+  assert.ok(result.reason.includes('qb_original_pdf_fetch_failed_500'));
+  assert.ok(result.reason.length < 250);
+});
+
+test('fetchOriginalQbPdfBuffer: an empty PDF response is a real failure, never silently accepted', async () => {
+  const result = await fetchOriginalQbPdfBuffer({
+    qbEstimateId: '42',
+    qbApiRequest: async () => ({ res: { ok: true, status: 200, arrayBuffer: async () => Buffer.alloc(0).buffer } }),
+    qbApiBase: 'https://x', qbEnvironment: 'production',
+  });
+  assert.strictEqual(result.ok, false);
+  assert.strictEqual(result.reason, 'empty_original_pdf_response');
+});
+
+test('fetchOriginalQbPdfBuffer: no qb_estimate_id -> immediate failure, no network call', async () => {
+  let called = false;
+  const result = await fetchOriginalQbPdfBuffer({
+    qbEstimateId: null,
+    qbApiRequest: async () => { called = true; return { res: { ok: true, status: 200 } }; },
+    qbApiBase: 'https://x', qbEnvironment: 'production',
+  });
+  assert.strictEqual(result.ok, false);
+  assert.strictEqual(result.reason, 'no_qb_estimate_id');
+  assert.strictEqual(called, false);
+});
+
+test('originalStorageKeyFor: deterministic and distinct from the branded PDF key for the same estimate', () => {
+  assert.strictEqual(originalStorageKeyFor('qb-42'), originalStorageKeyFor('qb-42'));
+  assert.strictEqual(originalStorageKeyFor('qb-42'), 'estimates/qb-42/original.pdf');
+});
+
+test('BRANDED_PDF_VERSION is a positive integer, the single source of truth for the backfill filter', () => {
+  assert.strictEqual(typeof BRANDED_PDF_VERSION, 'number');
+  assert.ok(Number.isInteger(BRANDED_PDF_VERSION) && BRANDED_PDF_VERSION >= 1);
 });
 
 // ── extractEstimateDetail ────────────────────────────────────────────────
