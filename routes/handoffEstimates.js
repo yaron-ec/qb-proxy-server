@@ -138,7 +138,10 @@ router.get('/:id', async (req, res) => {
 // carries its own short-lived auth (10 minutes, lib/r2Client.js).
 router.get('/:id/pdf', async (req, res) => {
   try {
-    const { rows } = await query('SELECT id, pdf_status, pdf_storage_key, qb_estimate_id FROM handoff_estimates WHERE id = $1', [req.params.id]);
+    const { rows } = await query(
+      'SELECT id, pdf_status, pdf_storage_key, qb_estimate_id, customer_name, qb_estimate_number FROM handoff_estimates WHERE id = $1',
+      [req.params.id]
+    );
     const row = rows[0];
     if (!row) return res.status(404).json({ error: 'not_found' });
     if (row.pdf_status !== 'ready' || !row.pdf_storage_key) {
@@ -155,7 +158,26 @@ router.get('/:id/pdf', async (req, res) => {
     if (!r2Client.isConfigured()) {
       return res.status(503).json({ error: 'storage_not_configured', message: 'Document storage is not configured for this installation.' });
     }
-    const url = await r2Client.getSignedDownloadUrl(row.pdf_storage_key, disposition);
+    // Professional, human-readable filename instead of the generic
+    // "estimate.pdf" every download previously presented (the storage
+    // key's own deterministic, per-estimate path has no customer-facing
+    // name in it) — e.g. "EC-Construction-Group-Deena-Novak-
+    // HNDF-EST-10441.pdf". Best-effort: a failure here degrades to the
+    // pre-existing key-derived filename, never blocks View/Download.
+    let fileName;
+    try {
+      const companyConfig = require('../lib/companyConfig');
+      const brandedEstimatePdf = require('../lib/brandedEstimatePdf');
+      const config = await companyConfig.getCompanyConfig();
+      fileName = brandedEstimatePdf.buildPdfFilename({
+        companyName: config?.company_name || config?.legal_name,
+        customerName: row.customer_name,
+        estimateNumber: row.qb_estimate_number,
+      });
+    } catch (e) {
+      console.warn('[handoff-estimates] professional filename build failed (non-fatal):', e.message);
+    }
+    const url = await r2Client.getSignedDownloadUrl(row.pdf_storage_key, disposition, fileName);
     res.json({ url });
   } catch (e) {
     console.error('[handoff-estimates] pdf error:', e.message);

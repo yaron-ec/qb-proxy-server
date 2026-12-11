@@ -59,6 +59,7 @@ function stubBrandedPdf({
       return originalResult;
     },
     originalStorageKeyFor: (qbId) => `estimates/${qbId}/original.pdf`,
+    buildPdfFilename: ({ customerName, estimateNumber }) => `EC-Construction-Group-${customerName || 'Customer'}-${estimateNumber || 'Estimate'}.pdf`,
     BRANDED_PDF_VERSION: 1,
   });
 }
