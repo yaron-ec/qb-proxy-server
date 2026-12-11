@@ -24,6 +24,7 @@ const {
   renderBrandedEstimatePdf,
   fetchOriginalQbPdfBuffer,
   originalStorageKeyFor,
+  buildPdfFilename,
   BRANDED_PDF_VERSION,
   fmtMoney,
   fmtSignedDollars,
@@ -295,6 +296,52 @@ test('extractEstimateDetail: tolerates a null/undefined estimate without throwin
   assert.doesNotThrow(() => extractEstimateDetail(undefined));
 });
 
+// December 2026 formatting fix: display the real customer name
+// prominently, with the project name (when QuickBooks' own sub-customer
+// naming convention carries one) shown separately beneath it, rather
+// than one long, unparsed string that could overlap the opposite column.
+test('extractEstimateDetail: splits a QuickBooks "Customer:Project" sub-customer name into customerName + projectName', () => {
+  const d = extractEstimateDetail({ Id: '1', CustomerRef: { name: 'Deena Novak:Kitchen Remodel - Full Scope Renovation' } });
+  assert.strictEqual(d.customerName, 'Deena Novak');
+  assert.strictEqual(d.projectName, 'Kitchen Remodel - Full Scope Renovation');
+});
+
+test('extractEstimateDetail: a plain customer name with no colon has no invented project name', () => {
+  const d = extractEstimateDetail({ Id: '1', CustomerRef: { name: 'Deena Novak' } });
+  assert.strictEqual(d.customerName, 'Deena Novak');
+  assert.strictEqual(d.projectName, null);
+});
+
+test('extractEstimateDetail: a colon with nothing meaningful on one side degrades gracefully, never throws', () => {
+  assert.doesNotThrow(() => extractEstimateDetail({ Id: '1', CustomerRef: { name: 'Deena Novak:' } }));
+  const d = extractEstimateDetail({ Id: '1', CustomerRef: { name: 'Deena Novak:' } });
+  assert.strictEqual(d.customerName, 'Deena Novak');
+  assert.strictEqual(d.projectName, null);
+});
+
+// ── buildPdfFilename — a professional download filename, replacing the
+// generic "estimate.pdf" R2's own key-derived name previously gave every
+// single estimate ────────────────────────────────────────────────────────
+
+test('buildPdfFilename: matches the exact requested professional format', () => {
+  assert.strictEqual(
+    buildPdfFilename({ companyName: 'EC Construction Group', customerName: 'Deena Novak', estimateNumber: 'HNDF-EST-10441' }),
+    'EC-Construction-Group-Deena-Novak-HNDF-EST-10441.pdf'
+  );
+});
+
+test('buildPdfFilename: omits a segment that is genuinely missing, never invents one', () => {
+  assert.strictEqual(buildPdfFilename({ customerName: null, estimateNumber: 'HNDF-EST-10441' }), 'EC-Construction-Group-HNDF-EST-10441.pdf');
+  assert.strictEqual(buildPdfFilename({ customerName: 'Deena Novak', estimateNumber: null }), 'EC-Construction-Group-Deena-Novak.pdf');
+  assert.strictEqual(buildPdfFilename({}), 'EC-Construction-Group.pdf');
+});
+
+test('buildPdfFilename: strips unsafe filesystem/URL characters and collapses whitespace', () => {
+  const name = buildPdfFilename({ companyName: 'EC Construction Group', customerName: 'O\'Brien & Sons / LLC', estimateNumber: 'HNDF-EST-1' });
+  assert.ok(!/[^a-zA-Z0-9.-]/.test(name), `expected only safe characters, got: ${name}`);
+  assert.ok(name.endsWith('.pdf'));
+});
+
 // ── Formatting helpers ──────────────────────────────────────────────────
 
 test('fmtMoney / fmtSignedDollars', () => {
@@ -353,6 +400,27 @@ test('renderBrandedEstimatePdf: a long estimate spans multiple pages, each carry
   // this count to 3; the fix (temporarily zeroing doc.page.margins.bottom
   // for the footer's own two .text() calls) is what keeps it at exactly 2.
   assert.strictEqual(pageCount, 2, 'must be exactly the pages the content needs — no phantom blank page from the footer');
+});
+
+test('renderBrandedEstimatePdf: a long customer name AND a long project name both render without throwing, with the enlarged logo (the exact overlap bug class fixed December 2026)', async () => {
+  const detail = extractEstimateDetail({
+    Id: '1', DocNumber: 'HNDF-EST-10441', TxnDate: '2026-12-06',
+    CustomerRef: { name: 'Deena Novak and Family Trust:Complete Kitchen and Primary Bathroom Remodel - Full Scope Renovation Including Structural Work' },
+    BillAddr: { Line1: '1234 Very Long Residential Street Name Boulevard', City: 'Sacramento', CountrySubDivisionCode: 'CA', PostalCode: '95814' },
+    Line: [{ DetailType: 'SalesItemLineDetail', Description: 'Work', Amount: 9500, SalesItemLineDetail: { Qty: 1, UnitPrice: 9500 } }],
+    TotalAmt: 9500,
+  });
+  assert.strictEqual(detail.customerName, 'Deena Novak and Family Trust');
+  assert.ok(detail.projectName.length > 40, 'the long project name must survive extraction, not be truncated/dropped');
+
+  // A real (fake, 1x1 PNG) logo buffer, proving the enlarged LOGO_HEIGHT
+  // path renders without throwing — not just the no-logo degrade path the
+  // existing "no logo" test already covers.
+  const fakePng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+  const buf = await renderBrandedEstimatePdf(detail, { companyName: 'EC Construction Group', licenseNumber: '1132619' }, fakePng);
+  assert.ok(Buffer.isBuffer(buf));
+  assert.ok(buf.length > 500);
+  assert.strictEqual(buf.subarray(0, 5).toString(), '%PDF-');
 });
 
 test('renderBrandedEstimatePdf: never throws on an estimate with no line items at all', async () => {
