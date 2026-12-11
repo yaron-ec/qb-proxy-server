@@ -91,6 +91,40 @@ test('fetchFullQbEstimate: malformed JSON response is a real failure, never a th
   assert.ok(result.reason.includes('invalid_json_response'));
 });
 
+test('fetchFullQbEstimate: THE CONFIRMED PRODUCTION BUG, reproduced and proven fixed — uses the already-parsed result.json/result.text, never re-reads an already-consumed Response body', async () => {
+  // Reproduces qbTokenManager.js#qbApiRequest's REAL return shape for a
+  // non-raw call: the Response's body has already been fully consumed by
+  // qbApiRequest itself (res.json()/res.text() now throw exactly like a
+  // real already-read fetch Response would), and the pre-parsed values are
+  // handed back as result.json/result.text instead. Confirmed via live
+  // Railway logs: before this fix, every real call failed this way.
+  const alreadyConsumed = () => { throw new TypeError('Body is unusable: Body has already been read'); };
+  const successResult = await fetchFullQbEstimate({
+    qbEstimateId: '42',
+    qbApiRequest: async () => ({
+      res: { ok: true, status: 200, json: alreadyConsumed, text: alreadyConsumed },
+      json: { Estimate: { Id: '42', DocNumber: 'HNDF-EST-42' } },
+      text: '{"Estimate":{"Id":"42","DocNumber":"HNDF-EST-42"}}',
+    }),
+    qbApiBase: 'https://x', qbEnvironment: 'production',
+  });
+  assert.strictEqual(successResult.ok, true, 'must succeed using the pre-parsed result.json, never calling the already-consumed res.json()');
+  assert.strictEqual(successResult.estimate.Id, '42');
+
+  const failureResult = await fetchFullQbEstimate({
+    qbEstimateId: '42',
+    qbApiRequest: async () => ({
+      res: { ok: false, status: 404, json: alreadyConsumed, text: alreadyConsumed },
+      json: { Fault: 'not found' },
+      text: 'not found',
+    }),
+    qbApiBase: 'https://x', qbEnvironment: 'production',
+  });
+  assert.strictEqual(failureResult.ok, false);
+  assert.ok(failureResult.reason.includes('qb_estimate_fetch_failed_404'));
+  assert.ok(failureResult.reason.includes('not found'), 'must use the pre-read result.text, never calling the already-consumed res.text()');
+});
+
 test('fetchFullQbEstimate: no qb_estimate_id -> immediate failure, no network call', async () => {
   let called = false;
   const result = await fetchFullQbEstimate({
