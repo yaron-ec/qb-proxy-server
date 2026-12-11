@@ -4,9 +4,10 @@ import * as railwaySettings from "@/api/railway/settings";
 import { EC_PROJECT_TYPES } from "@/lib/projectTypes";
 import {
   ArrowLeft, Plus, X, GripVertical, Building2, Users, RefreshCw,
-  Database, Tag, Wrench, MapPin, UserCheck, Mail, ChevronDown, Menu, FileSignature, Link2, CheckCircle, AlertCircle, Clock, Trash2, DollarSign, LogOut, ClipboardList, Bell,
-  Activity, FileClock, ShieldCheck, ArrowUpRight, Plug
+  Database, Tag, Wrench, MapPin, UserCheck, Mail, FileSignature, Link2, AlertCircle, Clock, Trash2, DollarSign, LogOut, ClipboardList, Bell,
+  Activity, FileClock, ShieldCheck, Plug, ChevronRight, ExternalLink
 } from "lucide-react";
+import { Card, CardContent } from "@/components/DesignSystem/Card";
 import SignNowSettingsTab from "../components/SignNowSettingsTab";
 import CaptureLinkTab from "../components/CaptureLinkTab";
 import { Link, Link as RouterLink } from "react-router-dom";
@@ -80,18 +81,24 @@ const DEFAULT_CONTACT_OWNERS = [];
 const NAV_SECTIONS = [
   {
     group: "General Settings",
+    description: "Company name, branding, and core business information.",
+    categoryIcon: Building2,
     items: [
       { id: "company", label: "Company Info", icon: Building2 },
     ]
   },
   {
     group: "Company Management",
+    description: "Multi-company platform administration.",
+    categoryIcon: Building2,
     items: [
       { id: "platform-companies", label: "Company Management", icon: Building2, path: "/platform/companies", platformAdminOnly: true },
     ]
   },
   {
     group: "Users & Permissions",
+    description: "Manage CRM users, access control, and pending access requests.",
+    categoryIcon: Users,
     items: [
       { id: "users", label: "Users", icon: Users },
       { id: "allowlist", label: "Access Control", icon: UserCheck },
@@ -100,6 +107,8 @@ const NAV_SECTIONS = [
   },
   {
     group: "Automations",
+    description: "Appointment reminders, notification preferences, and email settings.",
+    categoryIcon: Clock,
     items: [
       { id: "reminders", label: "Appointment Reminders", icon: Clock },
       { id: "notification-preferences", label: "Notification Preferences", icon: Bell },
@@ -108,12 +117,16 @@ const NAV_SECTIONS = [
   },
   {
     group: "Estimate Follow-Ups",
+    description: "Automated follow-up email sequence for sent estimates.",
+    categoryIcon: FileClock,
     items: [
       { id: "estimate-followups-link", label: "Estimate Follow-Ups", icon: FileClock, path: "/estimate-followups" },
     ]
   },
   {
     group: "Integrations",
+    description: "QuickBooks, SignNow, and data sync configuration.",
+    categoryIcon: Plug,
     items: [
       { id: "quickbooks", label: "QuickBooks", icon: DollarSign },
       { id: "syncs", label: "Syncs", icon: RefreshCw },
@@ -124,6 +137,8 @@ const NAV_SECTIONS = [
   },
   {
     group: "CRM Configuration",
+    description: "Lead statuses, project types, sources, and owner directory.",
+    categoryIcon: Tag,
     items: [
       { id: "statuses", label: "Lead Statuses", icon: Tag },
       { id: "projectTypes", label: "Project Types", icon: Wrench },
@@ -135,30 +150,40 @@ const NAV_SECTIONS = [
   },
   {
     group: "Call Center",
+    description: "Public lead capture form link.",
+    categoryIcon: Link2,
     items: [
       { id: "capturelink", label: "Capture Form Link", icon: Link2 },
     ]
   },
   {
     group: "System Health",
+    description: "Live integration status and connectivity diagnostics.",
+    categoryIcon: Activity,
     items: [
       { id: "system-health-link", label: "System Health", icon: Activity, path: "/system-health" },
     ]
   },
   {
     group: "Backups & Recovery",
+    description: "Database backup status and recovery tools.",
+    categoryIcon: ShieldCheck,
     items: [
       { id: "backups-link", label: "Backups & Recovery", icon: ShieldCheck, path: "/system-health#database_backup" },
     ]
   },
   {
     group: "Admin Tools",
+    description: "CRM-wide data audit and integrity checks.",
+    categoryIcon: ClipboardList,
     items: [
       { id: "crm-audit", label: "CRM Audit", icon: ClipboardList },
     ]
   },
   {
     group: "Account",
+    description: "Manage your own account.",
+    categoryIcon: AlertCircle,
     items: [
       { id: "account-deletion", label: "Delete Account", icon: AlertCircle },
     ]
@@ -171,8 +196,12 @@ const TAB_LABELS = NAV_SECTIONS.flatMap(s => s.items).reduce((acc, item) => {
 }, {});
 
 export default function Settings() {
-  const [activeTab, setActiveTab] = useState("users");
-  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  // null activeGroup = the card-grid landing page. Clicking a category
+  // card sets both activeGroup (which category is open) and activeTab
+  // (which item within it is showing) together -- the "Back to Settings"
+  // action simply clears activeGroup back to null.
+  const [activeGroup, setActiveGroup] = useState(null);
+  const [activeTab, setActiveTab] = useState(null);
   const [userRole, setUserRole] = useState(null);
   const [isPlatformAdmin, setIsPlatformAdmin] = useState(false);
   const [userRoleLoaded, setUserRoleLoaded] = useState(false);
@@ -266,167 +295,155 @@ export default function Settings() {
     setSources(updated); saveListSettings(statuses, projectTypes, updated);
   };
 
-  const handleNavClick = (id) => {
-    setActiveTab(id);
-    setMobileNavOpen(false);
+  // December 2026 redesign: Settings is now a card-based landing page
+  // (see the header comment above NAV_SECTIONS) instead of a secondary
+  // sidebar. `visibleSections` applies the EXACT SAME role/platform-admin
+  // filtering the old sidebar used -- no permission changed, only how the
+  // same filtered list is presented.
+  const visibleSections = NAV_SECTIONS
+    .filter(s => !isReadOnly || ['General Settings', 'CRM Configuration', 'Account'].includes(s.group))
+    .map(s => ({ ...s, items: s.items.filter(it => !it.platformAdminOnly || isPlatformAdmin) }))
+    .filter(s => s.items.length > 0);
+
+  const activeSection = visibleSections.find(s => s.group === activeGroup) || null;
+  const activeItemLabel = TAB_LABELS[activeTab] || "";
+
+  // Opens a multi-item (or single-item, non-link) category: sets both
+  // activeGroup (which card was opened) and activeTab (which item shows
+  // first, defaulting to the first tab-type item). A single-item category
+  // whose one item is a `path` link is never opened this way -- its card
+  // on the landing grid is itself a real <Link>, navigating away directly.
+  const openCategory = (section) => {
+    const firstTabItem = section.items.find(it => !it.path);
+    if (!firstTabItem) return;
+    setActiveGroup(section.group);
+    setActiveTab(firstTabItem.id);
   };
 
-  const activeLabel = TAB_LABELS[activeTab] || "Settings";
+  const backToSettings = () => {
+    setActiveGroup(null);
+    setActiveTab(null);
+  };
 
   return (
     <div className="flex flex-col h-full bg-background">
-      {/* Top header bar */}
-      <div className="bg-white border-b border-border px-6 py-4 flex items-center gap-4 flex-shrink-0">
+      {/* Top header bar — persistent breadcrumb; no secondary sidebar or
+          mobile dropdown menu needed any more. */}
+      <div className="bg-white border-b border-border px-4 sm:px-6 py-4 flex items-center gap-2 flex-wrap flex-shrink-0">
         <Link to="/leads" className="flex items-center gap-1.5 typography-helper-text hover:text-slate-900 transition-colors btn-compact">
           <ArrowLeft className="w-3.5 h-3.5" /> Back
         </Link>
         <span className="text-border">/</span>
-        <span className="typography-helper-text hidden sm:inline">Settings</span>
-        <span className="text-border hidden sm:inline">/</span>
-        <span className="typography-label hidden sm:inline text-amber-600">{activeLabel}</span>
-
-        {/* Mobile nav toggle */}
         <button
-          className="ml-auto md:hidden flex items-center gap-2 text-xs font-semibold text-slate-600 border border-slate-200 px-3 py-1.5 rounded-lg hover:bg-slate-50 transition-colors"
-          onClick={() => setMobileNavOpen(!mobileNavOpen)}
+          onClick={backToSettings}
+          className={`typography-helper-text hover:text-slate-900 transition-colors btn-compact ${!activeSection ? "text-amber-600 font-semibold" : ""}`}
         >
-          <Menu className="w-4 h-4" />
-          {activeLabel}
-          <ChevronDown className={`w-3 h-3 transition-transform ${mobileNavOpen ? 'rotate-180' : ''}`} />
+          Settings
+        </button>
+        {activeSection && (
+          <>
+            <span className="text-border">/</span>
+            <span className="typography-label text-amber-600">{activeSection.group}</span>
+          </>
+        )}
+        {activeSection && activeSection.items.length > 1 && (
+          <>
+            <span className="text-border hidden sm:inline">/</span>
+            <span className="typography-helper-text hidden sm:inline">{activeItemLabel}</span>
+          </>
+        )}
+
+        <button
+          onClick={() => railwayApi.logout()}
+          className="ml-auto flex items-center gap-1.5 text-xs font-semibold text-red-600 hover:text-red-700 transition-colors btn-compact"
+        >
+          <LogOut className="w-3.5 h-3.5" /> Logout
         </button>
       </div>
 
-      {/* Mobile dropdown nav — grouped to match the desktop sidebar, instead
-          of one long flat list of every settings page. */}
-      {mobileNavOpen && (
-        <div className="md:hidden bg-white border-b border-slate-200 px-4 py-3 space-y-4 flex-shrink-0 shadow-md max-h-[70vh] overflow-y-auto">
-          {NAV_SECTIONS.filter(s => !isReadOnly || ['General Settings', 'CRM Configuration', 'Account'].includes(s.group))
-            .map(s => ({ ...s, items: s.items.filter(it => !it.platformAdminOnly || isPlatformAdmin) }))
-            .filter(s => s.items.length > 0)
-            .map(({ group, items }) => (
-            <div key={group}>
-              <p className="text-[11px] font-semibold text-slate-400 px-3 mb-1">{group}</p>
-              <div className="space-y-1">
-                {items.map(({ id, label, icon: Icon, path }) => path ? (
+      {/* Content area */}
+      <main className="flex-1 overflow-y-auto p-4 sm:p-6 md:p-8">
+        {!activeSection ? (
+          <>
+            <div className="mb-6">
+              <h1 className="typography-page-title">Settings</h1>
+              <p className="typography-helper-text mt-1">Manage your CRM's configuration, users, integrations, and automations.</p>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+              {visibleSections.map((section) => {
+                const Icon = section.categoryIcon;
+                const singleLinkItem = section.items.length === 1 && section.items[0].path ? section.items[0] : null;
+                const cardInner = (
+                  <CardContent className="flex items-start gap-4 p-5">
+                    <div className="w-11 h-11 rounded-xl bg-gradient-to-br from-amber-500 to-orange-600 flex items-center justify-center flex-shrink-0">
+                      <Icon className="w-5 h-5 text-white" />
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <p className="text-sm font-bold text-slate-900">{section.group}</p>
+                      <p className="text-xs text-slate-500 mt-1 leading-relaxed">{section.description}</p>
+                    </div>
+                    {singleLinkItem
+                      ? <ExternalLink className="w-4 h-4 text-slate-300 flex-shrink-0 mt-1" />
+                      : <ChevronRight className="w-4 h-4 text-slate-300 flex-shrink-0 mt-1" />}
+                  </CardContent>
+                );
+                return singleLinkItem ? (
+                  <Link key={section.group} to={singleLinkItem.path} className="block">
+                    <Card className="h-full cursor-pointer">{cardInner}</Card>
+                  </Link>
+                ) : (
+                  <button key={section.group} onClick={() => openCategory(section)} className="text-left block w-full">
+                    <Card className="h-full cursor-pointer">{cardInner}</Card>
+                  </button>
+                );
+              })}
+            </div>
+          </>
+        ) : (
+          <>
+            <button
+              onClick={backToSettings}
+              className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-500 hover:text-slate-800 transition-colors mb-4 btn-compact"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" /> Back to Settings
+            </button>
+
+            <div className="mb-6">
+              <h1 className="typography-page-title">{activeSection.group}</h1>
+              <p className="typography-helper-text mt-1">{activeSection.description}</p>
+            </div>
+
+            {activeSection.items.length > 1 && (
+              <div className="flex bg-white border border-slate-200 rounded-lg p-1 gap-0.5 mb-6 flex-wrap">
+                {activeSection.items.map(({ id, label, icon: Icon, path }) => path ? (
                   <Link
                     key={id}
                     to={path}
-                    onClick={() => setMobileNavOpen(false)}
-                    className="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors text-left text-slate-600 hover:bg-slate-50 hover:text-slate-800"
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-md transition-all text-slate-500 hover:text-slate-700 hover:bg-slate-50"
                   >
-                    <Icon className="w-4 h-4 flex-shrink-0" />
-                    {label}
-                    <ArrowUpRight className="w-3 h-3 flex-shrink-0 ml-auto text-slate-300" />
+                    <Icon className="w-3.5 h-3.5" /> {label} <ExternalLink className="w-3 h-3 text-slate-300" />
                   </Link>
                 ) : (
                   <button
                     key={id}
-                    onClick={() => handleNavClick(id)}
-                    className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors text-left ${
-                      activeTab === id
-                        ? "bg-amber-50 text-amber-700 font-semibold"
-                        : "text-slate-600 hover:bg-slate-50 hover:text-slate-800"
+                    onClick={() => setActiveTab(id)}
+                    className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-md transition-all ${
+                      activeTab === id ? "bg-amber-600 text-white shadow-sm" : "text-slate-500 hover:text-slate-700 hover:bg-slate-50"
                     }`}
                   >
-                    <Icon className="w-4 h-4 flex-shrink-0" />
-                    {label}
+                    <Icon className="w-3.5 h-3.5" /> {label}
                   </button>
                 ))}
               </div>
-            </div>
-          ))}
-          <div className="border-t border-slate-100 pt-2 mt-2">
-            <button
-              onClick={() => railwayApi.logout()}
-              className="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium text-red-600 hover:bg-red-50 transition-colors text-left"
-            >
-              <LogOut className="w-4 h-4 flex-shrink-0" />
-              Logout
-            </button>
-          </div>
-        </div>
-      )}
+            )}
 
-      {/* Main layout: sidebar + content */}
-      <div className="flex flex-1 overflow-hidden">
-
-        {/* Left Settings Sidebar */}
-        <aside className="hidden md:flex flex-col w-56 bg-white border-r border-slate-200 flex-shrink-0 overflow-y-auto">
-          <div className="px-4 pt-5 pb-3">
-            <p className="text-xs font-semibold text-slate-500">Settings</p>
-          </div>
-          <nav className="flex-1 px-2 pb-4 space-y-5">
-            {NAV_SECTIONS.filter(s => !isReadOnly || ['General Settings', 'CRM Configuration', 'Account'].includes(s.group))
-              .map(s => ({ ...s, items: s.items.filter(it => !it.platformAdminOnly || isPlatformAdmin) }))
-              .filter(s => s.items.length > 0)
-              .map(({ group, items }) => (
-              <div key={group}>
-                <p className="text-[11px] font-semibold text-slate-400 px-3 mb-1.5">{group}</p>
-                <div className="space-y-0.5">
-                  {items.map(({ id, label, icon: Icon, path }) => {
-                    if (path) {
-                      return (
-                        <Link
-                          key={id}
-                          to={path}
-                          className="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm transition-all duration-150 text-left relative group text-slate-600 hover:bg-slate-50 hover:text-slate-800 font-medium"
-                        >
-                          <Icon className="w-4 h-4 flex-shrink-0 text-slate-400 group-hover:text-slate-600" />
-                          <span className="truncate flex-1">{label}</span>
-                          <ArrowUpRight className="w-3.5 h-3.5 flex-shrink-0 text-slate-300 group-hover:text-slate-400" />
-                        </Link>
-                      );
-                    }
-                    const active = activeTab === id;
-                    return (
-                      <button
-                        key={id}
-                        onClick={() => setActiveTab(id)}
-                        className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm transition-all duration-150 text-left relative group ${
-                          active
-                            ? "bg-amber-50 text-amber-700 font-semibold"
-                            : "text-slate-600 hover:bg-slate-50 hover:text-slate-800 font-medium"
-                        }`}
-                      >
-                        {active && (
-                          <span className="absolute left-0 top-1/2 -translate-y-1/2 w-0.5 h-5 bg-amber-500 rounded-r-full" />
-                        )}
-                        <Icon className={`w-4 h-4 flex-shrink-0 ${active ? "text-amber-600" : "text-slate-400 group-hover:text-slate-600"}`} />
-                        <span className="truncate">{label}</span>
-                      </button>
-                    );
-                  })}
-                </div>
+            {/* Read-only banner for non-admins */}
+            {isReadOnly && (
+              <div className="mb-6 flex items-center gap-3 bg-amber-50 border border-amber-200 rounded-lg px-4 py-3">
+                <AlertCircle className="w-4 h-4 text-amber-600 flex-shrink-0" />
+                <p className="text-xs font-semibold text-amber-800">You have read-only access. Contact an administrator to make changes.</p>
               </div>
-            ))}
-          </nav>
-          {/* Logout button — bottom of sidebar, visible to all roles */}
-          <div className="px-2 pb-4 border-t border-slate-100 pt-3">
-            <button
-              onClick={() => railwayApi.logout()}
-              className="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium text-red-600 hover:bg-red-50 hover:text-red-700 transition-all duration-150 text-left"
-            >
-              <LogOut className="w-4 h-4 flex-shrink-0 text-red-500" />
-              <span>Logout</span>
-            </button>
-          </div>
-        </aside>
-
-        {/* Content area */}
-        <main className="flex-1 overflow-y-auto p-6 md:p-8">
-          {/* Page title */}
-          <div className="mb-8">
-            <h1 className="typography-page-title">{activeLabel}</h1>
-            <div className="w-8 h-1 bg-amber-500 rounded-full mt-2" />
-          </div>
-
-          {/* Read-only banner for non-admins */}
-          {isReadOnly && (
-            <div className="mb-6 flex items-center gap-3 bg-amber-50 border border-amber-200 rounded-lg px-4 py-3">
-              <AlertCircle className="w-4 h-4 text-amber-600 flex-shrink-0" />
-              <p className="text-xs font-semibold text-amber-800">You have read-only access. Contact an administrator to make changes.</p>
-            </div>
-          )}
+            )}
 
           {activeTab === "company" && <CompanySettingsTab readOnly={isReadOnly} />}
           {activeTab === "users" && <UsersTab readOnly={isReadOnly} />}
@@ -498,8 +515,9 @@ export default function Settings() {
           {activeTab === "crm-audit" && !isReadOnly && <CrmAuditDashboard />}
           {activeTab === "crm-audit" && isReadOnly && <div className="text-sm text-slate-400 p-4">CRM Audit is restricted to administrators.</div>}
           {activeTab === "account-deletion" && <AccountDeletionTab />}
-        </main>
-      </div>
+          </>
+        )}
+      </main>
     </div>
   );
 }
