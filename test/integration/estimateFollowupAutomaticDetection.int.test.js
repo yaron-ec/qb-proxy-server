@@ -667,6 +667,76 @@ test('HTTP: PUT admin/activation-cutoff with cutoffDate/cutoffTime (Pacific) sto
   await activationCutoff.setActivationCutoff({ cutoffAt: '2020-01-01T00:00:00Z', maxAgeDays: 36500, setBy: 'test-setup@example.com' });
 });
 
+// ── 5e. Admin runtime-flags HTTP surface (December 2026) — the missing
+//    write path for lib/estimateFollowupRuntimeConfig.js's shared,
+//    DB-backed dryRun/replyDetectionEnabled/replyNotificationsEnabled.
+//    Without this route, neither Railway service's own env var has any
+//    effect once the DB row exists -- reproduced here against the real
+//    route, not just the unit-level module. ──────────────────────────────
+test('HTTP: PUT admin/runtime-flags — manager forbidden, admin can flip dryRun and it is reflected by GET automation-status', { skip }, async () => {
+  const runtimeConfig = require(path.join(ROOT, 'lib/estimateFollowupRuntimeConfig'));
+  const managerTok = token('manager', `${RUN}.flagsmanager@example.com`);
+  const adminTok = token('admin', `${RUN}.flagsadmin@example.com`);
+
+  const asManager = await fetch(`${base}/api/v1/estimate-followups/admin/runtime-flags`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${managerTok}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ dryRun: false }),
+  });
+  assert.strictEqual(asManager.status, 403);
+
+  try {
+    const asAdmin = await fetch(`${base}/api/v1/estimate-followups/admin/runtime-flags`, {
+      method: 'PUT', headers: { Authorization: `Bearer ${adminTok}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dryRun: false }),
+    });
+    assert.strictEqual(asAdmin.status, 200);
+    const putBody = await asAdmin.json();
+    assert.strictEqual(putBody.dryRun, false);
+    assert.strictEqual(putBody.setBy, `${RUN}.flagsadmin@example.com`);
+
+    // The exact field the earlier Railway-env-var-only attempt could never
+    // move once this row exists -- confirms the real governing value, not
+    // a cached/stale one.
+    const effective = await runtimeConfig.getRuntimeFlags();
+    assert.strictEqual(effective.dryRun, false);
+    assert.strictEqual(effective.source, 'app_settings');
+
+    const statusRes = await fetch(`${base}/api/v1/estimate-followups/admin/automation-status`, { headers: { Authorization: `Bearer ${adminTok}` } });
+    const statusBody = await statusRes.json();
+    assert.strictEqual(statusBody.sendingConfig.dryRun, false);
+
+    // A partial update never resets the OTHER flags the caller didn't mention.
+    const partial = await fetch(`${base}/api/v1/estimate-followups/admin/runtime-flags`, {
+      method: 'PUT', headers: { Authorization: `Bearer ${adminTok}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ replyDetectionEnabled: true }),
+    });
+    const partialBody = await partial.json();
+    assert.strictEqual(partialBody.dryRun, false, 'dryRun must stay as previously set, never silently reset');
+    assert.strictEqual(partialBody.replyDetectionEnabled, true);
+  } finally {
+    // Restore the exact prior state for every other test in this
+    // file/process, which rely on toggling the plain env vars directly —
+    // DELETE, not a reset-to-default setRuntimeFlags call, since the row's
+    // mere EXISTENCE (regardless of its values) is what makes the DB
+    // source win over any env var from here on.
+    await db.query('DELETE FROM app_settings WHERE key = $1', [runtimeConfig.KEY]);
+  }
+});
+
+test('HTTP: PUT admin/runtime-flags rejects a non-boolean value and an empty body with 400', { skip }, async () => {
+  const adminTok = token('admin', `${RUN}.flagsadmin2@example.com`);
+  const emptyRes = await fetch(`${base}/api/v1/estimate-followups/admin/runtime-flags`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${adminTok}`, 'Content-Type': 'application/json' }, body: JSON.stringify({}),
+  });
+  assert.strictEqual(emptyRes.status, 400);
+
+  const badTypeRes = await fetch(`${base}/api/v1/estimate-followups/admin/runtime-flags`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${adminTok}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ dryRun: 'false' }),
+  });
+  assert.strictEqual(badTypeRes.status, 400);
+});
+
 test('HTTP: confirm-sent on a historical estimate returns 409 historical_confirmation_required, then succeeds once acknowledgeHistorical is sent', { skip }, async () => {
   const nowMs = Date.now();
   await activationCutoff.setActivationCutoff({ cutoffAt: new Date(nowMs - 1000).toISOString(), maxAgeDays: 1, setBy: 'test-setup@example.com' });

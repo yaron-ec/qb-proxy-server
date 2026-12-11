@@ -24,6 +24,7 @@ const saveTemplate = vi.fn();
 const getAutomationStatus = vi.fn();
 const getAmbiguousReplies = vi.fn();
 const getPostAppointmentSyncStatus = vi.fn();
+const setRuntimeFlags = vi.fn();
 vi.mock('@/api/railway/estimateFollowups', () => ({
   getAdminOverview: (...a) => getAdminOverview(...a),
   getDryRunReport: (...a) => getDryRunReport(...a),
@@ -35,6 +36,7 @@ vi.mock('@/api/railway/estimateFollowups', () => ({
   getAutomationStatus: (...a) => getAutomationStatus(...a),
   getAmbiguousReplies: (...a) => getAmbiguousReplies(...a),
   getPostAppointmentSyncStatus: (...a) => getPostAppointmentSyncStatus(...a),
+  setRuntimeFlags: (...a) => setRuntimeFlags(...a),
 }));
 
 beforeEach(() => {
@@ -49,6 +51,7 @@ beforeEach(() => {
   getAutomationStatus.mockReset();
   getAmbiguousReplies.mockReset();
   getPostAppointmentSyncStatus.mockReset();
+  setRuntimeFlags.mockReset();
   getAdminOverview.mockResolvedValue({ counts: { active: 2, paused: 1, completed: 0, stopped: 1 }, total: 4, sequences: [] });
   getDryRunReport.mockResolvedValue({ generated_at: '2026-11-10T00:00:00Z', by_state: {}, total: 0, leads: [] });
   getActivationCutoff.mockResolvedValue({ cutoffAt: null, maxAgeDays: 14, setBy: null, setAt: null });
@@ -339,7 +342,7 @@ describe('EstimateFollowUps page — Automation Status tab: sending-mode banner 
     await waitFor(() => expect(screen.getByText(/Sending mode:/)).toBeInTheDocument());
     expect(screen.getByText(/DRY-RUN \(no real customer emails are sent\)/)).toBeInTheDocument();
     expect(screen.queryByText(/LIVE — real customer emails CAN send/)).not.toBeInTheDocument();
-    expect(screen.getByText(/reads the live ESTIMATE_FOLLOWUP_DRY_RUN value directly from the running reminder-worker process — never cached, never stale/)).toBeInTheDocument();
+    expect(screen.getByText(/the shared, DB-backed sending-config row both Railway services read/)).toBeInTheDocument();
   });
 
   it('live sending with no allowlist shows the unrestricted warning', async () => {
@@ -365,5 +368,51 @@ describe('EstimateFollowUps page — Automation Status tab: sending-mode banner 
     await waitFor(() => expect(screen.getByText(/⚠ LIVE — real customer emails CAN send/)).toBeInTheDocument());
     expect(screen.getByText(/restricting real sends to 1 specific sequence\/recipient entry/)).toBeInTheDocument();
     expect(screen.queryByText(/No live-send allowlist is active/)).not.toBeInTheDocument();
+  });
+
+  it('a manager (non-admin) sees the sending-mode banner but no toggle control', async () => {
+    meUser = { role: 'manager' };
+    renderPage();
+    await waitFor(() => expect(getAdminOverview).toHaveBeenCalled());
+    fireEvent.click(screen.getByText('Automation Status'));
+    await waitFor(() => expect(screen.getByText(/Sending mode:/)).toBeInTheDocument());
+    expect(screen.queryByText(/Disable dry-run/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Re-enable dry-run/)).not.toBeInTheDocument();
+  });
+
+  it('an admin disabling dry-run must confirm first, then calls setRuntimeFlags({dryRun:false}) and reloads status', async () => {
+    renderPage();
+    await waitFor(() => expect(getAdminOverview).toHaveBeenCalled());
+    fireEvent.click(screen.getByText('Automation Status'));
+    await waitFor(() => expect(screen.getByText(/Disable dry-run \(go LIVE\)/)).toBeInTheDocument());
+
+    fireEvent.click(screen.getByText(/Disable dry-run \(go LIVE\)/));
+    expect(screen.getByText(/This allows real customer emails to send/)).toBeInTheDocument();
+    expect(setRuntimeFlags).not.toHaveBeenCalled();
+
+    getAutomationStatus.mockResolvedValue({
+      replyMonitoring: { enabled: true, healthyForSending: true, status: 'healthy', lastSuccessAt: null, lastError: null },
+      sendingConfig: { dryRun: false, liveSendAllowlistActive: false, liveSendAllowlistSize: 0 },
+    });
+    setRuntimeFlags.mockResolvedValue({ dryRun: false });
+    fireEvent.click(screen.getByText('Yes, go live'));
+    await waitFor(() => expect(setRuntimeFlags).toHaveBeenCalledWith({ dryRun: false }));
+    await waitFor(() => expect(screen.getByText(/⚠ LIVE — real customer emails CAN send/)).toBeInTheDocument());
+  });
+
+  it('an admin re-enabling dry-run never shows a confirmation step', async () => {
+    getAutomationStatus.mockResolvedValue({
+      replyMonitoring: { enabled: true, healthyForSending: true, status: 'healthy', lastSuccessAt: null, lastError: null },
+      sendingConfig: { dryRun: false, liveSendAllowlistActive: false, liveSendAllowlistSize: 0 },
+    });
+    renderPage();
+    await waitFor(() => expect(getAdminOverview).toHaveBeenCalled());
+    fireEvent.click(screen.getByText('Automation Status'));
+    await waitFor(() => expect(screen.getByText(/Re-enable dry-run/)).toBeInTheDocument());
+
+    setRuntimeFlags.mockResolvedValue({ dryRun: true });
+    fireEvent.click(screen.getByText(/Re-enable dry-run/));
+    expect(screen.queryByText(/This allows real customer emails to send/)).not.toBeInTheDocument();
+    await waitFor(() => expect(setRuntimeFlags).toHaveBeenCalledWith({ dryRun: true }));
   });
 });

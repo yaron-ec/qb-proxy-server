@@ -5,6 +5,7 @@ import * as railwayDeals from "@/api/railway/deals";
 import { Link } from "react-router-dom";
 import LeadCharts from "../components/dashboard/LeadCharts";
 import FollowUpsWidget from "../components/FollowUpsWidget";
+import AdminAlertsWidget from "../components/dashboard/AdminAlertsWidget";
 import { Search, ChevronDown, ChevronUp, MapPin, TrendingUp, Calendar, AlertCircle, RefreshCw } from "lucide-react";
 import { buildRegionAnalytics } from "@/lib/leadRegionAnalytics";
 import { CARD, CARD_PADDED, INPUT, SPINNER, MUTED, statusBadgeClass } from "@/lib/design-system";
@@ -193,6 +194,12 @@ export default function Dashboard() {
           </h1>
           <p className="typography-helper-text mt-1">Lead performance overview · Northern & Southern California</p>
         </div>
+
+      {/* Admin-only: compact Marketing status + a System Health warning
+          when a critical integration issue exists (December 2026 nav
+          reorganization -- System Health itself moved under Settings, but
+          a critical issue must still surface here). */}
+      {currentUser?.role === "admin" && <AdminAlertsWidget />}
 
       {/* Date Range Filter */}
       <div className="flex items-center gap-2 flex-wrap">

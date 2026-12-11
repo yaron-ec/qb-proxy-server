@@ -354,7 +354,7 @@ function DryRunReportTab({ isAdminOrManager, isAdmin }) {
   );
 }
 
-function AutomationStatusTab() {
+function AutomationStatusTab({ isAdmin }) {
   const [status, setStatus] = useState(null);
   const [sendingConfig, setSendingConfig] = useState(null);
   const [ambiguous, setAmbiguous] = useState(null);
@@ -362,6 +362,8 @@ function AutomationStatusTab() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [resolving, setResolving] = useState(null);
+  const [savingFlags, setSavingFlags] = useState(false);
+  const [confirmingDisableDryRun, setConfirmingDisableDryRun] = useState(false);
 
   const load = () => {
     setLoading(true);
@@ -391,6 +393,20 @@ function AutomationStatusTab() {
     }
   };
 
+  const setFlag = async (flags) => {
+    setSavingFlags(true);
+    setError(null);
+    try {
+      await api.setRuntimeFlags(flags);
+      setConfirmingDisableDryRun(false);
+      load();
+    } catch (e) {
+      setError(e.data?.message || e.message || "Failed to update sending mode");
+    } finally {
+      setSavingFlags(false);
+    }
+  };
+
   if (loading) return <div className="flex justify-center py-10"><Loader2 className="w-5 h-5 animate-spin text-slate-400" /></div>;
   if (error) return <div className="p-3 bg-red-50 border border-red-200 rounded text-sm text-red-700">{error}</div>;
 
@@ -400,11 +416,37 @@ function AutomationStatusTab() {
     <div>
       {sendingConfig && (
         <div className={`mb-4 p-3 rounded-lg border text-sm ${sendingConfig.dryRun ? "bg-slate-50 border-slate-200 text-slate-800" : "bg-red-50 border-red-300 text-red-800"}`}>
-          <div className="font-bold mb-1">
-            Sending mode: {sendingConfig.dryRun ? "DRY-RUN (no real customer emails are sent)" : "⚠ LIVE — real customer emails CAN send"}
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <div className="font-bold mb-1">
+              Sending mode: {sendingConfig.dryRun ? "DRY-RUN (no real customer emails are sent)" : "⚠ LIVE — real customer emails CAN send"}
+            </div>
+            {isAdmin && !confirmingDisableDryRun && (
+              <button
+                onClick={() => (sendingConfig.dryRun ? setConfirmingDisableDryRun(true) : setFlag({ dryRun: true }))}
+                disabled={savingFlags}
+                className={`text-[11px] font-bold px-2.5 py-1 rounded whitespace-nowrap disabled:opacity-50 ${sendingConfig.dryRun ? "bg-red-600 text-white hover:bg-red-700" : "bg-slate-600 text-white hover:bg-slate-700"}`}
+              >
+                {savingFlags ? "Saving…" : sendingConfig.dryRun ? "Disable dry-run (go LIVE)" : "Re-enable dry-run"}
+              </button>
+            )}
           </div>
-          <div className="text-xs">
-            This reads the live ESTIMATE_FOLLOWUP_DRY_RUN value directly from the running reminder-worker process — never cached, never stale.
+          {isAdmin && confirmingDisableDryRun && (
+            <div className="mt-2 p-2 bg-white border border-red-300 rounded">
+              <p className="text-xs font-semibold text-red-700 mb-2">
+                This allows real customer emails to send for every eligible due step, across every lead. Are you sure?
+              </p>
+              <div className="flex gap-2">
+                <button onClick={() => setFlag({ dryRun: false })} disabled={savingFlags} className="text-[11px] font-bold px-3 py-1.5 bg-red-600 text-white rounded hover:bg-red-700 disabled:opacity-50">
+                  {savingFlags ? "Saving…" : "Yes, go live"}
+                </button>
+                <button onClick={() => setConfirmingDisableDryRun(false)} disabled={savingFlags} className="text-[11px] font-bold px-3 py-1.5 bg-white border border-slate-300 text-slate-600 rounded hover:bg-slate-50 disabled:opacity-50">
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+          <div className="text-xs mt-1">
+            This reads the shared, DB-backed sending-config row both Railway services read — never a per-service env var, which has no effect once this row exists.
             {!sendingConfig.dryRun && sendingConfig.liveSendAllowlistActive && ` A live-send allowlist is also active, restricting real sends to ${sendingConfig.liveSendAllowlistSize} specific sequence/recipient entr${sendingConfig.liveSendAllowlistSize === 1 ? 'y' : 'ies'}.`}
             {!sendingConfig.dryRun && !sendingConfig.liveSendAllowlistActive && " No live-send allowlist is active — every eligible due step across every lead can send."}
           </div>
@@ -647,7 +689,7 @@ export default function EstimateFollowUps() {
       </div>
 
       {tab === "overview" && <OverviewTab />}
-      {tab === "automation" && <AutomationStatusTab />}
+      {tab === "automation" && <AutomationStatusTab isAdmin={currentUser?.role === "admin"} />}
       {tab === "dry-run" && <DryRunReportTab isAdminOrManager={isAdminOrManager} isAdmin={currentUser?.role === "admin"} />}
       {tab === "templates" && <TemplateEditorTab isAdmin={currentUser?.role === "admin"} />}
     </div>

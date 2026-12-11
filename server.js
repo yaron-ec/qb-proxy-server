@@ -1471,6 +1471,7 @@ app.use('/api/v1/handoff-estimates', require('./routes/handoffEstimates'));
 app.use('/api/v1/sync-cursors', require('./routes/syncCursors'));
 app.use('/api/v1/company-settings', require('./routes/companySettings'));
 app.use('/api/v1/system', require('./routes/systemInfo'));
+app.use('/api/v1/marketing', require('./routes/marketingReport'));
 app.use('/api/v1/qb-executive-metrics', require('./routes/qbExecutiveMetrics'));
 app.use('/api/v1/financial-backfill', require('./routes/financialBackfill'));
 app.use('/api/v1/qb-invoice-mapping', require('./routes/qbInvoiceMapping'));

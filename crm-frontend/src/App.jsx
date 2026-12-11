@@ -35,6 +35,7 @@ import SystemHealth from './pages/SystemHealth';
 import Integrations from './pages/Integrations';
 import EstimateFollowUps from './pages/EstimateFollowUps';
 import EmailCampaigns from './pages/EmailCampaigns';
+import Marketing from './pages/Marketing';
 import EmailCampaignDetail from './pages/EmailCampaignDetail';
 import QBCallback from './pages/QBCallback';
 import DealDetail from './pages/DealDetail';
@@ -168,6 +169,16 @@ const AuthenticatedApp = () => {
         <Route path="/deals" element={<PageContentWrapper><Deals /></PageContentWrapper>} />
         <Route path="/deals/:id" element={<PageContentWrapper><DealDetail /></PageContentWrapper>} />
         <Route path="/reports" element={<PageContentWrapper><Reports /></PageContentWrapper>} />
+        {/* Admin + campaign-manager (currentUser?.role==='admin' ||
+            is_campaign_manager) — Marketing.jsx itself narrows further:
+            only an admin sees the Website & Growth reporting data; a
+            campaign-manager-only user sees just the Email Campaigns card.
+            Real enforcement is server-side (lib/rbac.js#requireRole('admin')
+            on routes/marketingReport.js, requireCampaignManager on
+            routes/emailCampaigns.js) -- this route renders for any
+            authenticated user, same advisory-only shape as every other
+            role-narrowed route here. */}
+        <Route path="/marketing" element={<PageContentWrapper><Marketing /></PageContentWrapper>} />
         <Route path="/settings" element={<PageContentWrapper><Settings /></PageContentWrapper>} />
         <Route path="/system-health" element={<PageContentWrapper><SystemHealth /></PageContentWrapper>} />
         <Route path="/integrations" element={<PageContentWrapper><Integrations /></PageContentWrapper>} />

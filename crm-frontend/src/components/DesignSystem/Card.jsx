@@ -4,9 +4,10 @@
  * Uses design tokens for premium SaaS appearance
  */
 
-export function Card({ children, className = "", hover = true }) {
+export function Card({ children, className = "", hover = true, id }) {
   return (
-    <div 
+    <div
+      id={id}
       className={`bg-white rounded-lg border border-slate-200 shadow-sm ${hover ? 'hover:shadow-md hover:border-slate-300' : ''} transition-all duration-150 ${className}`}
     >
       {children}
