@@ -165,3 +165,63 @@ test('evaluateEnrollmentTiming: fetches the cutoff once and classifies in one ca
     assert.strictEqual(result.autoEligible, true);
   } finally { restore(); }
 });
+
+// December 2026 production incident: an admin saved the cutoff as
+// "December 11, 2026, 9:05 AM Pacific" via the CRM, but the stored/
+// displayed value read back as December 10 — the CRM's own control only
+// ever sent a bare date, converted as literal UTC midnight (4pm Pacific
+// the PREVIOUS day in December, UTC-8). setActivationCutoff now accepts
+// cutoffDate/cutoffTime (Pacific wall-clock) and converts via the same
+// DST-safe pacificToUtcMs every other Pacific-wall-clock input in this
+// codebase already uses.
+test('setActivationCutoff: cutoffDate/cutoffTime (Pacific) converts to the correct UTC instant — the exact incident reproduced and fixed', async () => {
+  let capturedParams = null;
+  const restore = stub('../db/client', {
+    query: async (sql, params) => { capturedParams = params; return { rows: [] }; },
+  });
+  try {
+    const m = freshModule();
+    // 9:05 AM Pacific Standard Time on Dec 11, 2026 (PST is UTC-8 in December,
+    // no DST in effect) is 17:05 UTC on the SAME calendar day — never Dec 10.
+    const saved = await m.setActivationCutoff({ cutoffDate: '2026-12-11', cutoffTime: '09:05', setBy: 'yaron@ecconstructiongroup.com' });
+    assert.strictEqual(saved.cutoffAt, '2026-12-11T17:05:00.000Z');
+    const persisted = JSON.parse(capturedParams[1]);
+    assert.strictEqual(persisted.cutoffAt, '2026-12-11T17:05:00.000Z');
+    // Reading it back in Pacific must reproduce the exact calendar date/time
+    // the admin typed — the literal incident-reporting criterion.
+    const pacificParts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
+    }).formatToParts(new Date(saved.cutoffAt)).reduce((acc, p) => { acc[p.type] = p.value; return acc; }, {});
+    assert.strictEqual(`${pacificParts.year}-${pacificParts.month}-${pacificParts.day}`, '2026-12-11');
+    assert.strictEqual(`${pacificParts.hour}:${pacificParts.minute}`, '09:05');
+  } finally { restore(); }
+});
+
+test('setActivationCutoff: cutoffDate with no cutoffTime defaults to Pacific midnight of that date, not UTC midnight', async () => {
+  const restore = stub('../db/client', { query: async () => ({ rows: [] }) });
+  try {
+    const m = freshModule();
+    const saved = await m.setActivationCutoff({ cutoffDate: '2026-12-11', setBy: 'yaron@ecconstructiongroup.com' });
+    // Pacific midnight Dec 11 (PST, UTC-8) is 08:00 UTC Dec 11 — never
+    // 00:00 UTC Dec 11 (which is 4pm Pacific on Dec 10, the exact bug).
+    assert.strictEqual(saved.cutoffAt, '2026-12-11T08:00:00.000Z');
+  } finally { restore(); }
+});
+
+test('setActivationCutoff: cutoffAt (raw ISO) remains accepted for backward compatibility when cutoffDate is omitted', async () => {
+  const restore = stub('../db/client', { query: async () => ({ rows: [] }) });
+  try {
+    const m = freshModule();
+    const saved = await m.setActivationCutoff({ cutoffAt: '2026-12-01T00:00:00Z', setBy: 'yaron@ecconstructiongroup.com' });
+    assert.strictEqual(saved.cutoffAt, '2026-12-01T00:00:00.000Z');
+  } finally { restore(); }
+});
+
+test('setActivationCutoff: cutoffDate takes precedence over a simultaneously-passed cutoffAt', async () => {
+  const restore = stub('../db/client', { query: async () => ({ rows: [] }) });
+  try {
+    const m = freshModule();
+    const saved = await m.setActivationCutoff({ cutoffAt: '2099-01-01T00:00:00Z', cutoffDate: '2026-12-11', cutoffTime: '09:05', setBy: 'yaron@ecconstructiongroup.com' });
+    assert.strictEqual(saved.cutoffAt, '2026-12-11T17:05:00.000Z');
+  } finally { restore(); }
+});

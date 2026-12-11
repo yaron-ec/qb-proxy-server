@@ -42,7 +42,7 @@ if (DB_URL) {
   process.env.PROXY_SECRET = process.env.PROXY_SECRET || 'int-test-proxy-secret';
 }
 
-const MAILBOX = process.env.GMAIL_FROM_ADDRESS || 'yaron@ecconstructiongroup.com';
+const MAILBOX = process.env.GMAIL_FROM_ADDRESS || 'owner@example.com';
 const RUN = `efad${Date.now().toString(36)}`;
 
 function stubModule(relPath, exportsObj) {
@@ -644,6 +644,27 @@ test('HTTP: PUT admin/activation-cutoff rejects a missing cutoffAt with 400', { 
     method: 'PUT', headers: { Authorization: `Bearer ${adminTok}`, 'Content-Type': 'application/json' }, body: JSON.stringify({}),
   });
   assert.strictEqual(res.status, 400);
+});
+
+// December 2026 production incident reproduced over the real HTTP route:
+// an admin picks a Pacific date+time in the CRM; the route must store the
+// correct UTC instant (never literal-UTC-midnight-of-the-typed-date, which
+// read back one calendar day earlier for a Pacific viewer).
+test('HTTP: PUT admin/activation-cutoff with cutoffDate/cutoffTime (Pacific) stores the correct UTC instant', { skip }, async () => {
+  const adminTok = token('admin', `${RUN}.cutoffadmin3@example.com`);
+  const res = await fetch(`${base}/api/v1/estimate-followups/admin/activation-cutoff`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${adminTok}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ cutoffDate: '2026-12-11', cutoffTime: '09:05', maxAgeDays: 14 }),
+  });
+  assert.strictEqual(res.status, 200);
+  const body = await res.json();
+  // 9:05 AM Pacific Standard Time (UTC-8 in December) on Dec 11 is 17:05 UTC
+  // the SAME day — never a time on Dec 10, which the pre-fix bare-date-as-
+  // UTC-midnight path would have produced.
+  assert.strictEqual(body.cutoffAt, '2026-12-11T17:05:00.000Z');
+
+  // Restore the permissive default for every other test in this file.
+  await activationCutoff.setActivationCutoff({ cutoffAt: '2020-01-01T00:00:00Z', maxAgeDays: 36500, setBy: 'test-setup@example.com' });
 });
 
 test('HTTP: confirm-sent on a historical estimate returns 409 historical_confirmation_required, then succeeds once acknowledgeHistorical is sent', { skip }, async () => {

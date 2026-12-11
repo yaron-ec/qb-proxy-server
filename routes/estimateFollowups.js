@@ -517,9 +517,9 @@ router.get('/estimate-followups/admin/activation-cutoff', requireAuth, requireRo
 
 router.put('/estimate-followups/admin/activation-cutoff', requireAuth, requireRole('admin'), async (req, res) => {
   try {
-    const { cutoffAt, maxAgeDays } = req.body || {};
-    if (!cutoffAt) return res.status(400).json({ error: 'cutoffAt_required' });
-    const saved = await activationCutoff.setActivationCutoff({ cutoffAt, maxAgeDays, setBy: req.user.email });
+    const { cutoffAt, cutoffDate, cutoffTime, maxAgeDays } = req.body || {};
+    if (!cutoffAt && !cutoffDate) return res.status(400).json({ error: 'cutoffAt_required' });
+    const saved = await activationCutoff.setActivationCutoff({ cutoffAt, cutoffDate, cutoffTime, maxAgeDays, setBy: req.user.email });
     res.json(saved);
   } catch (e) {
     if (e instanceof Error && /must be a valid|must be a positive|setBy is required/.test(e.message)) {
