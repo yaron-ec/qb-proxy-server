@@ -2441,6 +2441,32 @@ async function runQbEstimateSyncInner() {
       // `qbEst` from the `SELECT * FROM Estimate` this sync already issues.
       const revisionEvidence = estimateRevisionDetection.extractRevisionEvidence(qbEst);
 
+      // December 2026 "4 estimates missing a content-revision baseline"
+      // production finding: the dedup logic above only ever updates the
+      // single most-recently-created row for a given qb_estimate_id — any
+      // OTHER pre-existing duplicate row for that same id (see the warning
+      // above; CLAUDE.md's own "15 duplicate qb_estimate_id" finding) is
+      // never otherwise touched by this loop, so a duplicate that predates
+      // the content-fingerprint feature stayed permanently stuck at
+      // proposal_fingerprint NULL even after every non-duplicate row's own
+      // baseline resolved itself within one 15-minute sync cycle. Every
+      // row sharing this qb_estimate_id describes the exact same live
+      // QuickBooks estimate fetched this tick, so the SAME fingerprint is
+      // objectively correct for all of them — this establishes ONLY that
+      // baseline on any sibling still missing one, never touching
+      // lead_id/match_status/estimate_status/amount (those stay exactly as
+      // the primary row's own sync, or a human, already set them). Never
+      // deletes, merges, or reassigns a duplicate — per CLAUDE.md's own
+      // "document the issue, do not clean up" guidance for this dataset.
+      for (const dup of existingRows) {
+        if (dup.id !== existing.id && dup.proposal_fingerprint == null) {
+          await rda.update('HandoffEstimate', dup.id, {
+            proposal_fingerprint: revisionEvidence.fingerprint,
+            proposal_fingerprint_computed_at: new Date().toISOString(),
+          }).catch((e) => console.warn(`[qb-sync] duplicate-row baseline backfill failed for ${dup.id}:`, e.message));
+        }
+      }
+
       const sharedBase = {
         qb_estimate_id: qbId,
         qb_estimate_number: qbNumber,

@@ -77,6 +77,28 @@ test('a pre-existing duplicate (>1 row sharing a qb_estimate_id) is surfaced wit
   assert.match(SOURCE, /pre-existing duplicate, not created by this tick/);
 });
 
+test('a pre-existing duplicate missing its content-revision baseline is backfilled, without touching lead_id/match_status/estimate_status', () => {
+  // December 2026 "4 estimates missing a content-revision baseline"
+  // production finding: the dedup block above only ever updates the
+  // single most-recently-created row for a shared qb_estimate_id — any
+  // OTHER duplicate row was never otherwise touched, so a duplicate that
+  // predates the content-fingerprint feature stayed permanently stuck at
+  // proposal_fingerprint NULL. This loop establishes ONLY that baseline on
+  // every sibling still missing one.
+  const body = runQbEstimateSyncInnerBody();
+  const idx = body.indexOf('for (const dup of existingRows)');
+  assert.ok(idx > -1, 'expected a loop backfilling the content-revision baseline onto every duplicate row');
+  const block = body.slice(idx, body.indexOf('const sharedBase = {', idx));
+  assert.match(block, /dup\.id !== existing\.id/, 'must never touch the primary row this tick already updates through the normal path');
+  assert.match(block, /dup\.proposal_fingerprint == null/, 'must only backfill a sibling genuinely missing its baseline, never overwrite an already-established one');
+  assert.match(block, /proposal_fingerprint:\s*revisionEvidence\.fingerprint/);
+  assert.match(block, /proposal_fingerprint_computed_at:/);
+  // The write must be scoped to exactly those two fingerprint fields —
+  // never lead_id/match_status/estimate_status/estimate_amount, which stay
+  // exactly as the primary row's own sync (or a human) already set them.
+  assert.doesNotMatch(block, /lead_id:|match_status:|estimate_status:|estimate_amount:/);
+});
+
 test('runQbEstimateSync has a re-entrancy guard against overlapping runs (cron tick vs. manual job, a slow-running tick, OR a second Railway replica/process)', () => {
   // October 2026, round 2: upgraded from a plain in-process `_estimateSyncRunning`
   // boolean (which never protected against two replicas/processes racing
