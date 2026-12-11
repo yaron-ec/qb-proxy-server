@@ -251,7 +251,7 @@ describe('EstimateFollowUps page — activation cutoff control (historical-estim
     expect(screen.queryByText('Set a cutoff')).not.toBeInTheDocument();
   });
 
-  it('an admin can set a new cutoff; setActivationCutoff is called with the chosen date and max age', async () => {
+  it('an admin can set a new cutoff; setActivationCutoff is called with the chosen Pacific date/time and max age (never a UTC-midnight literal)', async () => {
     renderPage();
     await waitFor(() => expect(getAdminOverview).toHaveBeenCalled());
     fireEvent.click(screen.getByText('Dry-Run Report'));
@@ -259,16 +259,42 @@ describe('EstimateFollowUps page — activation cutoff control (historical-estim
     fireEvent.click(screen.getByText('Set a cutoff'));
 
     const dateInput = document.querySelector('input[type="date"]');
-    fireEvent.change(dateInput, { target: { value: '2026-12-01' } });
+    fireEvent.change(dateInput, { target: { value: '2026-12-11' } });
+    const timeInput = document.querySelector('input[type="time"]');
+    fireEvent.change(timeInput, { target: { value: '09:05' } });
     const maxAgeInput = document.querySelector('input[type="number"]');
     fireEvent.change(maxAgeInput, { target: { value: '21' } });
 
-    getActivationCutoff.mockResolvedValue({ cutoffAt: '2026-12-01T00:00:00.000Z', maxAgeDays: 21, setBy: 'admin@example.com', setAt: '2026-12-02T00:00:00.000Z' });
-    setActivationCutoff.mockResolvedValue({ cutoffAt: '2026-12-01T00:00:00.000Z', maxAgeDays: 21, setBy: 'admin@example.com', setAt: '2026-12-02T00:00:00.000Z' });
+    getActivationCutoff.mockResolvedValue({ cutoffAt: '2026-12-11T17:05:00.000Z', maxAgeDays: 21, setBy: 'admin@example.com', setAt: '2026-12-11T18:30:00.000Z' });
+    setActivationCutoff.mockResolvedValue({ cutoffAt: '2026-12-11T17:05:00.000Z', maxAgeDays: 21, setBy: 'admin@example.com', setAt: '2026-12-11T18:30:00.000Z' });
     fireEvent.click(screen.getByText('Save'));
 
-    await waitFor(() => expect(setActivationCutoff).toHaveBeenCalledWith({ cutoffAt: '2026-12-01T00:00:00.000Z', maxAgeDays: 21 }));
+    // The component sends the raw Pacific wall-clock date/time it was
+    // given — never a bare `${date}T00:00:00Z` literal (the exact
+    // December 2026 incident: "December 11, 9:05 AM Pacific" silently
+    // stored as UTC midnight, which is 4pm Pacific on December 10).
+    await waitFor(() => expect(setActivationCutoff).toHaveBeenCalledWith({ cutoffDate: '2026-12-11', cutoffTime: '09:05', maxAgeDays: 21 }));
     await waitFor(() => expect(screen.getByText(/Automatic enrollment is allowed only for estimates verified sent on\/after/)).toBeInTheDocument());
+    // The re-displayed cutoff must read back as December 11 at 9:05 AM
+    // (Pacific) — never December 10, the exact reported symptom.
+    expect(screen.getByText(/Dec 11, 2026, 09:05 AM/)).toBeInTheDocument();
+    expect(screen.queryByText(/Dec 10, 2026/)).not.toBeInTheDocument();
+  });
+
+  it('loading an existing cutoff populates the date/time inputs from its Pacific wall-clock value, not the raw UTC string', async () => {
+    getActivationCutoff.mockResolvedValue({ cutoffAt: '2026-12-11T17:05:00.000Z', maxAgeDays: 14, setBy: 'yaron@ecconstructiongroup.com', setAt: '2026-12-11T17:05:30.000Z' });
+    renderPage();
+    await waitFor(() => expect(getAdminOverview).toHaveBeenCalled());
+    fireEvent.click(screen.getByText('Dry-Run Report'));
+    await waitFor(() => expect(screen.getByText('Change')).toBeInTheDocument());
+    fireEvent.click(screen.getByText('Change'));
+
+    // 2026-12-11T17:05:00Z is 09:05 Pacific on Dec 11 (PST, UTC-8) — the
+    // editable inputs must reflect THAT, never the raw UTC date/time.
+    const dateInput = document.querySelector('input[type="date"]');
+    const timeInput = document.querySelector('input[type="time"]');
+    expect(dateInput.value).toBe('2026-12-11');
+    expect(timeInput.value).toBe('09:05');
   });
 });
 

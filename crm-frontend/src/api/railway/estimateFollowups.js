@@ -56,9 +56,9 @@ export function getActivationCutoff() {
   return apiCall('/api/v1/estimate-followups/admin/activation-cutoff', { method: 'GET' });
 }
 
-export function setActivationCutoff({ cutoffAt, maxAgeDays } = {}) {
+export function setActivationCutoff({ cutoffDate, cutoffTime, maxAgeDays } = {}) {
   return apiCall('/api/v1/estimate-followups/admin/activation-cutoff', {
-    method: 'PUT', body: { cutoffAt, maxAgeDays },
+    method: 'PUT', body: { cutoffDate, cutoffTime, maxAgeDays },
   });
 }
 

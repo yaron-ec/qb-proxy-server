@@ -14,6 +14,23 @@ import { ArrowLeft, Loader2, RefreshCw, Save, Eye } from "lucide-react";
 import * as railwayApi from "@/lib/railwayApi";
 import * as api from "@/api/railway/estimateFollowups";
 import { reasonLabel } from "@/lib/estimateFollowupReasonLabels";
+import { fmtDateTime } from "@/lib/formatters";
+
+// A real UTC instant's own Pacific wall-clock date/time, for populating an
+// editable date+time control — never a bare `.slice(0, 10)` off the raw
+// ISO string, which reads the UTC calendar date/time, not Pacific's. This
+// is the read-back half of the same December 2026 "Activation Cutoff
+// showed one day earlier than saved" fix as pacificToUtcMs's write half.
+function isoToPacificDateTimeParts(isoStr) {
+  if (!isoStr) return { date: "", time: "" };
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Los_Angeles",
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", hour12: false,
+  }).formatToParts(new Date(isoStr)).reduce((acc, p) => { acc[p.type] = p.value; return acc; }, {});
+  const hour = parts.hour === "24" ? "00" : parts.hour;
+  return { date: `${parts.year}-${parts.month}-${parts.day}`, time: `${hour}:${parts.minute}` };
+}
 
 const STATUS_LABEL = { active: "Active", paused: "Paused", completed: "Completed", stopped: "Stopped" };
 
@@ -32,12 +49,6 @@ function fmtDate(v) {
   const d = new Date(v);
   return Number.isNaN(d.getTime()) ? "—" : d.toLocaleDateString();
 }
-function fmtDateTime(v) {
-  if (!v) return "—";
-  const d = new Date(v);
-  return Number.isNaN(d.getTime()) ? "—" : d.toLocaleString();
-}
-
 function OverviewTab() {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -112,12 +123,19 @@ function ActivationCutoffControl({ isAdminOrManager, isAdmin }) {
   const [error, setError] = useState(null);
   const [editing, setEditing] = useState(false);
   const [cutoffDate, setCutoffDate] = useState("");
+  const [cutoffTime, setCutoffTime] = useState("00:00");
   const [maxAgeDays, setMaxAgeDays] = useState("14");
   const [saving, setSaving] = useState(false);
 
   const load = () => {
     api.getActivationCutoff()
-      .then((res) => { setCutoff(res); setCutoffDate(res.cutoffAt ? res.cutoffAt.slice(0, 10) : ""); setMaxAgeDays(String(res.maxAgeDays)); })
+      .then((res) => {
+        setCutoff(res);
+        const parts = isoToPacificDateTimeParts(res.cutoffAt);
+        setCutoffDate(parts.date);
+        setCutoffTime(parts.time || "00:00");
+        setMaxAgeDays(String(res.maxAgeDays));
+      })
       .catch((e) => setError(e.data?.message || e.message || "Failed to load"));
   };
   useEffect(() => { if (isAdminOrManager) load(); /* eslint-disable-line react-hooks/exhaustive-deps */ }, [isAdminOrManager]);
@@ -129,7 +147,13 @@ function ActivationCutoffControl({ isAdminOrManager, isAdmin }) {
     setSaving(true);
     setError(null);
     try {
-      await api.setActivationCutoff({ cutoffAt: new Date(`${cutoffDate}T00:00:00Z`).toISOString(), maxAgeDays: Number(maxAgeDays) || undefined });
+      // Sent as raw Pacific wall-clock date/time, same convention as the
+      // Email Campaign scheduler — the backend converts via
+      // lib/reminderTime.js#pacificToUtcMs (DST-safe), never a bare
+      // `${cutoffDate}T00:00:00Z` literal, which silently stored UTC
+      // midnight (4pm Pacific the PREVIOUS day in December) regardless of
+      // what date/time the admin actually intended.
+      await api.setActivationCutoff({ cutoffDate, cutoffTime: cutoffTime || "00:00", maxAgeDays: Number(maxAgeDays) || undefined });
       setEditing(false);
       load();
     } catch (e) {
@@ -156,8 +180,8 @@ function ActivationCutoffControl({ isAdminOrManager, isAdmin }) {
         cutoff.cutoffAt ? (
           <p className="text-[11px] text-slate-600">
             Automatic enrollment is allowed only for estimates verified sent on/after{" "}
-            <strong>{new Date(cutoff.cutoffAt).toLocaleDateString()}</strong>, and no older than{" "}
-            <strong>{cutoff.maxAgeDays} days</strong>. Approved by {cutoff.setBy} on {new Date(cutoff.setAt).toLocaleString()}.
+            <strong>{fmtDateTime(cutoff.cutoffAt)} Pacific Time</strong>, and no older than{" "}
+            <strong>{cutoff.maxAgeDays} days</strong>. Approved by {cutoff.setBy} on {fmtDateTime(cutoff.setAt)} Pacific Time.
           </p>
         ) : (
           <p className="text-[11px] text-amber-700 font-semibold">
@@ -168,8 +192,12 @@ function ActivationCutoffControl({ isAdminOrManager, isAdmin }) {
       ) : (
         <div className="flex flex-wrap items-end gap-2">
           <div>
-            <label className="block text-[10px] font-bold text-slate-500 uppercase">Cutoff date</label>
+            <label className="block text-[10px] font-bold text-slate-500 uppercase">Cutoff date (Pacific)</label>
             <input type="date" value={cutoffDate} onChange={(e) => setCutoffDate(e.target.value)} className="text-xs border border-slate-200 rounded px-2 py-1" />
+          </div>
+          <div>
+            <label className="block text-[10px] font-bold text-slate-500 uppercase">Cutoff time (Pacific)</label>
+            <input type="time" value={cutoffTime} onChange={(e) => setCutoffTime(e.target.value)} className="text-xs border border-slate-200 rounded px-2 py-1" />
           </div>
           <div>
             <label className="block text-[10px] font-bold text-slate-500 uppercase">Max evidence age (days)</label>
