@@ -29,6 +29,14 @@
  *       lib/estimateFollowupActivationCutoff.js; the explicit, persisted
  *       approval gate for automatic enrollment, independent of
  *       ESTIMATE_FOLLOWUP_DRY_RUN)
+ *     PUT  /api/v1/estimate-followups/admin/runtime-flags  (admin only — see
+ *       lib/estimateFollowupRuntimeConfig.js; the shared, DB-backed source
+ *       of truth both Railway services read for dryRun/replyDetectionEnabled/
+ *       replyNotificationsEnabled. GET /automation-status's sendingConfig
+ *       already reports the live values; this is the one write path that
+ *       was missing when that module shipped — without it, neither
+ *       service's own ESTIMATE_FOLLOWUP_DRY_RUN env var has any effect
+ *       once this row exists, since the DB value always wins)
  *     GET  /api/v1/estimate-followups/templates
  *     GET  /api/v1/estimate-followups/templates/:key/history
  *     PUT  /api/v1/estimate-followups/templates/:key   (admin only — content/compliance edit)
@@ -526,6 +534,32 @@ router.put('/estimate-followups/admin/activation-cutoff', requireAuth, requireRo
       return res.status(400).json({ error: 'invalid_input', message: e.message });
     }
     logAndRespondUnexpectedError(e, res, 'set activation cutoff');
+  }
+});
+
+// ── Runtime flags write path (admin only) — the counterpart to
+//    GET /automation-status's read-only sendingConfig. Required so an
+//    admin can actually flip dryRun/replyDetectionEnabled/
+//    replyNotificationsEnabled from the CRM itself: these three flags are
+//    now governed by the shared DB row (lib/estimateFollowupRuntimeConfig.js),
+//    which always wins over either Railway service's own env var once it
+//    exists — an env var change alone has NO effect at that point. ───────
+router.put('/estimate-followups/admin/runtime-flags', requireAuth, requireRole('admin'), async (req, res) => {
+  try {
+    const { dryRun, replyDetectionEnabled, replyNotificationsEnabled } = req.body || {};
+    if (dryRun === undefined && replyDetectionEnabled === undefined && replyNotificationsEnabled === undefined) {
+      return res.status(400).json({ error: 'at_least_one_flag_required' });
+    }
+    for (const [name, v] of [['dryRun', dryRun], ['replyDetectionEnabled', replyDetectionEnabled], ['replyNotificationsEnabled', replyNotificationsEnabled]]) {
+      if (v !== undefined && typeof v !== 'boolean') return res.status(400).json({ error: 'invalid_input', message: `${name} must be a boolean` });
+    }
+    const saved = await runtimeConfig.setRuntimeFlags({ dryRun, replyDetectionEnabled, replyNotificationsEnabled, setBy: req.user.email });
+    res.json(saved);
+  } catch (e) {
+    if (e instanceof Error && /setBy is required/.test(e.message)) {
+      return res.status(400).json({ error: 'invalid_input', message: e.message });
+    }
+    logAndRespondUnexpectedError(e, res, 'set runtime flags');
   }
 });
 

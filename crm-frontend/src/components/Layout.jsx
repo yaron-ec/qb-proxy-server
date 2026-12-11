@@ -4,7 +4,7 @@ import { createPortal } from "react-dom";
 import React from "react";
 import {
   Users, BarChart2,
-  Settings, ChevronLeft, ChevronRight, LogOut, TrendingUp, FileBarChart, Kanban, CalendarDays, Activity, Building2, Mail
+  Settings, ChevronLeft, ChevronRight, LogOut, TrendingUp, FileBarChart, Kanban, CalendarDays, Megaphone
 } from "lucide-react";
 import { useAuth } from "@/lib/AuthContext";
 import { useIsMobile } from "@/hooks/use-mobile";
@@ -31,37 +31,44 @@ const DEFAULT_COMPANY_LOCATION = "Los Angeles, CA";
 // pages/MobileDayView.jsx) is now the single canonical entry point;
 // '/daily-map' remains a route for backward-compatible deep links (see
 // App.jsx) but is no longer a competing sidebar destination.
-const NAV_ITEMS = [
+//
+// December 2026 navigation reorganization: as administrative functionality
+// grew (System Health, Company Management, Email Campaigns, Estimate
+// Follow-Ups, Integrations diagnostics), the main sidebar — meant to stay
+// focused on daily business operations — was accumulating admin-only
+// destinations most users could never open (a 403 on click). System Health
+// and Company Management moved into Settings (see the new link-type
+// NAV_SECTIONS entries in pages/Settings.jsx — same pages, same routes,
+// same role checks, just reached through Settings instead of a top-level
+// item). Email Campaigns moved under the new Marketing destination below.
+// No route changed — every existing URL/bookmark/direct link still works.
+// Split around the conditionally-shown Marketing item (below) so it can be
+// inserted in its real sidebar position — immediately before Settings,
+// never appended after every item like the old role-gated entries were.
+const NAV_ITEMS_BEFORE_MARKETING = [
   { path: "/",              label: "Dashboard",       icon: BarChart2 },
   { path: "/my-day",        label: "My Day",          icon: CalendarDays },
   { path: "/leads",         label: "Active Leads",    icon: Users },
   { path: "/kanban",        label: "Status Board",    icon: Kanban },
   { path: "/deals",         label: "Deals",           icon: TrendingUp },
   { path: "/reports",       label: "Reports",         icon: FileBarChart },
+];
+const NAV_ITEMS_AFTER_MARKETING = [
   { path: "/settings",      label: "Settings",        icon: Settings },
-  // Admin-only in practice (the page itself and the backend both enforce
-  // this — see pages/SystemHealth.jsx and routes/systemInfo.js) but listed
-  // for everyone here, matching this array's existing no-role-filtering
-  // convention (see the comment above NAV_ITEMS) rather than introducing a
-  // new, first-of-its-kind role-gated nav mechanism in this pass.
-  { path: "/system-health", label: "System Health",   icon: Activity },
 ];
 
-// Platform-admin-only (PRODUCTIZATION — multi-company onboarding workflow).
-// Deliberately filtered by user.is_platform_admin below rather than added
-// to NAV_ITEMS directly — unlike every item above (shown to everyone
-// regardless of role, see the comment above NAV_ITEMS), showing a "Company
-// Management" link to every user of every company it would always 403 for
-// is a genuine UX/security-perception problem a non-filtered nav can't
-// avoid, so this one first-of-its-kind role-gated nav entry is justified.
-const PLATFORM_NAV_ITEM = { path: "/platform/companies", label: "Company Management", icon: Building2 };
-
-// Email Campaigns (December 2026) — same role-gated-nav justification as
-// PLATFORM_NAV_ITEM above: only the two configured campaign managers
-// (currentUser?.is_campaign_manager, computed server-side in GET /me the
-// same way is_platform_admin is) can ever use this page, so showing it to
-// everyone else would always 403.
-const CAMPAIGNS_NAV_ITEM = { path: "/email-campaigns", label: "Email Campaigns", icon: Mail };
+// Marketing (December 2026) — the new Website & Growth reporting dashboard
+// plus the existing Email Campaigns feature, grouped under one destination.
+// Gated to whoever could already reach ONE of the two things it now holds:
+// an admin (the new, sensitive Website & Growth report — business figures
+// and approver email addresses, per the reporting API's own access rule)
+// OR an existing campaign manager (currentUser?.is_campaign_manager, the
+// SAME flag that already gated the standalone Email Campaigns nav item —
+// unchanged, so no existing campaign manager loses access). pages/Marketing.jsx
+// itself re-checks both independently and only ever shows a user the part
+// they're actually allowed to see — this nav-level check is a UX courtesy,
+// the real enforcement is server-side on each piece.
+const MARKETING_NAV_ITEM = { path: "/marketing", label: "Marketing", icon: Megaphone };
 
 function NavItem({ path, label, icon: Icon, active, collapsed }) {
   const [tooltipPos, setTooltipPos] = useState(null);
@@ -309,17 +316,16 @@ function LayoutComponent() {
 
         {/* Nav Items */}
         <nav className="flex-1 px-2 py-4 space-y-0.5 overflow-hidden">
-          {NAV_ITEMS.map(({ path, label, icon: Icon }) => (
+          {NAV_ITEMS_BEFORE_MARKETING.map(({ path, label, icon: Icon }) => (
             <NavItem key={path} path={path} label={label} icon={Icon} active={isActive(path)} collapsed={collapsed} />
           ))}
-          {currentUser?.is_platform_admin && (
-            <NavItem path={PLATFORM_NAV_ITEM.path} label={PLATFORM_NAV_ITEM.label} icon={PLATFORM_NAV_ITEM.icon}
-              active={isActive(PLATFORM_NAV_ITEM.path)} collapsed={collapsed} />
+          {(currentUser?.role === 'admin' || currentUser?.is_campaign_manager) && (
+            <NavItem path={MARKETING_NAV_ITEM.path} label={MARKETING_NAV_ITEM.label} icon={MARKETING_NAV_ITEM.icon}
+              active={isActive(MARKETING_NAV_ITEM.path)} collapsed={collapsed} />
           )}
-          {currentUser?.is_campaign_manager && (
-            <NavItem path={CAMPAIGNS_NAV_ITEM.path} label={CAMPAIGNS_NAV_ITEM.label} icon={CAMPAIGNS_NAV_ITEM.icon}
-              active={isActive(CAMPAIGNS_NAV_ITEM.path)} collapsed={collapsed} />
-          )}
+          {NAV_ITEMS_AFTER_MARKETING.map(({ path, label, icon: Icon }) => (
+            <NavItem key={path} path={path} label={label} icon={Icon} active={isActive(path)} collapsed={collapsed} />
+          ))}
         </nav>
 
         {/* Footer */}

@@ -66,6 +66,20 @@ export function getAutomationStatus() {
   return apiCall('/api/v1/estimate-followups/admin/automation-status', { method: 'GET' });
 }
 
+// The write counterpart to getAutomationStatus's sendingConfig -- admin
+// only. Pass only the flag(s) to change; an omitted flag keeps its
+// current value (never silently reset). This is the shared, DB-backed
+// source of truth both Railway services read -- setting it here is the
+// ONLY way to actually change ESTIMATE_FOLLOWUP_DRY_RUN /
+// ESTIMATE_FOLLOWUP_REPLY_DETECTION_ENABLED / ESTIMATE_FOLLOWUP_REPLY_NOTIFICATIONS_ENABLED
+// once this row exists; the Railway env vars of the same name become
+// inert the moment it does.
+export function setRuntimeFlags({ dryRun, replyDetectionEnabled, replyNotificationsEnabled } = {}) {
+  return apiCall('/api/v1/estimate-followups/admin/runtime-flags', {
+    method: 'PUT', body: { dryRun, replyDetectionEnabled, replyNotificationsEnabled },
+  });
+}
+
 export function getAmbiguousReplies() {
   return apiCall('/api/v1/estimate-followups/admin/ambiguous-replies', { method: 'GET' });
 }

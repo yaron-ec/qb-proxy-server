@@ -65,7 +65,7 @@ function IntegrationCard({ moduleKey, data }) {
   const lc = data.live_check;
 
   return (
-    <Card>
+    <Card id={moduleKey}>
       <CardHeader className="flex items-center justify-between">
         <span className="text-sm font-semibold text-slate-800">{label}</span>
         <StateBadge state={data.state} />
@@ -391,6 +391,18 @@ export default function SystemHealth() {
   };
 
   useEffect(() => { load(false); }, []);
+
+  // Settings' "Backups & Recovery" link (and any other deep link) points at
+  // /system-health#<moduleKey> -- a client-side route change, so the browser's
+  // own native on-load hash scroll never fires. Scroll to the matching card
+  // once the integration cards have actually rendered.
+  useEffect(() => {
+    if (!info) return;
+    const hash = window.location.hash?.slice(1);
+    if (!hash) return;
+    const el = document.getElementById(hash);
+    if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+  }, [info]);
 
   useEffect(() => {
     fetch("/sw.js", { cache: "no-store" })

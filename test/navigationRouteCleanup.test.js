@@ -60,11 +60,22 @@ test('App.jsx no longer imports or routes the removed pages', () => {
   assert.ok(!src.includes('path="/estimates"'));
 });
 
-test('Layout.jsx has one canonical NAV_ITEMS list (no duplicate identical arrays)', () => {
+test('Layout.jsx has one canonical nav item list (no duplicate identical arrays)', () => {
   const src = readFile('components/Layout.jsx');
   assert.ok(!/const NAV_ITEMS_ALL\s*=/.test(src), 'the old duplicate array declaration must be gone');
   assert.ok(!/const NAV_ITEMS_SALES_REP\s*=/.test(src), 'the old duplicate array declaration must be gone');
-  assert.ok(src.includes('const NAV_ITEMS ='), 'must define one NAV_ITEMS array');
+  // December 2026 navigation reorganization split the single NAV_ITEMS
+  // array into two, so the new Marketing nav item can be inserted between
+  // them at its required sidebar position (Reports, Marketing, Settings) --
+  // this is an intentional, non-duplicate split, not a reintroduction of
+  // the ALL/SALES_REP bug above (two literally-identical arrays). Guard
+  // both: the two new arrays must exist, and must not be identical to
+  // each other.
+  const beforeMatch = src.match(/const NAV_ITEMS_BEFORE_MARKETING\s*=\s*(\[[\s\S]*?\n\]);/);
+  const afterMatch = src.match(/const NAV_ITEMS_AFTER_MARKETING\s*=\s*(\[[\s\S]*?\n\]);/);
+  assert.ok(beforeMatch, 'must define NAV_ITEMS_BEFORE_MARKETING');
+  assert.ok(afterMatch, 'must define NAV_ITEMS_AFTER_MARKETING');
+  assert.notStrictEqual(beforeMatch[1], afterMatch[1], 'the two split arrays must not be identical -- that would be the original duplicate-array bug again');
 });
 
 test('Layout.jsx desktop nav includes My Day (previously mobile-only)', () => {

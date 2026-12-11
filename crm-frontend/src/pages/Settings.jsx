@@ -4,7 +4,8 @@ import * as railwaySettings from "@/api/railway/settings";
 import { EC_PROJECT_TYPES } from "@/lib/projectTypes";
 import {
   ArrowLeft, Plus, X, GripVertical, Building2, Users, RefreshCw,
-  Database, Tag, Wrench, MapPin, UserCheck, Mail, ChevronDown, Menu, FileSignature, Link2, CheckCircle, AlertCircle, Clock, Trash2, DollarSign, LogOut, ClipboardList, Bell
+  Database, Tag, Wrench, MapPin, UserCheck, Mail, ChevronDown, Menu, FileSignature, Link2, CheckCircle, AlertCircle, Clock, Trash2, DollarSign, LogOut, ClipboardList, Bell,
+  Activity, FileClock, ShieldCheck, ArrowUpRight, Plug
 } from "lucide-react";
 import SignNowSettingsTab from "../components/SignNowSettingsTab";
 import CaptureLinkTab from "../components/CaptureLinkTab";
@@ -66,14 +67,49 @@ const DEFAULT_SOURCES = [
 // SettingsLoadWarning above, which already surfaces that failure visibly).
 const DEFAULT_CONTACT_OWNERS = [];
 
+// December 2026 navigation reorganization: Settings is now where System
+// Health, Company Management, and a few other separate-page destinations
+// are reached from, instead of the main sidebar (see components/Layout.jsx's
+// own header comment). An item with a `path` is a LINK to that existing,
+// unchanged route/page — rendered as a real navigation, never re-fetched or
+// re-rendered inline — so none of this duplicates or rebuilds anything;
+// every id-only item below is still the original inline tab it always was.
+// `platformAdminOnly` narrows a link-type item further than the surrounding
+// admin-only section, matching exactly the gating components/Layout.jsx's
+// old PLATFORM_NAV_ITEM used before this move (currentUser?.is_platform_admin).
 const NAV_SECTIONS = [
   {
-    group: "General",
+    group: "General Settings",
     items: [
       { id: "company", label: "Company Info", icon: Building2 },
+    ]
+  },
+  {
+    group: "Company Management",
+    items: [
+      { id: "platform-companies", label: "Company Management", icon: Building2, path: "/platform/companies", platformAdminOnly: true },
+    ]
+  },
+  {
+    group: "Users & Permissions",
+    items: [
       { id: "users", label: "Users", icon: Users },
       { id: "allowlist", label: "Access Control", icon: UserCheck },
       { id: "access-requests", label: "Access Requests", icon: Mail },
+    ]
+  },
+  {
+    group: "Automations",
+    items: [
+      { id: "reminders", label: "Appointment Reminders", icon: Clock },
+      { id: "notification-preferences", label: "Notification Preferences", icon: Bell },
+      { id: "email", label: "Email Settings", icon: Mail },
+    ]
+  },
+  {
+    group: "Estimate Follow-Ups",
+    items: [
+      { id: "estimate-followups-link", label: "Estimate Follow-Ups", icon: FileClock, path: "/estimate-followups" },
     ]
   },
   {
@@ -81,8 +117,9 @@ const NAV_SECTIONS = [
     items: [
       { id: "quickbooks", label: "QuickBooks", icon: DollarSign },
       { id: "syncs", label: "Syncs", icon: RefreshCw },
-
       { id: "properties", label: "Properties", icon: Database },
+      { id: "signnow", label: "SignNow", icon: FileSignature },
+      { id: "integrations-link", label: "Integrations Diagnostics", icon: Plug, path: "/integrations" },
     ]
   },
   {
@@ -97,23 +134,21 @@ const NAV_SECTIONS = [
     ]
   },
   {
-    group: "Notifications",
-    items: [
-      { id: "email", label: "Email Settings", icon: Mail },
-      { id: "notification-preferences", label: "Notification Preferences", icon: Bell },
-      { id: "reminders", label: "Appointment Reminders", icon: Clock },
-    ]
-  },
-  {
-    group: "E-Signature",
-    items: [
-      { id: "signnow", label: "SignNow", icon: FileSignature },
-    ]
-  },
-  {
     group: "Call Center",
     items: [
       { id: "capturelink", label: "Capture Form Link", icon: Link2 },
+    ]
+  },
+  {
+    group: "System Health",
+    items: [
+      { id: "system-health-link", label: "System Health", icon: Activity, path: "/system-health" },
+    ]
+  },
+  {
+    group: "Backups & Recovery",
+    items: [
+      { id: "backups-link", label: "Backups & Recovery", icon: ShieldCheck, path: "/system-health#database_backup" },
     ]
   },
   {
@@ -139,10 +174,17 @@ export default function Settings() {
   const [activeTab, setActiveTab] = useState("users");
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [userRole, setUserRole] = useState(null);
+  const [isPlatformAdmin, setIsPlatformAdmin] = useState(false);
   const [userRoleLoaded, setUserRoleLoaded] = useState(false);
 
   useEffect(() => {
-    railwayApi.me().then(r => r.user).then(u => { setUserRole(u?.role); setUserRoleLoaded(true); });
+    railwayApi.me().then(r => r.user).then(u => {
+      setUserRole(u?.role);
+      // Same flag components/Layout.jsx's old PLATFORM_NAV_ITEM used —
+      // Company Management's link below is gated identically to before.
+      setIsPlatformAdmin(!!u?.is_platform_admin);
+      setUserRoleLoaded(true);
+    });
   }, []);
 
   const [statuses, setStatuses] = useState(DEFAULT_STATUSES);
@@ -258,11 +300,25 @@ export default function Settings() {
           of one long flat list of every settings page. */}
       {mobileNavOpen && (
         <div className="md:hidden bg-white border-b border-slate-200 px-4 py-3 space-y-4 flex-shrink-0 shadow-md max-h-[70vh] overflow-y-auto">
-          {NAV_SECTIONS.filter(s => !isReadOnly || ['General', 'CRM Configuration', 'Account'].includes(s.group)).map(({ group, items }) => (
+          {NAV_SECTIONS.filter(s => !isReadOnly || ['General Settings', 'CRM Configuration', 'Account'].includes(s.group))
+            .map(s => ({ ...s, items: s.items.filter(it => !it.platformAdminOnly || isPlatformAdmin) }))
+            .filter(s => s.items.length > 0)
+            .map(({ group, items }) => (
             <div key={group}>
               <p className="text-[11px] font-semibold text-slate-400 px-3 mb-1">{group}</p>
               <div className="space-y-1">
-                {items.map(({ id, label, icon: Icon }) => (
+                {items.map(({ id, label, icon: Icon, path }) => path ? (
+                  <Link
+                    key={id}
+                    to={path}
+                    onClick={() => setMobileNavOpen(false)}
+                    className="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors text-left text-slate-600 hover:bg-slate-50 hover:text-slate-800"
+                  >
+                    <Icon className="w-4 h-4 flex-shrink-0" />
+                    {label}
+                    <ArrowUpRight className="w-3 h-3 flex-shrink-0 ml-auto text-slate-300" />
+                  </Link>
+                ) : (
                   <button
                     key={id}
                     onClick={() => handleNavClick(id)}
@@ -300,11 +356,27 @@ export default function Settings() {
             <p className="text-xs font-semibold text-slate-500">Settings</p>
           </div>
           <nav className="flex-1 px-2 pb-4 space-y-5">
-            {NAV_SECTIONS.filter(s => !isReadOnly || ['General', 'CRM Configuration', 'Account'].includes(s.group)).map(({ group, items }) => (
+            {NAV_SECTIONS.filter(s => !isReadOnly || ['General Settings', 'CRM Configuration', 'Account'].includes(s.group))
+              .map(s => ({ ...s, items: s.items.filter(it => !it.platformAdminOnly || isPlatformAdmin) }))
+              .filter(s => s.items.length > 0)
+              .map(({ group, items }) => (
               <div key={group}>
                 <p className="text-[11px] font-semibold text-slate-400 px-3 mb-1.5">{group}</p>
                 <div className="space-y-0.5">
-                  {items.map(({ id, label, icon: Icon }) => {
+                  {items.map(({ id, label, icon: Icon, path }) => {
+                    if (path) {
+                      return (
+                        <Link
+                          key={id}
+                          to={path}
+                          className="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm transition-all duration-150 text-left relative group text-slate-600 hover:bg-slate-50 hover:text-slate-800 font-medium"
+                        >
+                          <Icon className="w-4 h-4 flex-shrink-0 text-slate-400 group-hover:text-slate-600" />
+                          <span className="truncate flex-1">{label}</span>
+                          <ArrowUpRight className="w-3.5 h-3.5 flex-shrink-0 text-slate-300 group-hover:text-slate-400" />
+                        </Link>
+                      );
+                    }
                     const active = activeTab === id;
                     return (
                       <button
