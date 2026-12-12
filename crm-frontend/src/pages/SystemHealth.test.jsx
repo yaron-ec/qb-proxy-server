@@ -10,8 +10,17 @@
  * value ever appears in the rendered output.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor, fireEvent } from '@testing-library/react';
+import { render as rtlRender, screen, waitFor, fireEvent } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
 import SystemHealth from './SystemHealth';
+
+// SystemHealth now renders the shared PageHeader, which uses react-router-dom's
+// <Link> for its breadcrumb -- every render() in this file needs a Router
+// context, matching the established convention in Settings.test.jsx and
+// Integrations.qbAuth.test.jsx.
+function render(ui) {
+  return rtlRender(ui, { wrapper: MemoryRouter });
+}
 
 const get = vi.fn();
 vi.mock('@/api/railway/systemInfo', () => ({

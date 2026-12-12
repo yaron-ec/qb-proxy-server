@@ -1,10 +1,11 @@
 import { useState, useEffect, useCallback, useRef } from "react";
-import { useParams, useNavigate } from "react-router-dom";
+import { useParams } from "react-router-dom";
 import { useAuth } from "@/lib/AuthContext";
 import { useToast } from "@/components/ui/use-toast";
-import { Loader2, Monitor, Smartphone, Send, Clock, XCircle, ArrowLeft, Ban } from "lucide-react";
+import { Loader2, Monitor, Smartphone, Send, Clock, XCircle, Ban } from "lucide-react";
 import { Card, CardContent } from "@/components/DesignSystem/Card";
-import { PageTitle, PageSubtitle, SectionTitle, HelperText } from "@/components/DesignSystem/SectionHeader";
+import { PageTitle, SectionTitle, HelperText } from "@/components/DesignSystem/SectionHeader";
+import { PageHeader } from "@/components/DesignSystem/PageHeader";
 import { Button } from "@/components/DesignSystem/Button";
 import { StatusBadge } from "@/components/DesignSystem/Badge";
 import { Alert } from "@/components/DesignSystem/Alert";
@@ -486,7 +487,6 @@ function SendTab({ campaign, counts, editable, onChanged }) {
 export default function EmailCampaignDetail() {
   const { id } = useParams();
   const { user } = useAuth();
-  const navigate = useNavigate();
   const [campaign, setCampaign] = useState(null);
   const [filterOptions, setFilterOptions] = useState({});
   const [loading, setLoading] = useState(true);
@@ -515,15 +515,15 @@ export default function EmailCampaignDetail() {
   const editable = campaign.status === "draft" || campaign.status === "scheduled";
 
   return (
-    <div className="min-h-full bg-background" style={{ paddingTop: "max(env(safe-area-inset-top), 1.5rem)" }}>
+    <div className="min-h-full bg-background">
+      <PageHeader
+        backTo="/email-campaigns"
+        backLabel="All Campaigns"
+        crumbs={[{ label: "Marketing", to: "/marketing" }, { label: "Email Campaigns", to: "/email-campaigns" }, { label: campaign.name }]}
+        title={campaign.name}
+        actions={<StatusPill status={campaign.status} />}
+      />
       <div className="max-w-[1200px] mx-auto px-6 py-8 space-y-4">
-        <button onClick={() => navigate("/email-campaigns")} className="flex items-center gap-1 text-xs font-semibold text-slate-500 hover:text-slate-700"><ArrowLeft className="w-3.5 h-3.5" /> All Campaigns</button>
-        <div className="flex items-center justify-between flex-wrap gap-3">
-          <div className="flex items-center gap-3">
-            <PageTitle>{campaign.name}</PageTitle>
-            <StatusPill status={campaign.status} />
-          </div>
-        </div>
         <TabBar active={tab} onChange={setTab} />
         {tab === "Content" && <ContentTab campaign={campaign} editable={editable} onSaved={load} />}
         {tab === "Recipients" && <RecipientsTab campaign={campaign} filterOptions={filterOptions} editable={editable} onChanged={load} />}

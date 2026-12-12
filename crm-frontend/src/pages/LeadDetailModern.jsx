@@ -10,17 +10,17 @@ import { statusBadgeClass } from "@/lib/design-system";
 import { parseFollowUpDate, getTodayLocal } from "@/lib/sortActiveLeads";
 import { fmtMoney, formatPhone, toTitleCase, formatProjectType } from "@/lib/formatters";
 import { callPhone, sendSMS, composeEmail } from "@/lib/contactActions";
-import { copyToClipboard } from "@/lib/clipboard";
 import {
   ArrowLeft, Phone, Mail, Calendar, CheckCircle2, Clock,
   Pencil, Trash2, MessageSquare, AlertCircle, FileText,
-  Check, Copy, MapPin, Briefcase, User, RefreshCw,
+  MapPin, Briefcase, User, RefreshCw,
   DollarSign, AlertTriangle, ExternalLink, FileSignature,
   Paperclip, TrendingUp, History, ChevronDown, ChevronUp, Bell, BellOff
 } from "lucide-react";
 import Tip from "@/components/ui/Tip";
 import ContactActions from "@/components/ContactActions";
 import ContactInfoEditor from "@/components/ContactInfoEditor";
+import CopyButton from "@/components/CopyButton";
 import { Switch } from "@/components/ui/switch";
 import { useToast } from "@/components/ui/use-toast";
 import { StatusBadge, Card, CardHeader, CardContent, SectionTitle, Label, Button } from "@/components/DesignSystem";
@@ -672,7 +672,7 @@ function LeftSidebarContent({ lead, updateField, onLeadUpdate, contactOwners, pr
             <div className="flex items-start gap-1 min-w-0">
               <h2 className="text-xl font-bold text-slate-900 flex-1 min-w-0 leading-tight break-words">{toTitleCase(lead.first_name)} {toTitleCase(lead.last_name)}</h2>
               <div className="flex items-center gap-1 flex-shrink-0 mt-0.5">
-                <CopyButton value={`${toTitleCase(lead.first_name)} ${toTitleCase(lead.last_name)}`} label="Name" />
+                <CopyButton value={`${toTitleCase(lead.first_name)} ${toTitleCase(lead.last_name)}`} label="Name" className={LEAD_DETAIL_COPY_BTN_CLASS} />
               {(currentUser?.role === 'admin' || currentUser?.role === 'manager') && (
                 <EditNameButton lead={lead} onSave={async (first, last) => {
                   const res = await railwayLeads.update(lead.id || lead.railway_id, { first_name: first, last_name: last });
@@ -900,44 +900,11 @@ function ContactRow({ icon: Icon, children, iconClass = "text-slate-400" }) {
   return <InfoRow icon={Icon} iconClass={iconClass}>{children}</InfoRow>;
 }
 
-// ── Copy Button — copies a value to clipboard with a "Copied" toast ──────────
-// Uses the shared lib/clipboard.js#copyToClipboard (modern Clipboard API
-// with a legacy execCommand fallback for browsers/contexts where it's
-// unavailable or rejects) rather than a bare navigator.clipboard.writeText
-// call, so this stays correct on mobile and in every browser this CRM
-// needs to support — see ContactInfoEditor.jsx's CopyBtn for the
-// production incident that motivated extracting this shared helper.
-function CopyButton({ value, label }) {
-  const { toast } = useToast();
-  const [copied, setCopied] = useState(false);
-
-  const handleCopy = async (e) => {
-    e.stopPropagation();
-    e.preventDefault();
-    if (!value) return;
-    try {
-      await copyToClipboard(value);
-      setCopied(true);
-      toast({ title: `${label || 'Value'} copied`, duration: 1500 });
-      setTimeout(() => setCopied(false), 1200);
-    } catch (err) {
-      toast({ title: `Couldn't copy ${(label || 'value').toLowerCase()} — please copy it manually`, variant: 'destructive', duration: 2500 });
-    }
-  };
-
-  return (
-    <Tip label={copied ? "Copied!" : `Copy ${label || ''}`.trim()} side="top">
-      <button
-        type="button"
-        onClick={handleCopy}
-        aria-label={`Copy ${label || ''}`.trim()}
-        className="btn-compact flex items-center justify-center w-6 h-6 rounded text-slate-300 hover:text-amber-500 hover:bg-amber-50 transition-colors flex-shrink-0"
-      >
-        {copied ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
-      </button>
-    </Tip>
-  );
-}
+// CopyButton is now the shared src/components/CopyButton.jsx (fixes the
+// December 2026 mobile copy bug and adds a manual-copy fallback — see that
+// file's own header for the full explanation) rather than a local copy of
+// the same logic duplicated from ContactInfoEditor.jsx.
+const LEAD_DETAIL_COPY_BTN_CLASS = "btn-compact flex items-center justify-center w-6 h-6 rounded text-slate-300 hover:text-amber-500 hover:bg-amber-50 transition-colors flex-shrink-0";
 
 // ── EmailEditField — async save with loading/error state ────────────────────
 function EmailEditField({ lead, updateField, composeEmail }) {
@@ -974,7 +941,7 @@ function EmailEditField({ lead, updateField, composeEmail }) {
               <Mail className="w-3 h-3" />
             </a>
           </Tip>
-          <CopyButton value={lead.email} label="Email" />
+          <CopyButton value={lead.email} label="Email" className={LEAD_DETAIL_COPY_BTN_CLASS} />
         </div>
       </div>
     );
@@ -1084,7 +1051,7 @@ export function EditableField({ label, value, onSave, type = "text", options = [
           <div className="flex items-center justify-between gap-2">
             <div className="flex-1 min-w-0">{children}</div>
             <div className="flex items-center gap-1 flex-shrink-0">
-              {copyValue && <CopyButton value={copyValue} label={copyLabel} />}
+              {copyValue && <CopyButton value={copyValue} label={copyLabel} className={LEAD_DETAIL_COPY_BTN_CLASS} />}
               {editable && showPencil && <Pencil className="w-3 h-3 text-slate-300 group-hover:text-amber-500 transition-colors flex-shrink-0" />}
             </div>
           </div>

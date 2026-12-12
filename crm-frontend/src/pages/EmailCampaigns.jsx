@@ -4,7 +4,8 @@ import { useAuth } from "@/lib/AuthContext";
 import { useToast } from "@/components/ui/use-toast";
 import { Plus, Loader2, Copy, Trash2, Mail, FileText } from "lucide-react";
 import { Card, CardContent } from "@/components/DesignSystem/Card";
-import { PageTitle, PageSubtitle, SectionTitle, HelperText } from "@/components/DesignSystem/SectionHeader";
+import { PageTitle, SectionTitle, HelperText } from "@/components/DesignSystem/SectionHeader";
+import { PageHeader } from "@/components/DesignSystem/PageHeader";
 import { Button } from "@/components/DesignSystem/Button";
 import { StatusBadge } from "@/components/DesignSystem/Badge";
 import * as campaignsApi from "@/api/railway/emailCampaigns";
@@ -89,9 +90,12 @@ export default function EmailCampaigns() {
 
   useEffect(() => { if (user?.is_campaign_manager) load(); }, [user, load]);
 
+  const EMAIL_CAMPAIGNS_CRUMBS = [{ label: "Marketing", to: "/marketing" }, { label: "Email Campaigns" }];
+
   if (user && !user.is_campaign_manager) {
     return (
       <div className="min-h-full bg-background">
+        <PageHeader backTo="/marketing" crumbs={EMAIL_CAMPAIGNS_CRUMBS} />
         <div className="max-w-2xl mx-auto px-6 py-16 text-center">
           <PageTitle>Email Campaigns</PageTitle>
           <p className="text-slate-500 mt-2">This page is available to designated campaign managers only.</p>
@@ -135,16 +139,15 @@ export default function EmailCampaigns() {
   };
 
   return (
-    <div className="min-h-full bg-background" style={{ paddingTop: "max(env(safe-area-inset-top), 1.5rem)" }}>
+    <div className="min-h-full bg-background">
+      <PageHeader
+        backTo="/marketing"
+        crumbs={EMAIL_CAMPAIGNS_CRUMBS}
+        title="Email Campaigns"
+        subtitle="Create, schedule, and track bulk email campaigns to customers and leads."
+        actions={<Button onClick={() => setShowNewModal(true)}><Plus className="w-4 h-4" /> New Campaign</Button>}
+      />
       <div className="max-w-[1100px] mx-auto px-6 py-8 space-y-6">
-        <div className="flex items-center justify-between flex-wrap gap-3">
-          <div>
-            <PageTitle>Email Campaigns</PageTitle>
-            <PageSubtitle>Create, schedule, and track bulk email campaigns to customers and leads.</PageSubtitle>
-          </div>
-          <Button onClick={() => setShowNewModal(true)}><Plus className="w-4 h-4" /> New Campaign</Button>
-        </div>
-
         {error && <Card><CardContent className="p-4 text-sm text-red-600">{error}</CardContent></Card>}
 
         {loading ? (

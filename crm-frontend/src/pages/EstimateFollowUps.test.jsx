@@ -111,6 +111,18 @@ describe('EstimateFollowUps page — overview tab', () => {
     renderPage();
     await waitFor(() => expect(screen.getByText('2')).toBeInTheDocument());
   });
+
+  // Production incident: Settings > Estimate Follow-Ups (and every other
+  // Settings subpage) crashed the whole page ("Something went wrong
+  // displaying this page") because a malformed/unexpected admin-overview
+  // response with no `.counts` or `.sequences` threw on an unguarded
+  // `data.counts[key]` / `data.sequences.map()`. Reproduces that exact
+  // shape and proves it now degrades gracefully instead of crashing.
+  it('REGRESSION: a response missing counts/sequences never crashes the page', async () => {
+    getAdminOverview.mockResolvedValue({});
+    renderPage();
+    await waitFor(() => expect(screen.getByText('No estimate follow-up sequences yet.')).toBeInTheDocument());
+  });
 });
 
 describe('EstimateFollowUps page — dry-run report tab', () => {
@@ -121,6 +133,15 @@ describe('EstimateFollowUps page — dry-run report tab', () => {
     expect(getDryRunReport).not.toHaveBeenCalled();
     fireEvent.click(screen.getByText('Run Report'));
     await waitFor(() => expect(getDryRunReport).toHaveBeenCalled());
+  });
+
+  it('REGRESSION: a response missing by_state/leads never crashes the page', async () => {
+    getDryRunReport.mockResolvedValue({ generated_at: '2026-11-10T00:00:00Z' });
+    renderPage();
+    await waitFor(() => expect(getAdminOverview).toHaveBeenCalled());
+    fireEvent.click(screen.getByText('Dry-Run Report'));
+    fireEvent.click(screen.getByText('Run Report'));
+    await waitFor(() => expect(screen.getByText('No estimates match this filter.')).toBeInTheDocument());
   });
 
   it('renders by-state counts and the leads table with human-readable customer names/reasons', async () => {
@@ -343,6 +364,17 @@ describe('EstimateFollowUps page — Automation Status tab: sending-mode banner 
     expect(screen.getByText(/DRY-RUN \(no real customer emails are sent\)/)).toBeInTheDocument();
     expect(screen.queryByText(/LIVE — real customer emails CAN send/)).not.toBeInTheDocument();
     expect(screen.getByText(/the shared, DB-backed sending-config row both Railway services read/)).toBeInTheDocument();
+  });
+
+  it('REGRESSION: a response missing replyMonitoring/sendingConfig/ambiguousReplies never crashes the page', async () => {
+    getAutomationStatus.mockResolvedValue({});
+    getAmbiguousReplies.mockResolvedValue({});
+    getPostAppointmentSyncStatus.mockResolvedValue(undefined);
+    renderPage();
+    await waitFor(() => expect(getAdminOverview).toHaveBeenCalled());
+    fireEvent.click(screen.getByText('Automation Status'));
+    await waitFor(() => expect(screen.getByText(/Reply monitoring: Disabled/)).toBeInTheDocument());
+    expect(screen.getByText('No ambiguous replies.')).toBeInTheDocument();
   });
 
   it('live sending with no allowlist shows the unrestricted warning', async () => {

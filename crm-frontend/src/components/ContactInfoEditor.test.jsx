@@ -10,14 +10,22 @@ function render(ui) {
 }
 
 /**
- * ContactInfoEditor.test.jsx — regression coverage for the December 2026
- * production bug: clicking the Contact section's phone copy icon did
- * nothing at all (no copy, no toast, no error). Root cause:
- * `navigator.clipboard?.writeText(value).then(...)` had no `.catch()`, so
- * a missing Clipboard API or a rejected writeText() (e.g. "Document is
- * not focused") failed completely silently. Fixed via the shared
- * lib/clipboard.js#copyToClipboard helper (modern API + legacy
- * execCommand fallback), wired into this file's CopyBtn.
+ * ContactInfoEditor.test.jsx — regression coverage for two related
+ * production bugs on the Contact section's phone/email copy icons.
+ *
+ * Desktop bug (fixed, earlier pass): `navigator.clipboard?.writeText(value)
+ * .then(...)` had no `.catch()`, so a missing Clipboard API or a rejected
+ * writeText() (e.g. "Document is not focused") failed completely silently.
+ * Fixed via the shared lib/clipboard.js#copyToClipboard helper (modern API
+ * + legacy execCommand fallback).
+ *
+ * Mobile bug (fixed, December 2026): copying still silently did nothing on
+ * a real iPhone even after the desktop fix — the legacy fallback's
+ * readonly-textarea approach doesn't work on iOS Safari's execCommand at
+ * all (see lib/clipboard.js#legacyCopyIOS). This file now renders the
+ * shared src/components/CopyButton.jsx (not a locally-duplicated CopyBtn),
+ * which also adds ManualCopyDialog as a last-resort, usable fallback when
+ * copying genuinely fails on every path.
  */
 
 const toastSpy = vi.fn();
@@ -69,21 +77,26 @@ describe('ContactInfoEditor — Phone copy button', () => {
     expect(toastSpy.mock.calls[0][0].variant).not.toBe('destructive');
   });
 
-  it('shows a clear error message when copying fails, rather than doing nothing', async () => {
+  it('shows the manual-copy fallback dialog with the complete value when automatic copying fails entirely, rather than doing nothing', async () => {
     const writeText = vi.fn().mockRejectedValue(new Error('Document is not focused'));
     Object.defineProperty(global.navigator, 'clipboard', { value: { writeText }, configurable: true });
     // No document.execCommand fallback available in this test either —
-    // proves BOTH copy paths failing still surfaces a real error message.
+    // proves BOTH copy paths failing still surfaces a real, usable fallback
+    // rather than a dead-end error with no way to actually get the value
+    // (December 2026 mobile copy fix — see CopyButton.jsx/ManualCopyDialog.jsx).
     const originalExecCommand = document.execCommand;
     document.execCommand = vi.fn().mockReturnValue(false);
 
     render(<ContactInfoEditor lead={lead} onLeadUpdate={() => {}} />);
     fireEvent.click(getPhoneCopyButton());
 
-    await waitFor(() => expect(toastSpy).toHaveBeenCalled());
-    const call = toastSpy.mock.calls[0][0];
-    expect(call.variant).toBe('destructive');
-    expect(call.title).toMatch(/couldn't copy phone/i);
+    await waitFor(() => expect(screen.getByRole('dialog', { name: /Copy Phone/i })).toBeInTheDocument());
+    // The dialog shows the real, complete, formatted phone number — never
+    // a silent error with no way to retrieve the value.
+    expect(screen.getByDisplayValue('+1 (310) 555-0123')).toBeInTheDocument();
+    // No bare destructive toast is shown for this case — the dialog is the
+    // explicit, usable response to the failure.
+    expect(toastSpy).not.toHaveBeenCalledWith(expect.objectContaining({ variant: 'destructive' }));
 
     document.execCommand = originalExecCommand;
   });
@@ -145,7 +158,7 @@ describe('ContactInfoEditor — Email copy button (same fix applies to every Cop
     expect(toastSpy).toHaveBeenCalledWith(expect.objectContaining({ title: 'Email copied' }));
   });
 
-  it('shows the clear error message when the email copy fails', async () => {
+  it('shows the manual-copy fallback dialog with the complete email when automatic copying fails entirely', async () => {
     const writeText = vi.fn().mockRejectedValue(new Error('nope'));
     Object.defineProperty(global.navigator, 'clipboard', { value: { writeText }, configurable: true });
     document.execCommand = vi.fn().mockReturnValue(false);
@@ -153,6 +166,7 @@ describe('ContactInfoEditor — Email copy button (same fix applies to every Cop
     render(<ContactInfoEditor lead={lead} onLeadUpdate={() => {}} />);
     fireEvent.click(screen.getByRole('button', { name: /Copy Email/i }));
 
-    await waitFor(() => expect(toastSpy).toHaveBeenCalledWith(expect.objectContaining({ variant: 'destructive' })));
+    await waitFor(() => expect(screen.getByRole('dialog', { name: /Copy Email/i })).toBeInTheDocument());
+    expect(screen.getByDisplayValue('jane@example.com')).toBeInTheDocument();
   });
 });

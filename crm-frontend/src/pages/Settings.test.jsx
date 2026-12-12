@@ -82,9 +82,11 @@ describe('Settings — opening a multi-item category', () => {
 
     fireEvent.click(screen.getByText('Users & Permissions'));
 
-    // Breadcrumb now shows the open category.
+    // Breadcrumb now shows the open category, with "Settings" as the one,
+    // non-redundant way back (no separate "Back to Settings" control).
     await waitFor(() => expect(screen.getAllByText('Users & Permissions').length).toBeGreaterThan(0));
-    expect(screen.getByText('Back to Settings')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Settings' })).toBeInTheDocument();
+    expect(screen.queryByText('Back to Settings')).not.toBeInTheDocument();
 
     // Pill bar for every item in this category.
     expect(screen.getByRole('button', { name: /Users/ })).toBeInTheDocument();
@@ -106,14 +108,15 @@ describe('Settings — opening a multi-item category', () => {
     expect(screen.queryByText('Users tab')).not.toBeInTheDocument();
   });
 
-  it('Back to Settings returns to the landing grid', async () => {
+  it('clicking the breadcrumb\'s "Settings" segment returns to the landing grid (the one, non-redundant way back)', async () => {
     renderPage();
     await waitFor(() => expect(screen.getByRole('heading', { name: 'Settings' })).toBeInTheDocument());
     fireEvent.click(screen.getByText('Users & Permissions'));
-    await waitFor(() => expect(screen.getByText('Back to Settings')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText('Users tab')).toBeInTheDocument());
 
-    fireEvent.click(screen.getByText('Back to Settings'));
-    await waitFor(() => expect(screen.queryByText('Back to Settings')).not.toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    await waitFor(() => expect(screen.queryByText('Users tab')).not.toBeInTheDocument());
+    expect(screen.getByRole('heading', { name: 'Settings' })).toBeInTheDocument();
     expect(screen.getByText('Users & Permissions')).toBeInTheDocument();
     expect(screen.getByText('General Settings')).toBeInTheDocument();
   });
@@ -125,7 +128,10 @@ describe('Settings — opening a multi-item category', () => {
     await waitFor(() => expect(screen.getByText('Company settings tab')).toBeInTheDocument());
     // Single-item category has no pill bar (nothing to switch between).
     expect(screen.queryByRole('button', { name: /Company Info/ })).not.toBeInTheDocument();
-    expect(screen.getByText('Back to Settings')).toBeInTheDocument();
+    // The breadcrumb's "Settings" segment is the one way back -- no second,
+    // redundant "Back to Settings" control anywhere on the page.
+    expect(screen.getByRole('button', { name: 'Settings' })).toBeInTheDocument();
+    expect(screen.queryByText('Back to Settings')).not.toBeInTheDocument();
   });
 });
 
@@ -197,14 +203,19 @@ describe('Settings — permission filtering is preserved', () => {
   });
 });
 
-describe('Settings — logout control', () => {
-  it('is always visible, on both the landing page and inside a category', async () => {
+describe('Settings — no redundant Logout control', () => {
+  // The main sidebar (components/Layout.jsx, not rendered in this isolated
+  // test) already has the one, permanent Logout button -- Settings itself
+  // must never render a second one, on either the landing page or inside a
+  // category. This was a found inconsistency, fixed by switching to the
+  // shared PageHeader, which never renders a Logout control.
+  it('never renders its own Logout button, on the landing page or inside a category', async () => {
     renderPage();
     await waitFor(() => expect(screen.getByRole('heading', { name: 'Settings' })).toBeInTheDocument());
-    expect(screen.getByText('Logout')).toBeInTheDocument();
+    expect(screen.queryByText('Logout')).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByText('Users & Permissions'));
     await waitFor(() => expect(screen.getByText('Users tab')).toBeInTheDocument());
-    expect(screen.getByText('Logout')).toBeInTheDocument();
+    expect(screen.queryByText('Logout')).not.toBeInTheDocument();
   });
 });

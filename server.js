@@ -1440,6 +1440,7 @@ app.use('/api/v1', require('./routes/sms').router);
 app.use('/api/v1', require('./routes/emailCampaigns').publicRouter);
 app.use('/api/v1', require('./routes/emailCampaigns').router);
 app.use('/api/v1', require('./routes/reminderDiagnostics'));
+app.use('/api/v1', require('./routes/reminderEngineStatus'));
 app.use('/api/v1', require('./routes/estimateFollowups'));
 app.use('/api/v1', require('./routes/soldWelcomeEmail'));
 app.use('/api/v1', require('./routes/bookings'));

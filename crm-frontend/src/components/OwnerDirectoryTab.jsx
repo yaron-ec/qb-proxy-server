@@ -14,7 +14,15 @@ export default function OwnerDirectoryTab({ readOnly } = {}) {
     setLoading(true);
     setLoadError(null);
     apiCall('/api/v1/users', { method: 'GET' }).then(data => {
-      setUsers(data.items || data || []);
+      // Root cause of a real production crash ("Something went wrong
+      // displaying this page" on the CRM Configuration > Owner Directory
+      // tab): this previously fell back to the raw response object itself
+      // (`data`) when `.items` was missing, rather than to `[]` -- any
+      // unexpected/malformed response shape (not a genuine array) made the
+      // `.map()` below throw, taking down the whole page. Mirrors the
+      // already-safe `setOwners(data.items || [])` pattern a few lines
+      // below in this same file.
+      setUsers(Array.isArray(data?.items) ? data.items : []);
       setLoading(false);
     }).catch(err => {
       // Previously left `users` at its initial `[]` on ANY failure (including

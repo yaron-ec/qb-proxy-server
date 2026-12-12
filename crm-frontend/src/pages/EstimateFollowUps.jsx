@@ -73,7 +73,7 @@ function OverviewTab() {
         <div className="flex gap-3">
           {Object.entries(STATUS_LABEL).map(([key, label]) => (
             <div key={key} className="bg-white border border-slate-200 rounded-lg px-4 py-3 text-center min-w-[90px]">
-              <div className="text-2xl font-bold text-slate-800">{data.counts[key] || 0}</div>
+              <div className="text-2xl font-bold text-slate-800">{data?.counts?.[key] || 0}</div>
               <div className="text-[10px] font-semibold text-slate-400 uppercase">{label}</div>
             </div>
           ))}
@@ -97,7 +97,7 @@ function OverviewTab() {
             </tr>
           </thead>
           <tbody>
-            {data.sequences.map((s) => (
+            {(data?.sequences || []).map((s) => (
               <tr key={s.leadId} className="border-t border-slate-100 hover:bg-slate-50">
                 <td className="px-3 py-2"><Link to={`/leads/${s.leadId}`} className="text-blue-600 hover:underline">{s.leadName || s.leadId}</Link></td>
                 <td className="px-3 py-2">{STATUS_LABEL[s.status] || s.status}</td>
@@ -108,7 +108,7 @@ function OverviewTab() {
                 <td className="px-3 py-2 text-slate-400">{new Date(s.createdAt).toLocaleDateString()}</td>
               </tr>
             ))}
-            {data.sequences.length === 0 && (
+            {(data?.sequences?.length || 0) === 0 && (
               <tr><td colSpan={7} className="px-3 py-6 text-center text-slate-400">No estimate follow-up sequences yet.</td></tr>
             )}
           </tbody>
@@ -229,7 +229,11 @@ function DryRunReportTab({ isAdminOrManager, isAdmin }) {
       .catch((e) => { setError(e.data?.message || e.message || "Failed to load"); setLoading(false); });
   };
 
-  const rows = report ? (eligibleOnly ? report.leads.filter((l) => l.state !== "not_eligible") : report.leads) : [];
+  // Defensive: a malformed/unexpected report response must never crash this
+  // page (see the same class of production incident fixed on the Overview
+  // tab above) -- `leads` always resolves to a real array.
+  const leads = report?.leads || [];
+  const rows = eligibleOnly ? leads.filter((l) => l.state !== "not_eligible") : leads;
 
   return (
     <div>
@@ -248,7 +252,7 @@ function DryRunReportTab({ isAdminOrManager, isAdmin }) {
         <>
           <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
             <div className="flex gap-3">
-              {Object.entries(report.by_state).map(([state, count]) => (
+              {Object.entries(report.by_state || {}).map(([state, count]) => (
                 <div key={state} className="bg-white border border-slate-200 rounded-lg px-4 py-2 text-center">
                   <div className="text-xl font-bold text-slate-800">{count}</div>
                   <div className="text-[10px] font-semibold text-slate-400 uppercase">{DRY_RUN_STATE_LABEL[state] || state.replace(/_/g, " ")}</div>
@@ -261,9 +265,9 @@ function DryRunReportTab({ isAdminOrManager, isAdmin }) {
             </label>
           </div>
           <div className="text-xs text-slate-500 mb-2">
-            <strong className="text-slate-700">{report.unique_customers ?? report.leads.length}</strong> unique customer{(report.unique_customers ?? report.leads.length) === 1 ? "" : "s"}
-            {" "}across <strong className="text-slate-700">{report.total ?? report.leads.length}</strong> individual estimate{(report.total ?? report.leads.length) === 1 ? "" : "s"}
-            {rows.length !== report.leads.length && <> &middot; showing {rows.length} of {report.leads.length}</>}
+            <strong className="text-slate-700">{report.unique_customers ?? leads.length}</strong> unique customer{(report.unique_customers ?? leads.length) === 1 ? "" : "s"}
+            {" "}across <strong className="text-slate-700">{report.total ?? leads.length}</strong> individual estimate{(report.total ?? leads.length) === 1 ? "" : "s"}
+            {rows.length !== leads.length && <> &middot; showing {rows.length} of {leads.length}</>}
           </div>
           {report.pending_estimates_without_baseline > 0 && (
             <div className="mb-3 p-2 bg-amber-50 border border-amber-200 rounded text-xs text-amber-800">
@@ -370,10 +374,13 @@ function AutomationStatusTab({ isAdmin }) {
     setError(null);
     Promise.all([api.getAutomationStatus(), api.getAmbiguousReplies(), api.getPostAppointmentSyncStatus()])
       .then(([statusRes, ambiguousRes, syncRes]) => {
-        setStatus(statusRes.replyMonitoring);
-        setSendingConfig(statusRes.sendingConfig);
-        setAmbiguous(ambiguousRes.ambiguousReplies);
-        setPostAppointmentSync(syncRes);
+        // Defensive fallbacks (same production-incident class as the
+        // Overview/Dry-Run tabs above): a malformed or unexpected response
+        // must never crash this page via an unguarded property/array access.
+        setStatus(statusRes?.replyMonitoring || {});
+        setSendingConfig(statusRes?.sendingConfig || null);
+        setAmbiguous(ambiguousRes?.ambiguousReplies || []);
+        setPostAppointmentSync(syncRes || {});
         setLoading(false);
       })
       .catch((e) => { setError(e.data?.message || e.message || "Failed to load"); setLoading(false); });

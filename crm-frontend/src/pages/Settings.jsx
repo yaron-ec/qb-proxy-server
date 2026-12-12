@@ -3,11 +3,12 @@ import * as railwayApi from "@/lib/railwayApi";
 import * as railwaySettings from "@/api/railway/settings";
 import { EC_PROJECT_TYPES } from "@/lib/projectTypes";
 import {
-  ArrowLeft, Plus, X, GripVertical, Building2, Users, RefreshCw,
-  Database, Tag, Wrench, MapPin, UserCheck, Mail, FileSignature, Link2, AlertCircle, Clock, Trash2, DollarSign, LogOut, ClipboardList, Bell,
+  Plus, X, GripVertical, Building2, Users, RefreshCw,
+  Database, Tag, Wrench, MapPin, UserCheck, Mail, FileSignature, Link2, AlertCircle, Clock, Trash2, DollarSign, ClipboardList, Bell,
   Activity, FileClock, ShieldCheck, Plug, ChevronRight, ExternalLink
 } from "lucide-react";
 import { Card, CardContent } from "@/components/DesignSystem/Card";
+import { PageHeader } from "@/components/DesignSystem/PageHeader";
 import SignNowSettingsTab from "../components/SignNowSettingsTab";
 import CaptureLinkTab from "../components/CaptureLinkTab";
 import { Link, Link as RouterLink } from "react-router-dom";
@@ -325,41 +326,19 @@ export default function Settings() {
     setActiveTab(null);
   };
 
+  // December 2026: uses the shared PageHeader (components/DesignSystem/
+  // PageHeader.jsx) instead of a hand-rolled bar -- "Settings" is a button
+  // (onClick, not `to`) because moving between the landing grid and a
+  // category is internal React state here, never a route change. No Logout
+  // control: the main sidebar (components/Layout.jsx) already has the one,
+  // permanent Logout button -- a second one here was a found inconsistency.
+  const settingsCrumbs = activeSection
+    ? [{ label: "Settings", onClick: backToSettings }, { label: activeSection.group }]
+    : [{ label: "Settings", onClick: backToSettings }];
+
   return (
     <div className="flex flex-col h-full bg-background">
-      {/* Top header bar — persistent breadcrumb; no secondary sidebar or
-          mobile dropdown menu needed any more. */}
-      <div className="bg-white border-b border-border px-4 sm:px-6 py-4 flex items-center gap-2 flex-wrap flex-shrink-0">
-        <Link to="/leads" className="flex items-center gap-1.5 typography-helper-text hover:text-slate-900 transition-colors btn-compact">
-          <ArrowLeft className="w-3.5 h-3.5" /> Back
-        </Link>
-        <span className="text-border">/</span>
-        <button
-          onClick={backToSettings}
-          className={`typography-helper-text hover:text-slate-900 transition-colors btn-compact ${!activeSection ? "text-amber-600 font-semibold" : ""}`}
-        >
-          Settings
-        </button>
-        {activeSection && (
-          <>
-            <span className="text-border">/</span>
-            <span className="typography-label text-amber-600">{activeSection.group}</span>
-          </>
-        )}
-        {activeSection && activeSection.items.length > 1 && (
-          <>
-            <span className="text-border hidden sm:inline">/</span>
-            <span className="typography-helper-text hidden sm:inline">{activeItemLabel}</span>
-          </>
-        )}
-
-        <button
-          onClick={() => railwayApi.logout()}
-          className="ml-auto flex items-center gap-1.5 text-xs font-semibold text-red-600 hover:text-red-700 transition-colors btn-compact"
-        >
-          <LogOut className="w-3.5 h-3.5" /> Logout
-        </button>
-      </div>
+      <PageHeader backTo="/leads" crumbs={settingsCrumbs} />
 
       {/* Content area */}
       <main className="flex-1 overflow-y-auto p-4 sm:p-6 md:p-8">
@@ -401,13 +380,9 @@ export default function Settings() {
           </>
         ) : (
           <>
-            <button
-              onClick={backToSettings}
-              className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-500 hover:text-slate-800 transition-colors mb-4 btn-compact"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" /> Back to Settings
-            </button>
-
+            {/* The breadcrumb's "Settings" segment above is already the way
+                back to the landing grid -- a second, separate "Back to
+                Settings" control here was a found redundancy. */}
             <div className="mb-6">
               <h1 className="typography-page-title">{activeSection.group}</h1>
               <p className="typography-helper-text mt-1">{activeSection.description}</p>
