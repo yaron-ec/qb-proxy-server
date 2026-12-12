@@ -2,12 +2,12 @@ import { useState, useEffect } from "react";
 import * as railwayApi from "@/lib/railwayApi";
 import * as railwayHandoffEstimates from "@/api/railway/handoffEstimates";
 import { railwayRequest, normalizeIntegrationError } from "@/lib/railwayClient";
-import { Link } from "react-router-dom";
 import {
-  ArrowLeft, CheckCircle, AlertTriangle, RefreshCw, RotateCcw, Loader2,
+  CheckCircle, AlertTriangle, RefreshCw, RotateCcw, Loader2,
   Users, FileText, Receipt, AlertCircle, Unlink, Link as LinkIcon,
   ChevronDown, ChevronUp, Zap, Building2, Wifi, WifiOff
 } from "lucide-react";
+import { PageHeader } from "@/components/DesignSystem/PageHeader";
 import { useSync } from "@/lib/syncContext";
 import { useToast } from "@/components/ui/use-toast";
 import IntegrationSyncStatus from "@/components/IntegrationSyncStatus";
@@ -267,16 +267,7 @@ export default function Integrations() {
 
   return (
     <div className="flex flex-col h-full bg-slate-50">
-      {/* Header */}
-      <div className="bg-white border-b border-slate-200 px-6 py-4 flex items-center justify-between flex-shrink-0">
-        <div className="flex items-center gap-3">
-          <Link to="/settings" className="flex items-center gap-1.5 text-xs font-semibold text-slate-400 hover:text-slate-700 transition-colors">
-            <ArrowLeft className="w-3.5 h-3.5" /> Settings
-          </Link>
-          <span className="text-slate-200">/</span>
-          <h1 className="text-sm font-bold text-slate-800">Integrations</h1>
-        </div>
-      </div>
+      <PageHeader backTo="/settings" crumbs={[{ label: "Settings", to: "/settings" }, { label: "Integrations" }]} />
 
       <div className="flex-1 overflow-y-auto p-6 space-y-5 max-w-3xl mx-auto w-full">
 

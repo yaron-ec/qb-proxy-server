@@ -90,7 +90,7 @@ describe('EmailCampaignDetail — access gating and loading', () => {
 
   it('shows the campaign name and status pill once loaded', async () => {
     renderPage();
-    await waitFor(() => expect(screen.getByText('Holiday Greeting')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Holiday Greeting' })).toBeInTheDocument());
     expect(screen.getByText('Draft')).toBeInTheDocument();
   });
 
@@ -135,7 +135,7 @@ describe('EmailCampaignDetail — Recipients tab', () => {
       ],
     });
     renderPage();
-    await waitFor(() => expect(screen.getByText('Holiday Greeting')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Holiday Greeting' })).toBeInTheDocument());
     fireEvent.click(screen.getByText('Recipients'));
     await waitFor(() => expect(screen.getByText('alice@example.com')).toBeInTheDocument());
     expect(screen.getByText('bob@example.com')).toBeInTheDocument();
@@ -146,7 +146,7 @@ describe('EmailCampaignDetail — Recipients tab', () => {
     listRecipients.mockResolvedValue({ recipients: [{ id: 'r1', email: 'alice@example.com', status: 'queued', excluded_manually: false, skip_reason: null }] });
     setRecipientExclusion.mockResolvedValue({ recipient: {} });
     renderPage();
-    await waitFor(() => expect(screen.getByText('Holiday Greeting')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Holiday Greeting' })).toBeInTheDocument());
     fireEvent.click(screen.getByText('Recipients'));
     await waitFor(() => expect(screen.getByText('Exclude')).toBeInTheDocument());
     fireEvent.click(screen.getByText('Exclude'));
@@ -156,7 +156,7 @@ describe('EmailCampaignDetail — Recipients tab', () => {
   it('switching to "Individual customers" mode and rebuilding sends a mode:individual filter with the parsed email list', async () => {
     updateCampaign.mockResolvedValue({ campaign: draftCampaign() });
     renderPage();
-    await waitFor(() => expect(screen.getByText('Holiday Greeting')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Holiday Greeting' })).toBeInTheDocument());
     fireEvent.click(screen.getByText('Recipients'));
     await waitFor(() => expect(screen.getByText('Individual customers')).toBeInTheDocument());
     fireEvent.click(screen.getByText('Individual customers'));
@@ -169,7 +169,7 @@ describe('EmailCampaignDetail — Recipients tab', () => {
     getCampaign.mockResolvedValue({ campaign: draftCampaign({ status: 'sending' }) });
     listRecipients.mockResolvedValue({ recipients: [{ id: 'r1', email: 'alice@example.com', status: 'queued', excluded_manually: false, skip_reason: null }] });
     renderPage();
-    await waitFor(() => expect(screen.getByText('Holiday Greeting')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Holiday Greeting' })).toBeInTheDocument());
     fireEvent.click(screen.getByText('Recipients'));
     await waitFor(() => expect(screen.getByText('alice@example.com')).toBeInTheDocument());
     expect(screen.queryByText('Exclude')).not.toBeInTheDocument();
@@ -178,7 +178,7 @@ describe('EmailCampaignDetail — Recipients tab', () => {
 
   it('shows the CRM/Google/Duplicate/Excluded/Final breakdown before the existing operational counts', async () => {
     renderPage();
-    await waitFor(() => expect(screen.getByText('Holiday Greeting')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Holiday Greeting' })).toBeInTheDocument());
     fireEvent.click(screen.getByText('Recipients'));
     await waitFor(() => expect(screen.getByText('CRM contacts')).toBeInTheDocument());
     expect(screen.getByText('Google contacts')).toBeInTheDocument();
@@ -189,7 +189,7 @@ describe('EmailCampaignDetail — Recipients tab', () => {
   it('defaults to "All Contacts" (both sources) and offers CRM-only/Google-only options; selecting Google-only and rebuilding sends source:google', async () => {
     updateCampaign.mockResolvedValue({ campaign: draftCampaign() });
     renderPage();
-    await waitFor(() => expect(screen.getByText('Holiday Greeting')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Holiday Greeting' })).toBeInTheDocument());
     fireEvent.click(screen.getByText('Recipients'));
     await waitFor(() => expect(screen.getByText(/All Contacts — CRM \+ Google Contacts/)).toBeInTheDocument());
     expect(screen.getByText(/All Contacts — CRM \+ Google Contacts/).closest('label').querySelector('input')).toBeChecked();
@@ -208,7 +208,7 @@ describe('EmailCampaignDetail — Recipients tab', () => {
       ],
     });
     renderPage();
-    await waitFor(() => expect(screen.getByText('Holiday Greeting')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Holiday Greeting' })).toBeInTheDocument());
     fireEvent.click(screen.getByText('Recipients'));
     await waitFor(() => expect(screen.getByText('Check Google Accounts')).toBeInTheDocument());
     expect(getGoogleContactsStatus).not.toHaveBeenCalled();
@@ -222,7 +222,7 @@ describe('EmailCampaignDetail — Recipients tab', () => {
 
   it('the status panel is hidden for CRM-only, since no Google mailbox is ever consulted in that mode', async () => {
     renderPage();
-    await waitFor(() => expect(screen.getByText('Holiday Greeting')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Holiday Greeting' })).toBeInTheDocument());
     fireEvent.click(screen.getByText('Recipients'));
     await waitFor(() => expect(screen.getByText('CRM Contacts Only')).toBeInTheDocument());
     fireEvent.click(screen.getByText('CRM Contacts Only'));
@@ -237,7 +237,7 @@ describe('EmailCampaignDetail — Recipients tab', () => {
       ],
     });
     renderPage();
-    await waitFor(() => expect(screen.getByText('Holiday Greeting')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Holiday Greeting' })).toBeInTheDocument());
     fireEvent.click(screen.getByText('Recipients'));
     await waitFor(() => expect(screen.getByText('alice@example.com')).toBeInTheDocument());
     expect(screen.getByText('CRM')).toBeInTheDocument();
@@ -249,7 +249,7 @@ describe('EmailCampaignDetail — Send & Report tab', () => {
   it('sending a test email calls sendTestEmails with the parsed address list and reports per-recipient results', async () => {
     sendTestEmails.mockResolvedValue({ results: [{ to: 'michelle@ecconstructiongroup.com', ok: true }, { to: 'yaron@ecconstructiongroup.com', ok: true }] });
     renderPage();
-    await waitFor(() => expect(screen.getByText('Holiday Greeting')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Holiday Greeting' })).toBeInTheDocument());
     fireEvent.click(screen.getByText('Send & Report'));
     await waitFor(() => expect(screen.getByDisplayValue('michelle@ecconstructiongroup.com, yaron@ecconstructiongroup.com')).toBeInTheDocument());
     fireEvent.click(screen.getByText('Send Test Email'));
@@ -259,7 +259,7 @@ describe('EmailCampaignDetail — Send & Report tab', () => {
 
   it('shows the exact design/subject/recipient count/send time before confirming, and only calls confirmCampaign after the user confirms', async () => {
     renderPage();
-    await waitFor(() => expect(screen.getByText('Holiday Greeting')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Holiday Greeting' })).toBeInTheDocument());
     fireEvent.click(screen.getByText('Send & Report'));
     await waitFor(() => expect(screen.getByText('Send Now')).toBeInTheDocument());
     fireEvent.click(screen.getByText('Send Now'));
@@ -277,7 +277,7 @@ describe('EmailCampaignDetail — Send & Report tab', () => {
 
   it('scheduling sends the Pacific date/time fields separately, never a combined/browser-local value', async () => {
     renderPage();
-    await waitFor(() => expect(screen.getByText('Holiday Greeting')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Holiday Greeting' })).toBeInTheDocument());
     fireEvent.click(screen.getByText('Send & Report'));
     await waitFor(() => expect(screen.getByText('Schedule')).toBeInTheDocument());
 
@@ -297,7 +297,7 @@ describe('EmailCampaignDetail — Send & Report tab', () => {
   it('a scheduled campaign shows both its scheduled time/approver and a Cancel Campaign control', async () => {
     getCampaign.mockResolvedValue({ campaign: draftCampaign({ status: 'scheduled', scheduled_at: '2027-01-02T16:30:00Z', approved_by: 'yaron@ecconstructiongroup.com' }) });
     renderPage();
-    await waitFor(() => expect(screen.getByText('Holiday Greeting')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Holiday Greeting' })).toBeInTheDocument());
     fireEvent.click(screen.getByText('Send & Report'));
     await waitFor(() => expect(screen.getByText('Cancel Campaign')).toBeInTheDocument());
     expect(screen.getByText(/Approved by yaron@ecconstructiongroup.com/)).toBeInTheDocument();
@@ -306,7 +306,7 @@ describe('EmailCampaignDetail — Send & Report tab', () => {
   it('once sending/completed, the Send Now/Schedule controls are hidden entirely (no longer editable)', async () => {
     getCampaign.mockResolvedValue({ campaign: draftCampaign({ status: 'completed' }) });
     renderPage();
-    await waitFor(() => expect(screen.getByText('Holiday Greeting')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Holiday Greeting' })).toBeInTheDocument());
     fireEvent.click(screen.getByText('Send & Report'));
     await waitFor(() => expect(screen.getByText('Send a test email')).toBeInTheDocument());
     expect(screen.queryByText('Send Now')).not.toBeInTheDocument();
@@ -319,7 +319,7 @@ describe('EmailCampaignDetail — Send & Report tab', () => {
     getCampaign.mockResolvedValue({ campaign: draftCampaign({ status: 'scheduled' }) });
     cancelCampaign.mockResolvedValue({ campaign: draftCampaign({ status: 'cancelled' }) });
     renderPage();
-    await waitFor(() => expect(screen.getByText('Holiday Greeting')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Holiday Greeting' })).toBeInTheDocument());
     fireEvent.click(screen.getByText('Send & Report'));
     await waitFor(() => expect(screen.getByText('Cancel Campaign')).toBeInTheDocument());
     fireEvent.click(screen.getByText('Cancel Campaign'));
@@ -332,7 +332,7 @@ describe('EmailCampaignDetail — Send & Report tab', () => {
     const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
     getCampaign.mockResolvedValue({ campaign: draftCampaign({ status: 'scheduled' }) });
     renderPage();
-    await waitFor(() => expect(screen.getByText('Holiday Greeting')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Holiday Greeting' })).toBeInTheDocument());
     fireEvent.click(screen.getByText('Send & Report'));
     await waitFor(() => expect(screen.getByText('Cancel Campaign')).toBeInTheDocument());
     fireEvent.click(screen.getByText('Cancel Campaign'));
@@ -343,7 +343,7 @@ describe('EmailCampaignDetail — Send & Report tab', () => {
   it('Send Now is disabled when there are zero recipients to send to', async () => {
     getCampaign.mockResolvedValue({ campaign: draftCampaign({ counts: { will_send: 0, manually_excluded: 0, skipped: 5, sent: 0, failed: 0, unsubscribed: 0 } }) });
     renderPage();
-    await waitFor(() => expect(screen.getByText('Holiday Greeting')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Holiday Greeting' })).toBeInTheDocument());
     fireEvent.click(screen.getByText('Send & Report'));
     await waitFor(() => expect(screen.getByText('Send Now')).toBeInTheDocument());
     expect(screen.getByText('Send Now').closest('button')).toBeDisabled();

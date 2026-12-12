@@ -198,4 +198,25 @@ describe('REGRESSION: a failed/denied fetch is never shown as a false "empty" st
     await waitFor(() => expect(screen.getByText(/Couldn't load owners/)).toBeTruthy());
     expect(screen.queryByText('No active owners found.')).toBeNull();
   });
+
+  // Production incident: Settings > CRM Configuration > Owner Directory
+  // crashed the entire page ("Something went wrong displaying this page")
+  // because `setUsers(data.items || data || [])` fell back to the raw
+  // response object itself whenever `.items` was missing/malformed --
+  // `users.map()` then threw since a plain object has no `.map`. Reproduces
+  // that exact shape and proves it degrades to an empty, non-crashing state
+  // instead.
+  it('Users table: a malformed response with no .items array never crashes the page', async () => {
+    apiCall.mockResolvedValue({}); // no `.items` at all -- the exact production shape
+    listAll.mockResolvedValue({ items: [] });
+    render(<OwnerDirectoryTab />);
+    await waitFor(() => expect(screen.getByText('No users found. Add users in the Users tab first.')).toBeTruthy());
+  });
+
+  it('Users table: a non-array .items value never crashes the page', async () => {
+    apiCall.mockResolvedValue({ items: { unexpected: 'shape' } });
+    listAll.mockResolvedValue({ items: [] });
+    render(<OwnerDirectoryTab />);
+    await waitFor(() => expect(screen.getByText('No users found. Add users in the Users tab first.')).toBeTruthy());
+  });
 });

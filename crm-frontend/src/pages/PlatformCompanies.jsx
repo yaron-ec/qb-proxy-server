@@ -3,7 +3,8 @@ import { apiCall } from "@/api/railway/client";
 import { useAuth } from "@/lib/AuthContext";
 import { Plus, RefreshCw, Loader2, Server, Mail, PauseCircle, PlayCircle, X, Zap, DollarSign } from "lucide-react";
 import { Card, CardContent } from "@/components/DesignSystem/Card";
-import { PageTitle, PageSubtitle, SectionTitle, HelperText } from "@/components/DesignSystem/SectionHeader";
+import { PageHeader } from "@/components/DesignSystem/PageHeader";
+import { PageTitle, SectionTitle, HelperText } from "@/components/DesignSystem/SectionHeader";
 import { Button } from "@/components/DesignSystem/Button";
 import { StatusBadge } from "@/components/DesignSystem/Badge";
 import { Alert } from "@/components/DesignSystem/Alert";
@@ -363,9 +364,12 @@ export default function PlatformCompanies() {
 
   useEffect(() => { load(); }, []);
 
+  const COMPANY_MANAGEMENT_CRUMBS = [{ label: "Settings", to: "/settings" }, { label: "Company Management" }];
+
   if (user && !user.is_platform_admin) {
     return (
       <div className="min-h-full bg-background">
+        <PageHeader backTo="/settings" crumbs={COMPANY_MANAGEMENT_CRUMBS} />
         <div className="max-w-2xl mx-auto px-6 py-16 text-center">
           <PageTitle>Company Management</PageTitle>
           <p className="text-slate-500 mt-2">This page is available to platform administrators only.</p>
@@ -375,23 +379,24 @@ export default function PlatformCompanies() {
   }
 
   return (
-    <div className="min-h-full bg-background" style={{ paddingTop: 'max(env(safe-area-inset-top), 1.5rem)' }}>
-      <div className="max-w-[1100px] mx-auto px-6 py-8 space-y-6">
-        <div className="flex items-center justify-between flex-wrap gap-3">
-          <div>
-            <PageTitle>Company Management</PageTitle>
-            <PageSubtitle>Provision and manage every company installation of this CRM product.</PageSubtitle>
-          </div>
-          <div className="flex items-center gap-2">
+    <div className="min-h-full bg-background">
+      <PageHeader
+        backTo="/settings"
+        crumbs={COMPANY_MANAGEMENT_CRUMBS}
+        title="Company Management"
+        subtitle="Provision and manage every company installation of this CRM product."
+        actions={(
+          <>
             <Button variant="outline" size="sm" onClick={load} disabled={loading}>
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} /> Refresh
             </Button>
             <Button size="sm" onClick={() => setShowAdd(true)}>
               <Plus className="w-3.5 h-3.5" /> Add Company
             </Button>
-          </div>
-        </div>
-
+          </>
+        )}
+      />
+      <div className="max-w-[1100px] mx-auto px-6 py-8 space-y-6">
         {error && <Alert variant="error" title="Failed to load companies">{error}</Alert>}
 
         <section className="space-y-3">

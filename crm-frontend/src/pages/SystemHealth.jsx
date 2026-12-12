@@ -3,7 +3,8 @@ import * as railwaySystemInfo from "@/api/railway/systemInfo";
 import { useAuth } from "@/lib/AuthContext";
 import { CheckCircle2, AlertTriangle, XCircle, Circle, RefreshCw, Zap } from "lucide-react";
 import { Card, CardHeader, CardContent } from "@/components/DesignSystem/Card";
-import { PageTitle, PageSubtitle, SectionTitle, HelperText } from "@/components/DesignSystem/SectionHeader";
+import { PageHeader } from "@/components/DesignSystem/PageHeader";
+import { PageTitle, SectionTitle, HelperText } from "@/components/DesignSystem/SectionHeader";
 import { Button } from "@/components/DesignSystem/Button";
 import { StatusBadge } from "@/components/DesignSystem/Badge";
 import { Alert } from "@/components/DesignSystem/Alert";
@@ -421,9 +422,12 @@ export default function SystemHealth() {
       .catch(() => setFrontendBuild({ status: "unavailable" }));
   }, []);
 
+  const SYSTEM_HEALTH_CRUMBS = [{ label: "Settings", to: "/settings" }, { label: "System Health" }];
+
   if (user && user.role !== "admin") {
     return (
       <div className="min-h-full bg-background">
+        <PageHeader backTo="/settings" crumbs={SYSTEM_HEALTH_CRUMBS} />
         <div className="max-w-2xl mx-auto px-6 py-16 text-center">
           <PageTitle>System Health</PageTitle>
           <p className="text-slate-500 mt-2">This page is available to admins only.</p>
@@ -433,19 +437,14 @@ export default function SystemHealth() {
   }
 
   return (
-    <div className="min-h-full bg-background" style={{ paddingTop: 'max(env(safe-area-inset-top), 1.5rem)' }}>
-      <div className="max-w-[1600px] mx-auto px-6 py-8 space-y-10">
-
-        {/* Header */}
-        <div className="flex items-center justify-between flex-wrap gap-3">
-          <div>
-            <PageTitle>System Health</PageTitle>
-            <PageSubtitle>
-              {info?.installation?.company_name ? `${info.installation.company_name} · ` : ""}
-              Installation status and per-integration connectivity
-            </PageSubtitle>
-          </div>
-          <div className="flex items-center gap-2">
+    <div className="min-h-full bg-background">
+      <PageHeader
+        backTo="/settings"
+        crumbs={SYSTEM_HEALTH_CRUMBS}
+        title="System Health"
+        subtitle={`${info?.installation?.company_name ? `${info.installation.company_name} · ` : ""}Installation status and per-integration connectivity`}
+        actions={(
+          <>
             <Button variant="outline" size="sm" onClick={() => load(false)} disabled={loading || verifying}>
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
               Refresh
@@ -454,8 +453,10 @@ export default function SystemHealth() {
               <Zap className={`w-3.5 h-3.5 ${verifying ? "animate-pulse" : ""}`} />
               {verifying ? "Running Live Checks…" : "Run Live Checks"}
             </Button>
-          </div>
-        </div>
+          </>
+        )}
+      />
+      <div className="max-w-[1600px] mx-auto px-6 py-8 space-y-10">
 
         {error && <Alert variant="error" title="Failed to load System Health">{error}</Alert>}
 

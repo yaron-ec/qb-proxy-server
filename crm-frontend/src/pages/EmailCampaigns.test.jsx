@@ -62,7 +62,7 @@ describe('EmailCampaigns page — access gating', () => {
   it('a campaign manager (Yaron) sees the page and the campaign list loads', async () => {
     renderPage();
     await waitFor(() => expect(listCampaigns).toHaveBeenCalled());
-    expect(screen.getByText('Email Campaigns')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Email Campaigns' })).toBeInTheDocument();
     expect(screen.queryByText(/available to designated campaign managers only/)).not.toBeInTheDocument();
   });
 

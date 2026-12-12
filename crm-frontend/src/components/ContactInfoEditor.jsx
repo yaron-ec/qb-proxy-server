@@ -14,15 +14,16 @@
  * actions, not a field-by-field edit form.
  */
 import { useState } from 'react';
-import { Phone, Mail, MapPin, Pencil, RefreshCw, AlertCircle, CheckCircle2, AlertTriangle, Copy, Check, Navigation, Eye, X } from 'lucide-react';
+import { Phone, Mail, MapPin, Pencil, RefreshCw, AlertCircle, CheckCircle2, AlertTriangle, Navigation, Eye, X } from 'lucide-react';
 import { leads as railwayLeads } from '@/api/railway';
 import { formatPhone, toTitleCase } from '@/lib/formatters';
 import { getFullAddress, getDirectionsUrl, getPropertyViewUrl } from '@/lib/addressActions';
 import { useToast } from '@/components/ui/use-toast';
-import { copyToClipboard } from '@/lib/clipboard';
 import TruncatedTooltip from '@/components/TruncatedTooltip';
-import Tip from '@/components/ui/Tip';
 import ContactActions from '@/components/ContactActions';
+import CopyBtn from '@/components/CopyButton';
+
+const COPY_BTN_CLASS = 'flex items-center justify-center w-6 h-6 rounded hover:bg-slate-100 text-slate-300 hover:text-slate-600 transition-colors flex-shrink-0';
 
 // ── Phone normalization (matches CRM display logic) ──────────────────────────
 export function normalizePhone(raw) {
@@ -42,45 +43,6 @@ function isPhoneValid(phone) {
   if (!phone) return true;
   const digits = String(phone).replace(/\D/g, '');
   return digits.length === 10 || (digits.length === 11 && digits[0] === '1');
-}
-
-// December 2026 production bug fix: the previous implementation called
-// `navigator.clipboard?.writeText(value).then(...)` with no `.catch()` —
-// silently doing nothing whenever navigator.clipboard was unavailable (the
-// `?.` short-circuits, then `.then()` on `undefined` throws, uncaught) or
-// whenever writeText() itself rejected (e.g. "Document is not focused", a
-// real Chrome restriction). copyToClipboard (lib/clipboard.js) is the one
-// shared implementation with a legacy execCommand fallback for both cases,
-// and this button now always shows an explicit success or error toast
-// instead of failing silently.
-function CopyBtn({ value, label }) {
-  const { toast } = useToast();
-  const [copied, setCopied] = useState(false);
-  if (!value) return null;
-  const handleCopy = async (e) => {
-    e.stopPropagation();
-    e.preventDefault();
-    try {
-      await copyToClipboard(value);
-      setCopied(true);
-      toast({ title: `${label} copied`, duration: 1500 });
-      setTimeout(() => setCopied(false), 1200);
-    } catch (_err) {
-      toast({ title: `Couldn't copy ${label.toLowerCase()} — please copy it manually`, variant: 'destructive', duration: 2500 });
-    }
-  };
-  return (
-    <Tip label={copied ? 'Copied!' : `Copy ${label}`}>
-      <button
-        type="button"
-        onClick={handleCopy}
-        aria-label={`Copy ${label}`}
-        className="flex items-center justify-center w-6 h-6 rounded hover:bg-slate-100 text-slate-300 hover:text-slate-600 transition-colors flex-shrink-0"
-      >
-        {copied ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
-      </button>
-    </Tip>
-  );
 }
 
 // ── Address verification badge (reads status computed by the ONE canonical
@@ -312,7 +274,7 @@ function ContactView({ lead }) {
                 (formatPhone always prefixes +1 for a 10/11-digit US
                 number) — never the raw stored lead.phone, which some
                 intake paths may not have normalized with a country code. */}
-            <CopyBtn value={lead.phone ? formatPhone(lead.phone) : ''} label="Phone" />
+            <CopyBtn value={lead.phone ? formatPhone(lead.phone) : ''} label="Phone" className={COPY_BTN_CLASS} />
           </div>
         </div>
       </div>
@@ -325,7 +287,7 @@ function ContactView({ lead }) {
             {lead.email
               ? <TruncatedTooltip text={lead.email} className="crm-value" />
               : <span className="crm-empty">—</span>}
-            <CopyBtn value={lead.email} label="Email" />
+            <CopyBtn value={lead.email} label="Email" className={COPY_BTN_CLASS} />
           </div>
         </div>
       </div>
@@ -347,7 +309,7 @@ function ContactView({ lead }) {
             {fullAddress
               ? <TruncatedTooltip text={toTitleCase(fullAddress)} className="crm-value" />
               : <span className="crm-empty">—</span>}
-            <CopyBtn value={fullAddress} label="Address" />
+            <CopyBtn value={fullAddress} label="Address" className={COPY_BTN_CLASS} />
           </div>
           {fullAddress && (
             <div className="mt-1 flex items-center gap-2 flex-wrap">
