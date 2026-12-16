@@ -354,7 +354,7 @@ router.get('/daily-schedule', async (req, res) => {
     // available (skip re-geocoding already-verified addresses to prevent false
     // "needs review" flags on addresses that were already reconciled).
     const geocodePromises = leads.map(async (lead) => {
-      const normalizedAddr = lead.verified_property_address || gmaps.normalizeAddress(lead.property_address, lead.city);
+      const normalizedAddr = lead.verified_property_address || gmaps.normalizeAddress(lead.property_address, lead.city, lead.state, lead.zip);
 
       // FAST PATH: leads table already has verified coordinates (from
       // reconciliation or prior geocoding). Use them directly — no Google
@@ -565,7 +565,7 @@ router.post('/backfill-geocodes', requireAdmin, async (req, res) => {
 
     // Fetch all leads with addresses that need geocoding
     const { rows: leads } = await query(`
-      SELECT id, property_address, city
+      SELECT id, property_address, city, state, zip
       FROM leads
       WHERE property_address IS NOT NULL AND property_address != ''
       ORDER BY created_at DESC
@@ -577,7 +577,7 @@ router.post('/backfill-geocodes', requireAdmin, async (req, res) => {
     let skipped = 0;
 
     for (const lead of leads) {
-      const normalizedAddr = gmaps.normalizeAddress(lead.property_address, lead.city);
+      const normalizedAddr = gmaps.normalizeAddress(lead.property_address, lead.city, lead.state, lead.zip);
 
       // Check if already cached with this address hash
       const cached = await getCachedGeocode(lead.id, normalizedAddr);
@@ -680,7 +680,7 @@ router.post('/reconcile-addresses', requireAdmin, async (req, res) => {
     for (const lead of leads) {
       try {
         // Reconstruct the full address from raw fields
-        const normalizedAddr = gmaps.normalizeAddress(lead.property_address, lead.city);
+        const normalizedAddr = gmaps.normalizeAddress(lead.property_address, lead.city, lead.state, lead.zip);
 
         // Geocode with Google (bypass cache — we need address_components)
         const coords = await gmaps.geocodeAddress(normalizedAddr);

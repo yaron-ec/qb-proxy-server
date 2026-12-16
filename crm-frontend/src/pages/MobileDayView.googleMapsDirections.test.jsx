@@ -1,11 +1,11 @@
 /**
- * MobileDayView.appleMapsDirections.test.jsx — My Day's List view "Navigate"
- * quick action must open the official Apple Maps directions link (not
- * Google Maps, and not the maps:// custom scheme, which fails on desktop
- * browsers and Android), using the appointment's own resolved address.
+ * MobileDayView.googleMapsDirections.test.jsx — My Day's List view "Navigate"
+ * quick action must open the standard Google Maps directions link (not
+ * Apple Maps), using the appointment's own resolved address — standardized
+ * with the rest of the CRM (lib/addressActions.js#getDirectionsUrl).
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import MobileDayView from './MobileDayView';
 
@@ -57,7 +57,7 @@ async function renderMyDayList() {
 }
 
 describe('My Day List view — Navigate quick action', () => {
-  it('opens the official Apple Maps directions link with the appointment address, not Google Maps', async () => {
+  it('opens the standard Google Maps directions link with the appointment address, not Apple Maps', async () => {
     listLeads.mockResolvedValue({ items: [leadFixture()] });
     await renderMyDayList();
     const navigateBtn = await screen.findByText('Navigate');
@@ -65,18 +65,18 @@ describe('My Day List view — Navigate quick action', () => {
 
     expect(openSpy).toHaveBeenCalledTimes(1);
     const [url, target] = openSpy.mock.calls[0];
-    expect(url).toMatch(/^https:\/\/maps\.apple\.com\/\?daddr=/);
-    expect(url).not.toContain('google.com');
+    expect(url).toMatch(/^https:\/\/www\.google\.com\/maps\/dir\/\?api=1&destination=/);
+    expect(url).not.toContain('maps.apple.com');
     expect(url).toContain(encodeURIComponent('1 Main St'));
     expect(target).toBe('_blank');
   });
 
-  it('never opens the maps:// custom scheme (fails on desktop/Android)', async () => {
+  it('never opens a custom app URL scheme (fails on desktop/Android)', async () => {
     listLeads.mockResolvedValue({ items: [leadFixture()] });
     await renderMyDayList();
     fireEvent.click(await screen.findByText('Navigate'));
     const [url] = openSpy.mock.calls[0];
-    expect(url.startsWith('maps://')).toBe(false);
+    expect(url.startsWith('https://')).toBe(true);
   });
 
   it('a lead with a city but no real street address shows no Navigate action (never links to the bare "City, CA" fallback)', async () => {

@@ -4,7 +4,7 @@ import { Link } from "react-router-dom";
 import { Phone, ExternalLink, MessageSquare, Navigation, Clock, AlertTriangle, RefreshCw } from "lucide-react";
 import { fmt12 } from "@/pages/DailyMap";
 import { formatPhone, toTitleCase } from "@/lib/formatters";
-import { getAppleMapsDirectionsUrl } from "@/lib/appleMapsDirections";
+import { getGoogleMapsDirectionsUrl } from "@/lib/myDayDirections";
 import "leaflet/dist/leaflet.css";
 import L from "leaflet";
 
@@ -270,9 +270,9 @@ function LeafletMap({ appointments = [], selectedLead, onSelectLead, onReassign,
                       address exists — require one of those real signals too, so a
                       lead with no actual address data never offers a Navigate link
                       to that fallback literal. */}
-                  {(appt.verifiedAddress || appt.normalizedAddress || appt.property_address) && getAppleMapsDirectionsUrl(appt.fullAddress) && (
+                  {(appt.verifiedAddress || appt.normalizedAddress || appt.property_address) && getGoogleMapsDirectionsUrl(appt.fullAddress) && (
                     <a
-                      href={getAppleMapsDirectionsUrl(appt.fullAddress)}
+                      href={getGoogleMapsDirectionsUrl(appt.fullAddress)}
                       target="_blank" rel="noreferrer"
                       className="flex items-center justify-center gap-1 text-xs font-semibold bg-slate-50 text-slate-700 border border-slate-200 px-2 py-2 rounded col-span-2"
                     >

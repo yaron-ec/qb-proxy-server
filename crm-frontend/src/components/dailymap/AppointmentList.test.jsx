@@ -76,6 +76,48 @@ describe('AppointmentList — the undefined .map() crash on the expanded admin r
     expect(screen.getByText(/Address needs review/i)).toBeInTheDocument();
   });
 
+  it('Directions links to Google Maps using resolved coordinates when expanded', () => {
+    render(
+      <MemoryRouter>
+        <AppointmentList appointments={[oneAppt]} selectedLead="lead-mia" onSelectLead={() => {}} userRole="admin" />
+      </MemoryRouter>
+    );
+    const link = screen.getByText('Directions').closest('a');
+    expect(link.getAttribute('href')).toBe('https://www.google.com/maps/dir/?api=1&destination=34.05%2C-118.24');
+  });
+
+  it('Directions is still shown — and links to Google Maps by address — when internal geocoding failed (never hidden)', () => {
+    render(
+      <MemoryRouter>
+        <AppointmentList
+          appointments={[{ ...oneAppt, coords: null, geocodeError: 'ZERO_RESULTS' }]}
+          selectedLead="lead-mia"
+          onSelectLead={() => {}}
+          userRole="admin"
+        />
+      </MemoryRouter>
+    );
+    const link = screen.getByText('Directions').closest('a');
+    expect(link).toBeTruthy();
+    expect(link.getAttribute('href')).toBe(
+      `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent('123 Main St, Los Angeles, CA')}`
+    );
+  });
+
+  it('Directions is hidden only when there is truly no address of any kind (coords, geocoded, or raw)', () => {
+    render(
+      <MemoryRouter>
+        <AppointmentList
+          appointments={[{ ...oneAppt, coords: null, fullAddress: null, property_address: null, geocodeError: 'ZERO_RESULTS' }]}
+          selectedLead="lead-mia"
+          onSelectLead={() => {}}
+          userRole="admin"
+        />
+      </MemoryRouter>
+    );
+    expect(screen.queryByText('Directions')).not.toBeInTheDocument();
+  });
+
   it('a schedule conflict is surfaced, not silently dropped', () => {
     render(
       <MemoryRouter>
