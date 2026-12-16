@@ -7,7 +7,7 @@ import {
 import { fmt12 } from "@/pages/DailyMap";
 import { formatPhone, toTitleCase } from "@/lib/formatters";
 import { getOwnerColor } from "@/lib/ownerColors";
-import { getAppleMapsDirectionsUrlFromCoords } from "@/lib/appleMapsDirections";
+import { getGoogleMapsDirectionsUrl, getGoogleMapsDirectionsUrlFromCoords } from "@/lib/myDayDirections";
 
 // Same contract as MapView: contactOwners defaults to [] and appointments
 // to [] so an omitted/undefined collection renders an empty list instead
@@ -138,16 +138,28 @@ export default function AppointmentList({ appointments = [], selectedLead, onSel
                   >
                     <ExternalLink className="w-3 h-3" /> Open Lead
                   </Link>
-                  {appt.coords && getAppleMapsDirectionsUrlFromCoords(appt.coords.lat, appt.coords.lng) && (
-                    <a
-                      href={getAppleMapsDirectionsUrlFromCoords(appt.coords.lat, appt.coords.lng)}
-                      target="_blank" rel="noreferrer"
-                      className="flex items-center justify-center gap-1 text-xs font-semibold text-blue-600 border border-blue-200 py-1.5 px-2.5 rounded-lg hover:bg-blue-50 transition-colors"
-                      onClick={e => e.stopPropagation()}
-                    >
-                      <MapPin className="w-3 h-3" /> Directions
-                    </a>
-                  )}
+                  {/* Directions must work from a real address even when our own
+                      geocoding failed or flagged the address for review — Google
+                      Maps can resolve many addresses our own geocoder can't.
+                      Prefer resolved coordinates when we have them; otherwise fall
+                      back to any address string we do have (never gated on
+                      appt.coords/geocodeError, matching MapView's "Navigate"
+                      button's own, already-correct non-gating behavior). */}
+                  {(() => {
+                    const directionsUrl = (appt.coords && getGoogleMapsDirectionsUrlFromCoords(appt.coords.lat, appt.coords.lng))
+                      || getGoogleMapsDirectionsUrl(appt.verifiedAddress || appt.normalizedAddress || appt.fullAddress || appt.property_address);
+                    if (!directionsUrl) return null;
+                    return (
+                      <a
+                        href={directionsUrl}
+                        target="_blank" rel="noreferrer"
+                        className="flex items-center justify-center gap-1 text-xs font-semibold text-blue-600 border border-blue-200 py-1.5 px-2.5 rounded-lg hover:bg-blue-50 transition-colors"
+                        onClick={e => e.stopPropagation()}
+                      >
+                        <MapPin className="w-3 h-3" /> Directions
+                      </a>
+                    );
+                  })()}
                 </div>
               </div>
             )}

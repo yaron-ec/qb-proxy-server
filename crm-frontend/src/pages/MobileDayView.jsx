@@ -6,7 +6,7 @@ import { MapPin, Clock, Phone, Mail, MessageSquare, Navigation, Map as MapIcon, 
 import { formatPhone, toTitleCase } from "@/lib/formatters";
 import { fmt12 } from "@/pages/DailyMap";
 import { getOwnerColor } from "@/lib/ownerColors";
-import { getAppleMapsDirectionsUrl } from "@/lib/appleMapsDirections";
+import { getGoogleMapsDirectionsUrl } from "@/lib/myDayDirections";
 
 // Lazy-load the canonical Daily Map page (real routing: traffic-aware travel
 // time, required departure, distance, arrive-10-minutes-early, per-owner
@@ -139,7 +139,7 @@ const DATE_FILTERS = [
 ];
 
 function openNavigation(address) {
-  const url = getAppleMapsDirectionsUrl(address);
+  const url = getGoogleMapsDirectionsUrl(address);
   if (!url) return;
   window.open(url, "_blank", "noopener,noreferrer");
 }
