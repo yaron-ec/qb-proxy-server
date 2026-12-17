@@ -70,19 +70,19 @@ const args = process.argv.slice(2);
 const flag = (name) => args.find((a) => a === `--${name}` || a.startsWith(`--${name}=`));
 const flagVal = (name) => { const f = flag(name); return f && f.includes('=') ? f.split('=').slice(1).join('=') : null; };
 
-async function main() {
+/**
+ * The actual import/backfill logic, extracted so it can be called both by
+ * this file's own CLI (`main()` below, unchanged behavior) AND by a
+ * worker-secret-gated HTTP route (routes/cronJobs.js's
+ * `POST /email-suppression-backfill`) — this is the ONE place the logic
+ * lives; the HTTP route never re-implements it. Never reads argv, never
+ * writes to stdout/stderr, never calls process.exit — a pure function of
+ * `{ apply }` returning the same `report` shape the CLI prints.
+ */
+async function runBackfill({ apply } = {}) {
   const entries = require(DATA_FILE);
 
-  if (!process.env.DATABASE_URL) { console.error('DATABASE_URL not set'); process.exit(1); }
-  const host = (() => { try { return new URL(process.env.DATABASE_URL).hostname; } catch (_) { return '?'; } })();
-  const apply = !!flag('apply');
-  if (apply && flagVal('confirm-host') !== host) {
-    console.error(`--apply requires --confirm-host=${host} (the DATABASE_URL host). Nothing changed.`);
-    process.exit(2);
-  }
-
   const report = {
-    database_host: host,
     generated_at: new Date().toISOString(),
     mode: apply ? 'apply' : 'report-only',
     source: SOURCE,
@@ -159,30 +159,49 @@ async function main() {
     domainSweep.records.push(rec);
   }
   report.domain_sweep = domainSweep;
+  return report;
+}
 
-  if (flag('json')) {
-    console.log(JSON.stringify(report, null, 2));
-  } else {
-    console.log(`Mode: ${report.mode} (host: ${report.database_host})`);
-    console.log(`Source file: ${entries.length} addresses — ${report.permanent} confirmed permanent, ${report.not_permanent_skipped} re-classified as NOT permanent (skipped)`);
-    const withLeads = report.records.filter((r) => r.matched_leads && r.matched_leads.length);
-    console.log(`Addresses matching a CRM lead: ${withLeads.length}`);
-    for (const r of report.records) {
-      if (r.skipped) { console.log(`  SKIP  ${r.email} — ${r.reason}`); continue; }
-      const leadPart = r.matched_leads.length ? r.matched_leads.map((l) => l.name || l.id).join(', ') : '(no matching lead)';
-      const statusPart = apply ? (r.already_suppressed ? 'already suppressed' : 'suppressed') : 'would suppress';
-      console.log(`  ${statusPart.padEnd(18)} ${r.email}  [${r.reason}]  ${leadPart}`);
-    }
-    console.log(`\n@hubspot.local domain sweep: ${domainSweep.total_found} lead(s) found — ${domainSweep.already_suppressed} already suppressed, ${domainSweep.newly_suppressed} ${apply ? 'newly suppressed' : 'would newly suppress'}`);
-    for (const r of domainSweep.records) {
-      const statusPart = r.already_suppressed ? 'already suppressed' : (apply ? 'suppressed' : 'would suppress');
-      console.log(`  ${statusPart.padEnd(18)} ${r.email}  ${r.lead_name || r.lead_id}`);
-    }
+function printReport(report, { json, host } = {}) {
+  if (json) {
+    console.log(JSON.stringify({ database_host: host, ...report }, null, 2));
+    return;
   }
-
-  if (!apply) {
+  console.log(`Mode: ${report.mode} (host: ${host})`);
+  console.log(`Source file: ${report.total_in_file} addresses — ${report.permanent} confirmed permanent, ${report.not_permanent_skipped} re-classified as NOT permanent (skipped)`);
+  const withLeads = report.records.filter((r) => r.matched_leads && r.matched_leads.length);
+  console.log(`Addresses matching a CRM lead: ${withLeads.length}`);
+  for (const r of report.records) {
+    if (r.skipped) { console.log(`  SKIP  ${r.email} — ${r.reason}`); continue; }
+    const leadPart = r.matched_leads.length ? r.matched_leads.map((l) => l.name || l.id).join(', ') : '(no matching lead)';
+    const statusPart = report.mode === 'apply' ? (r.already_suppressed ? 'already suppressed' : 'suppressed') : 'would suppress';
+    console.log(`  ${statusPart.padEnd(18)} ${r.email}  [${r.reason}]  ${leadPart}`);
+  }
+  const domainSweep = report.domain_sweep;
+  console.log(`\n@hubspot.local domain sweep: ${domainSweep.total_found} lead(s) found — ${domainSweep.already_suppressed} already suppressed, ${domainSweep.newly_suppressed} ${report.mode === 'apply' ? 'newly suppressed' : 'would newly suppress'}`);
+  for (const r of domainSweep.records) {
+    const statusPart = r.already_suppressed ? 'already suppressed' : (report.mode === 'apply' ? 'suppressed' : 'would suppress');
+    console.log(`  ${statusPart.padEnd(18)} ${r.email}  ${r.lead_name || r.lead_id}`);
+  }
+  if (report.mode !== 'apply') {
     console.log('\nReport-only — nothing was changed. Re-run with --apply --confirm-host=' + host + ' to apply.');
   }
 }
 
-main().catch((e) => { console.error(e); process.exit(1); });
+async function main() {
+  if (!process.env.DATABASE_URL) { console.error('DATABASE_URL not set'); process.exit(1); }
+  const host = (() => { try { return new URL(process.env.DATABASE_URL).hostname; } catch (_) { return '?'; } })();
+  const apply = !!flag('apply');
+  if (apply && flagVal('confirm-host') !== host) {
+    console.error(`--apply requires --confirm-host=${host} (the DATABASE_URL host). Nothing changed.`);
+    process.exit(2);
+  }
+  const report = await runBackfill({ apply });
+  printReport(report, { json: !!flag('json'), host });
+}
+
+module.exports = { runBackfill };
+
+if (require.main === module) {
+  main().catch((e) => { console.error(e); process.exit(1); });
+}
