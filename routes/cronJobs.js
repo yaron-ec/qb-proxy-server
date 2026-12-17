@@ -1081,4 +1081,23 @@ router.post('/qb-inbound-reconcile-incremental', async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// ── POST /email-suppression-backfill — one-time production backfill ─────────
+// Runs the exact same, already-tested logic in
+// scripts/importEmailHardBounces.js#runBackfill (never re-implemented here)
+// against the real production database, reachable only via X-Worker-Secret
+// (router.use above) — never a raw DATABASE_URL, never exposed to a
+// browser or to this session. Report-only by default; body/query
+// `apply=true` actually writes. Idempotent — safe to call more than once.
+router.post('/email-suppression-backfill', async (req, res) => {
+  try {
+    const apply = req.body?.apply === true || req.query?.apply === 'true';
+    const { runBackfill } = require('../scripts/importEmailHardBounces');
+    const report = await runBackfill({ apply });
+    res.json({ success: true, ...report });
+  } catch (e) {
+    console.error('[cron] email-suppression-backfill error:', e.message);
+    res.status(500).json({ error: e.message });
+  }
+});
+
 module.exports = router;
