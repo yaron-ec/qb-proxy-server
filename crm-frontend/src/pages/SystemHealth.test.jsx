@@ -548,4 +548,44 @@ describe('SystemHealth', () => {
     expect(screen.queryByText(/genuine monthly CorePlus quota exhaustion/)).toBeFalsy();
     expect(screen.queryByText(/Cooldown until/)).toBeFalsy();
   });
+
+  it('Email Suppression card shows active-suppression count and bounce-detection checkpoint health', async () => {
+    get.mockResolvedValue(fixture({
+      integrations: {
+        email_suppression: integration({
+          state: 'CONNECTED',
+          active_suppressions: 122,
+          bounce_detection: {
+            enabled: true,
+            mailbox: 'owner@example.com',
+            checkpoint: {
+              status: 'healthy', history_id: '12345', consecutive_failures: 0,
+              last_checked_at: new Date().toISOString(), last_success_at: new Date().toISOString(), last_error: null,
+              bounces_seen_total: 10, bounces_processed_total: 8, bounces_unparsed_total: 1,
+            },
+            unresolved_unparsed: 1,
+          },
+        }),
+      },
+    }));
+    render(<SystemHealth />);
+    await waitFor(() => expect(screen.getByText('Email Suppression')).toBeTruthy());
+    expect(screen.getByText(/Active suppressions: 122/)).toBeTruthy();
+    expect(screen.getByText(/8 bounce\(s\) auto-processed/)).toBeTruthy();
+  });
+
+  it('Email Suppression card shows a clear "not run yet" message when the bounce-detection checkpoint has never fired', async () => {
+    get.mockResolvedValue(fixture({
+      integrations: {
+        email_suppression: integration({
+          state: 'CONFIGURED',
+          active_suppressions: 0,
+          bounce_detection: { enabled: true, mailbox: 'owner@example.com', checkpoint: null, unresolved_unparsed: null },
+        }),
+      },
+    }));
+    render(<SystemHealth />);
+    await waitFor(() => expect(screen.getByText('Email Suppression')).toBeTruthy());
+    expect(screen.getByText(/Automatic bounce detection has not run yet/)).toBeTruthy();
+  });
 });

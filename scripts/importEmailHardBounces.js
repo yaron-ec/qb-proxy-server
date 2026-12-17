@@ -21,7 +21,13 @@
  * Notification (Delay)"/temporary-mailbox-congestion bounce and every
  * synthetic noemail_xxx@hubspot.local placeholder address — those are a
  * separate, pre-existing CRM-import artifact, never a real customer
- * email, and are intentionally NOT suppressed by this script).
+ * email). This script's SECOND phase now also proactively sweeps and
+ * suppresses every CRM lead currently carrying a @hubspot.local address
+ * directly (reusing lib/emailSuppression.js#ensureKnownInvalidDomainRecorded
+ * — the exact same function the live emailService.js#send() gate already
+ * calls the first time such an address is ever encountered), so every one
+ * of these addresses is visibly flagged on its lead's profile immediately
+ * rather than only the next time a send happens to be attempted against it.
  *
  * READ-ONLY BY DEFAULT.
  *
@@ -125,6 +131,35 @@ async function main() {
     report.records.push(record);
   }
 
+  // ── Phase 2: sweep every CRM lead currently carrying a known-invalid
+  // (synthetic placeholder) domain — @hubspot.local, confirmed in
+  // production evidence. Reuses the exact same function the live
+  // emailService.js#send() gate already calls the first time such an
+  // address is ever encountered, so this is not a second classification
+  // mechanism — it is the same one, run proactively rather than lazily.
+  const domainSweep = { total_found: 0, already_suppressed: 0, newly_suppressed: 0, records: [] };
+  const { rows: domainLeads } = await db.query(
+    `SELECT id, first_name, last_name, email FROM leads WHERE lower(email) LIKE '%@hubspot.local' ORDER BY email`
+  );
+  domainSweep.total_found = domainLeads.length;
+  for (const lead of domainLeads) {
+    const existing = await emailSuppression.getSuppressionRecord(lead.email);
+    const rec = { email: lead.email, lead_id: lead.id, lead_name: `${lead.first_name || ''} ${lead.last_name || ''}`.trim() };
+    if (existing) {
+      domainSweep.already_suppressed++;
+      rec.already_suppressed = true;
+    } else {
+      domainSweep.newly_suppressed++;
+      rec.would_suppress = true;
+      if (apply) {
+        await emailSuppression.ensureKnownInvalidDomainRecorded(lead.email);
+        rec.suppressed = true;
+      }
+    }
+    domainSweep.records.push(rec);
+  }
+  report.domain_sweep = domainSweep;
+
   if (flag('json')) {
     console.log(JSON.stringify(report, null, 2));
   } else {
@@ -137,6 +172,11 @@ async function main() {
       const leadPart = r.matched_leads.length ? r.matched_leads.map((l) => l.name || l.id).join(', ') : '(no matching lead)';
       const statusPart = apply ? (r.already_suppressed ? 'already suppressed' : 'suppressed') : 'would suppress';
       console.log(`  ${statusPart.padEnd(18)} ${r.email}  [${r.reason}]  ${leadPart}`);
+    }
+    console.log(`\n@hubspot.local domain sweep: ${domainSweep.total_found} lead(s) found — ${domainSweep.already_suppressed} already suppressed, ${domainSweep.newly_suppressed} ${apply ? 'newly suppressed' : 'would newly suppress'}`);
+    for (const r of domainSweep.records) {
+      const statusPart = r.already_suppressed ? 'already suppressed' : (apply ? 'suppressed' : 'would suppress');
+      console.log(`  ${statusPart.padEnd(18)} ${r.email}  ${r.lead_name || r.lead_id}`);
     }
   }
 

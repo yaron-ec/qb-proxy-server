@@ -48,13 +48,13 @@ const MODULE_LABELS = {
   signnow: "SignNow", handoff: "Handoff (Direct API)",
   handoff_estimates_sync: "Handoff Estimates (via QuickBooks)",
   meta: "Meta / Facebook Lead Ads", sms: "Twilio (SMS)", website_intake: "Website Lead Intake",
-  database_backup: "Database Backup",
+  database_backup: "Database Backup", email_suppression: "Email Suppression",
 };
 
 const MODULE_ORDER = [
   "quickbooks", "gmail", "google_calendar", "google_contacts", "google_sheets_export",
   "signnow", "handoff", "handoff_estimates_sync", "meta", "sms", "website_intake",
-  "database_backup",
+  "database_backup", "email_suppression",
 ];
 
 function fmt(ts) {
@@ -197,6 +197,32 @@ function IntegrationCard({ moduleKey, data }) {
             )}
             {data.backup_info.last_error && (
               <div className="text-amber-700">Most recent error: {data.backup_info.last_error}</div>
+            )}
+          </div>
+        )}
+        {moduleKey === "email_suppression" && (
+          <div className="text-xs rounded-md px-2.5 py-2 leading-snug bg-slate-50 text-slate-600 space-y-1">
+            <div>Active suppressions: {data.active_suppressions ?? "—"}</div>
+            {data.bounce_detection?.checkpoint ? (
+              <>
+                <div>
+                  Automatic bounce detection:{" "}
+                  <span className={data.bounce_detection.checkpoint.status === "healthy" ? "text-emerald-700 font-semibold" : "text-amber-700 font-semibold"}>
+                    {data.bounce_detection.enabled ? data.bounce_detection.checkpoint.status : "Disabled"}
+                  </span>
+                </div>
+                <div>Last successful poll: {fmt(data.bounce_detection.checkpoint.last_success_at)}</div>
+                <div>
+                  {data.bounce_detection.checkpoint.bounces_processed_total ?? 0} bounce(s) auto-processed ·{" "}
+                  {data.bounce_detection.checkpoint.bounces_unparsed_total ?? 0} unparsed (needs manual review) ·{" "}
+                  {data.bounce_detection.unresolved_unparsed ?? 0} unresolved
+                </div>
+                {data.bounce_detection.checkpoint.last_error && (
+                  <div className="text-amber-700">Most recent poll error: {data.bounce_detection.checkpoint.last_error}</div>
+                )}
+              </>
+            ) : (
+              <div>Automatic bounce detection has not run yet.</div>
             )}
           </div>
         )}

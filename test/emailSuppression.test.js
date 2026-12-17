@@ -8,7 +8,7 @@
  */
 const test = require('node:test');
 const assert = require('node:assert');
-const { classifyBounceReason, normalizeEmail } = require('../lib/emailSuppression');
+const { classifyBounceReason, normalizeEmail, emailDomain, isKnownInvalidDomain, KNOWN_INVALID_DOMAINS } = require('../lib/emailSuppression');
 
 test('normalizeEmail trims and lowercases', () => {
   assert.strictEqual(normalizeEmail('  Foo@Example.COM '), 'foo@example.com');
@@ -58,4 +58,30 @@ test('classifyBounceReason: blank/missing input is never permanent', () => {
   assert.strictEqual(classifyBounceReason('').permanent, false);
   assert.strictEqual(classifyBounceReason(null).permanent, false);
   assert.strictEqual(classifyBounceReason(undefined).permanent, false);
+});
+
+test('emailDomain: extracts the exact domain, case-insensitively', () => {
+  assert.strictEqual(emailDomain('noemail_123@HubSpot.Local'), 'hubspot.local');
+  assert.strictEqual(emailDomain('  foo@example.com '), 'example.com');
+  assert.strictEqual(emailDomain('not-an-email'), '');
+  assert.strictEqual(emailDomain(null), '');
+});
+
+test('isKnownInvalidDomain: true for the confirmed production synthetic placeholder domain', () => {
+  assert.strictEqual(isKnownInvalidDomain('noemail_37622817355@hubspot.local'), true);
+  assert.strictEqual(isKnownInvalidDomain('NOEMAIL_999@HUBSPOT.LOCAL'), true);
+});
+
+test('isKnownInvalidDomain: false for any real customer domain', () => {
+  assert.strictEqual(isKnownInvalidDomain('cerillo8378@gmail.com'), false);
+  assert.strictEqual(isKnownInvalidDomain('someone@ecconstructiongroup.com'), false);
+  assert.strictEqual(isKnownInvalidDomain(''), false);
+  assert.strictEqual(isKnownInvalidDomain(null), false);
+});
+
+test('KNOWN_INVALID_DOMAINS: a short, explicit, extensible list — never a broad heuristic', () => {
+  assert.ok(KNOWN_INVALID_DOMAINS.has('hubspot.local'));
+  // Never accidentally broad enough to reject a real top-level domain.
+  assert.strictEqual(KNOWN_INVALID_DOMAINS.has('com'), false);
+  assert.strictEqual(KNOWN_INVALID_DOMAINS.has('local'), false);
 });

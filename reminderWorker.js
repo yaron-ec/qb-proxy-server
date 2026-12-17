@@ -19,6 +19,7 @@ const phoneEngine = require('./lib/phoneCallReminders');
 const taskEngine = require('./lib/taskReminderEngine');
 const estimateFollowupEngine = require('./lib/estimateFollowupEngine');
 const estimateFollowupReplyDetection = require('./lib/estimateFollowupReplyDetection');
+const emailBounceDetection = require('./lib/emailBounceDetection');
 const postAppointmentEstimateSync = require('./lib/postAppointmentEstimateSync');
 
 (async () => {
@@ -49,6 +50,19 @@ const postAppointmentEstimateSync = require('./lib/postAppointmentEstimateSync')
     } catch (e) {
       console.error('[reminderWorker] estimate followup reply-poll error:', e.message);
       replyPoll = { ok: false, error: e.message };
+    }
+
+    // Automatic async Gmail hard-bounce detection — runs independently of
+    // every estimate-followup pass above (own checkpoint, own try/catch);
+    // its only side effect is classifying an address already proven
+    // undeliverable into the universal suppression table every send path
+    // already checks, never sending anything itself.
+    let bouncePoll = null;
+    try {
+      bouncePoll = await emailBounceDetection.pollForBounces({ triggeredBy: 'cron' });
+    } catch (e) {
+      console.error('[reminderWorker] email bounce-detection error:', e.message);
+      bouncePoll = { ok: false, error: e.message };
     }
 
     // Automatic post-appointment QuickBooks estimate sync — one schedule
@@ -102,7 +116,7 @@ const postAppointmentEstimateSync = require('./lib/postAppointmentEstimateSync')
       estimateFollowup = { ok: false, error: e.message };
     }
 
-    console.log('[reminderWorker] done:', JSON.stringify({ appointment: apt, phone, task, replyPoll, postAppointmentSync, autoEnrollment, syncRevisionEnrollment, estimateFollowup }));
+    console.log('[reminderWorker] done:', JSON.stringify({ appointment: apt, phone, task, replyPoll, bouncePoll, postAppointmentSync, autoEnrollment, syncRevisionEnrollment, estimateFollowup }));
 
     // Railway-owned production watchdog — runs after reminders in the same
     // cron tick. ONE canonical execution path (artistic-determination */15).
