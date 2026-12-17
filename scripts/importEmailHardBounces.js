@@ -1,0 +1,148 @@
+#!/usr/bin/env node
+/* eslint-disable no-undef */
+/**
+ * importEmailHardBounces — one-time (re-runnable, idempotent) import of
+ * the REAL hard-bounce evidence from the December 14, 2026 holiday email
+ * campaign ("Happy Holidays from Our Family to Yours | EC Construction
+ * Group") into the new universal suppression table (lib/emailSuppression.js,
+ * db/migrations/2026-99-email-hard-bounce-suppression.sql).
+ *
+ * Data source: scripts/data/holidayCampaignHardBounces2026-12-14.json — 124
+ * distinct, real email addresses, each with its own actual Gmail "Delivery
+ * Status Notification (Failure)" bounce text, gathered directly from the
+ * sending mailbox (yaron@ecconstructiongroup.com)'s own Sent + bounce
+ * threads for this exact campaign — not assumed, not guessed. Every entry
+ * was independently re-classified against lib/emailSuppression.js's own
+ * classifyBounceReason() before being written here, and only entries it
+ * classifies as `permanent: true` are ever recorded — this script is NOT
+ * a blind import of the raw list; it is a second, independent check on
+ * top of the original, already-conservative filtering done when the data
+ * file was built (which already excluded every "Delivery Status
+ * Notification (Delay)"/temporary-mailbox-congestion bounce and every
+ * synthetic noemail_xxx@hubspot.local placeholder address — those are a
+ * separate, pre-existing CRM-import artifact, never a real customer
+ * email, and are intentionally NOT suppressed by this script).
+ *
+ * READ-ONLY BY DEFAULT.
+ *
+ *   node scripts/importEmailHardBounces.js [--json]
+ *   node scripts/importEmailHardBounces.js --apply --confirm-host=<db host> [--json]
+ *
+ * --apply, per address:
+ *   - upserts the one active email_hard_bounces row (idempotent: a second
+ *     run reports "already suppressed" for everything the first run did,
+ *     never a duplicate row, never a double-cancel)
+ *   - flags every CRM lead whose email matches (leads.email_invalid=true)
+ *     and writes an activity note on each
+ *   - cancels any still-queued email_campaign_recipients row for that
+ *     address, across every campaign
+ *   - stops any still-active/paused estimate-followup sequence for that
+ *     address (cancelling its pending steps)
+ *
+ * Never sends anything. Never touches an address NOT in this list. Never
+ * touches a lead's phone, name, address, or any other field. Never
+ * suppresses the 7 separate temporary "inbox full"/"Gmail will retry"
+ * bounces found in the same campaign (per the explicit requirement: do
+ * not permanently suppress addresses due to temporary delivery failures)
+ * — those were already excluded when the data file was built, and this
+ * script never reads a second data source that could reintroduce them.
+ *
+ * --apply requires --confirm-host=<DATABASE_URL host> (CLAUDE.md: confirm
+ * before any destructive script against production). This script can
+ * only be run by an operator with real DATABASE_URL access.
+ */
+'use strict';
+
+const path = require('path');
+const db = require('../db/client');
+const emailSuppression = require('../lib/emailSuppression');
+
+const DATA_FILE = path.join(__dirname, 'data', 'holidayCampaignHardBounces2026-12-14.json');
+const SOURCE = 'holiday_campaign_2026-12-14';
+
+const args = process.argv.slice(2);
+const flag = (name) => args.find((a) => a === `--${name}` || a.startsWith(`--${name}=`));
+const flagVal = (name) => { const f = flag(name); return f && f.includes('=') ? f.split('=').slice(1).join('=') : null; };
+
+async function main() {
+  const entries = require(DATA_FILE);
+
+  if (!process.env.DATABASE_URL) { console.error('DATABASE_URL not set'); process.exit(1); }
+  const host = (() => { try { return new URL(process.env.DATABASE_URL).hostname; } catch (_) { return '?'; } })();
+  const apply = !!flag('apply');
+  if (apply && flagVal('confirm-host') !== host) {
+    console.error(`--apply requires --confirm-host=${host} (the DATABASE_URL host). Nothing changed.`);
+    process.exit(2);
+  }
+
+  const report = {
+    database_host: host,
+    generated_at: new Date().toISOString(),
+    mode: apply ? 'apply' : 'report-only',
+    source: SOURCE,
+    total_in_file: entries.length,
+    permanent: 0,
+    not_permanent_skipped: 0,
+    records: [],
+  };
+
+  for (const entry of entries) {
+    const classified = emailSuppression.classifyBounceReason(entry.bounce_detail);
+    if (!classified.permanent) {
+      report.not_permanent_skipped++;
+      report.records.push({ email: entry.email, skipped: true, reason: 'not_classified_as_permanent' });
+      continue;
+    }
+    report.permanent++;
+
+    const { rows: leadRows } = await db.query(
+      `SELECT id, first_name, last_name FROM leads WHERE lower(email) = lower($1)`,
+      [entry.email]
+    );
+
+    const record = {
+      email: entry.email,
+      reason: classified.reason,
+      matched_leads: leadRows.map((l) => ({ id: l.id, name: `${l.first_name || ''} ${l.last_name || ''}`.trim() })),
+    };
+
+    if (apply) {
+      const existing = await emailSuppression.getSuppressionRecord(entry.email);
+      if (existing) {
+        record.already_suppressed = true;
+      } else {
+        await emailSuppression.recordHardBounce({
+          email: entry.email,
+          reason: classified.reason,
+          bounceDetail: entry.bounce_detail,
+          source: SOURCE,
+          leadId: leadRows[0] ? leadRows[0].id : null,
+        });
+        record.suppressed = true;
+      }
+    }
+
+    report.records.push(record);
+  }
+
+  if (flag('json')) {
+    console.log(JSON.stringify(report, null, 2));
+  } else {
+    console.log(`Mode: ${report.mode} (host: ${report.database_host})`);
+    console.log(`Source file: ${entries.length} addresses — ${report.permanent} confirmed permanent, ${report.not_permanent_skipped} re-classified as NOT permanent (skipped)`);
+    const withLeads = report.records.filter((r) => r.matched_leads && r.matched_leads.length);
+    console.log(`Addresses matching a CRM lead: ${withLeads.length}`);
+    for (const r of report.records) {
+      if (r.skipped) { console.log(`  SKIP  ${r.email} — ${r.reason}`); continue; }
+      const leadPart = r.matched_leads.length ? r.matched_leads.map((l) => l.name || l.id).join(', ') : '(no matching lead)';
+      const statusPart = apply ? (r.already_suppressed ? 'already suppressed' : 'suppressed') : 'would suppress';
+      console.log(`  ${statusPart.padEnd(18)} ${r.email}  [${r.reason}]  ${leadPart}`);
+    }
+  }
+
+  if (!apply) {
+    console.log('\nReport-only — nothing was changed. Re-run with --apply --confirm-host=' + host + ' to apply.');
+  }
+}
+
+main().catch((e) => { console.error(e); process.exit(1); });
