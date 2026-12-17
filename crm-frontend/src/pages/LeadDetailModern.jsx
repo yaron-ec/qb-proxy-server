@@ -38,6 +38,7 @@ import GoogleContactSyncPanel from "../components/GoogleContactSyncPanel";
 import AppointmentReminderPanel from "../components/AppointmentReminderPanel";
 import ReminderDeliveryDiagnosticsPanel from "../components/ReminderDeliveryDiagnosticsPanel";
 import SoldWelcomeEmailPanel from "../components/SoldWelcomeEmailPanel";
+import EmailInvalidBanner from "../components/EmailInvalidBanner";
 import EstimateFollowUpPanel from "../components/EstimateFollowUpPanel";
 import ClosingReasonPanel from "../components/ClosingReasonPanel";
 import EstimateSyncButton from "../components/EstimateSyncButton";
@@ -478,6 +479,7 @@ function LeadDetailModernInner() {
                 <p className="text-[11px] text-slate-500 mt-1">Use "Calendar" button above to repair.</p>
               </div>
             )}
+            <EmailInvalidBanner lead={lead} currentUser={currentUser} onLeadUpdate={setLeadSafe} />
             <EstimateFollowUpPanel lead={lead} currentUser={currentUser} />
             <ClosingReasonPanel lead={lead} />
             {currentUser?.role === 'admin' && (
@@ -509,6 +511,9 @@ function LeadDetailModernInner() {
               <p className="text-[11px] text-red-600 mt-0.5">{lead.google_calendar_sync_error || 'Unknown error at intake'}</p>
             </div>
           )}
+          <div className="mx-3 mb-2">
+            <EmailInvalidBanner lead={lead} currentUser={currentUser} onLeadUpdate={setLeadSafe} />
+          </div>
           <div className="px-0">
             <CalendarSyncPanel lead={lead} onLeadUpdate={setLeadSafe} />
           </div>

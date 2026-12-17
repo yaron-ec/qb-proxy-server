@@ -326,6 +326,15 @@ function serializeLead(row, appointment = null) {
     last_name: row.last_name,
     full_name: `${row.first_name || ''} ${row.last_name || ''}`.trim(),
     email: row.email,
+    // Universal hard-bounce suppression (lib/emailSuppression.js) — set the
+    // moment a real send to this email permanently bounces, from ANY
+    // automated path (campaigns, estimate follow-ups, reminders, etc.).
+    // Cleared only by an administrator via POST
+    // /leads/:id/email-suppression/resolve, after correcting the address.
+    email_invalid: !!row.email_invalid,
+    email_invalid_reason: row.email_invalid_reason || null,
+    email_invalid_detail: row.email_invalid_detail || null,
+    email_invalid_at: row.email_invalid_at || null,
     phone: row.phone,
     property_address: row.property_address,
     city: row.city,
