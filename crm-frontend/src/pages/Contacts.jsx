@@ -112,6 +112,7 @@ export default function Contacts() {
                   <InitialsAvatar
                     firstName={contact.first_name}
                     lastName={contact.last_name}
+                    email={contact.email}
                     size="md"
                     bgClassName="bg-gradient-to-br from-slate-300 to-slate-500"
                   />

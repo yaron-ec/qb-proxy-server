@@ -768,7 +768,7 @@ function LeadCard({ lead, navigate, onLeadUpdate, onDragStart, isDragging, userR
         {/* Identity / Project — avatar + name lead visually; status directly
             beside the name; project type quietly underneath. */}
         <div className="flex items-center gap-2.5 lg:w-[220px] lg:flex-shrink-0 min-w-0">
-          <InitialsAvatar firstName={lead.first_name} lastName={lead.last_name} id={lead.id} size="sm" shape="rounded-md" />
+          <InitialsAvatar firstName={lead.first_name} lastName={lead.last_name} email={lead.email} id={lead.id} size="sm" shape="rounded-md" />
           <div className="min-w-0">
             <div className="flex items-center gap-1.5 flex-wrap relative pointer-events-none">
               <TruncatedTooltip text={`${toTitleCase(lead.first_name)} ${toTitleCase(lead.last_name)}`} className="text-[15px] font-bold text-slate-900 leading-tight" />

@@ -159,6 +159,7 @@ export default function OverdueLeads() {
                 <InitialsAvatar
                   firstName={lead.first_name}
                   lastName={lead.last_name}
+                  email={lead.email}
                   size="md"
                   bgClassName="bg-red-100"
                   textClassName="text-red-700"

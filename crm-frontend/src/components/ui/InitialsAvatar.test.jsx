@@ -68,6 +68,42 @@ describe('getInitials — robust initials for every real-world name shape', () =
     expect(() => getInitials({ fallbackName: '123 Main St LLC' })).not.toThrow();
     expect(getInitials({ fallbackName: '123 Main St LLC' })).toBe('1L');
   });
+
+  it('the exact real production field shape for Amelie Frank\'s lead record — regression guard for the reported "missing avatar" case', () => {
+    // Her actual DB row, confirmed via scripts/auditLeadNameFields.js against
+    // production: first_name="Amelie", last_name="Frank",
+    // email="poetamelie@aol.com". Both structured fields are correctly
+    // populated — this always has been, and remains, "AF".
+    expect(getInitials({ firstName: 'Amelie', lastName: 'Frank', email: 'poetamelie@aol.com' })).toBe('AF');
+  });
+
+  it('email is the last-resort source: used only when firstName/lastName/fallbackName ALL come up empty', () => {
+    // The local-part "poetamelie" has no internal separator, so (like any
+    // other single-word fallback) it yields one initial, not two.
+    expect(getInitials({ email: 'poetamelie@aol.com' })).toBe('P');
+  });
+
+  it('a dotted email local-part splits into two initials', () => {
+    expect(getInitials({ email: 'john.smith@example.com' })).toBe('JS');
+  });
+
+  it('a single-word (no separator) email local-part uses its one initial', () => {
+    expect(getInitials({ email: 'madonna@example.com' })).toBe('M');
+  });
+
+  it('a real firstName with no lastName/fallbackName is never overridden by email', () => {
+    expect(getInitials({ firstName: 'Cher', email: 'someoneelse@example.com' })).toBe('C');
+  });
+
+  it('a present but empty/whitespace-only email never throws and still yields "?"', () => {
+    expect(() => getInitials({ email: '' })).not.toThrow();
+    expect(getInitials({ email: '   ' })).toBe('?');
+  });
+
+  it('a malformed email with no "@" still derives something usable rather than crashing', () => {
+    expect(() => getInitials({ email: 'not-an-email' })).not.toThrow();
+    expect(getInitials({ email: 'not-an-email' })).toBe('NE');
+  });
 });
 
 describe('getAvatarColorForId — deterministic, never crashes on a missing id', () => {

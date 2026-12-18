@@ -149,6 +149,7 @@ export default function LeadBreakdown() {
                 <InitialsAvatar
                   firstName={lead.first_name}
                   lastName={lead.last_name}
+                  email={lead.email}
                   size="md"
                   bgClassName="bg-gradient-to-br from-amber-500 to-amber-700"
                 />

@@ -437,6 +437,7 @@ export default function Dashboard() {
                   <InitialsAvatar
                     firstName={lead.first_name}
                     lastName={lead.last_name}
+                    email={lead.email}
                     size="sm"
                     shape="rounded-full"
                     bgClassName="bg-slate-100"

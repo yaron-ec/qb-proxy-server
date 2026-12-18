@@ -112,7 +112,7 @@ function DNQLeadCard({ lead }) {
     >
       <div className="flex items-start gap-4">
         {/* Avatar */}
-        <InitialsAvatar firstName={lead.first_name} lastName={lead.last_name} id={lead.id} size="md" className="mt-0.5" />
+        <InitialsAvatar firstName={lead.first_name} lastName={lead.last_name} email={lead.email} id={lead.id} size="md" className="mt-0.5" />
 
         {/* Main Info */}
         <div className="flex-1 min-w-0">
