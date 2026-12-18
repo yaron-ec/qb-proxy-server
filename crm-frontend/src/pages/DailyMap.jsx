@@ -164,6 +164,17 @@ export default function DailyMap({ date: controlledDate, onDateChange, hideDateP
   };
 
   const openGoogleMapsRoute = () => {
+    // "Open Route" is a deliberate, documented exception to the December
+    // 2026 Apple Maps standardization (lib/myDayDirections.js,
+    // lib/addressActions.js) — this builds ONE link chaining every stop of
+    // a rep's whole day as waypoints via Google's own multi-stop
+    // `/maps/dir/A/B/C/...` format. Apple Maps' public web URL scheme has
+    // no documented multi-stop waypoint-chaining parameter; converting
+    // this would silently drop every stop after the first, a real
+    // functional regression, not a like-for-like provider swap. Single-
+    // destination Directions/Navigate buttons elsewhere in the CRM all use
+    // Apple Maps — only this specific multi-stop route builder stays on
+    // Google Maps.
     // Single owner selected — open route for that owner
     if (ownerFilter !== 'all') {
       openOwnerRoute(ownerFilter);

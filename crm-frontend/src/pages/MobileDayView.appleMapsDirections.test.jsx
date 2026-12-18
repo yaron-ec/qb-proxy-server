@@ -1,8 +1,9 @@
 /**
- * MobileDayView.googleMapsDirections.test.jsx — My Day's List view "Navigate"
- * quick action must open the standard Google Maps directions link (not
- * Apple Maps), using the appointment's own resolved address — standardized
- * with the rest of the CRM (lib/addressActions.js#getDirectionsUrl).
+ * MobileDayView.appleMapsDirections.test.jsx — My Day's List view "Navigate"
+ * quick action must open the standard Apple Maps directions link (never
+ * Google Maps — Apple Maps is the permanent navigation standard, December
+ * 2026), using the appointment's own resolved address — standardized with
+ * the rest of the CRM (lib/addressActions.js#getDirectionsUrl).
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
@@ -57,7 +58,7 @@ async function renderMyDayList() {
 }
 
 describe('My Day List view — Navigate quick action', () => {
-  it('opens the standard Google Maps directions link with the appointment address, not Apple Maps', async () => {
+  it('opens the standard Apple Maps directions link with the appointment address, never Google Maps', async () => {
     listLeads.mockResolvedValue({ items: [leadFixture()] });
     await renderMyDayList();
     const navigateBtn = await screen.findByText('Navigate');
@@ -65,8 +66,8 @@ describe('My Day List view — Navigate quick action', () => {
 
     expect(openSpy).toHaveBeenCalledTimes(1);
     const [url, target] = openSpy.mock.calls[0];
-    expect(url).toMatch(/^https:\/\/www\.google\.com\/maps\/dir\/\?api=1&destination=/);
-    expect(url).not.toContain('maps.apple.com');
+    expect(url).toMatch(/^https:\/\/maps\.apple\.com\/\?daddr=/);
+    expect(url).not.toContain('google.com');
     expect(url).toContain(encodeURIComponent('1 Main St'));
     expect(target).toBe('_blank');
   });
