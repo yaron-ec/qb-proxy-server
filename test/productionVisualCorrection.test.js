@@ -75,7 +75,16 @@ test('FollowUpsWidget.jsx: zero-value metrics are visually de-emphasized, not hi
 
 test('LeadDetailModern.jsx: customer identity (avatar + name) is sized to lead visually', () => {
   const src = read('pages/LeadDetailModern.jsx');
-  assert.ok(src.includes('w-14 h-14 rounded-xl'), 'avatar must be enlarged from the old w-11 h-11');
+  // The avatar itself was later unified into the shared InitialsAvatar
+  // component (see components/ui/InitialsAvatar.jsx) — "w-14 h-14
+  // rounded-xl" is no longer a literal substring of this page's own
+  // source, since the component assembles its size/shape classes at
+  // runtime from its own SIZE_PRESETS map. size="lg" resolves to exactly
+  // "w-14 h-14 text-lg" there, so this still proves the same enlargement
+  // this test was written to guard, just via the call site's props.
+  assert.ok(src.includes('<InitialsAvatar'), 'customer identity must use the shared InitialsAvatar component');
+  assert.ok(/<InitialsAvatar[\s\S]*?size="lg"/.test(src), 'avatar must be enlarged (size="lg", i.e. w-14 h-14 text-lg) from the old w-11 h-11');
+  assert.ok(/<InitialsAvatar[\s\S]*?shape="rounded-xl"/.test(src), 'avatar must keep its rounded-xl shape');
   assert.ok(src.includes('text-xl font-bold text-slate-900 flex-1 min-w-0 leading-tight break-words'), 'customer name must be enlarged from the old text-base');
 });
 
