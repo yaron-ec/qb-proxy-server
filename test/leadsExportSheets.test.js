@@ -152,6 +152,61 @@ test('createLeadsExportSheet: happy path creates a spreadsheet, writes rows, set
   });
 });
 
+test('createLeadsExportSheet: auto-resizes every column and widens/wraps the Closing Reason column specifically, found by header text', async () => {
+  const fakeKey = JSON.stringify({ client_email: 'sa@example.iam.gserviceaccount.com', private_key: generateTestKey() });
+  await withEnv({ GOOGLE_SHEETS_EXPORT_SUB: 'sub@example.com', GOOGLE_SERVICE_ACCOUNT_KEY: fakeKey }, async () => {
+    const m = freshModule();
+    let batchUpdateBody = null;
+    const originalFetch = global.fetch;
+    global.fetch = async (url, opts) => {
+      if (String(url).includes('oauth2.googleapis.com')) return { ok: true, json: async () => ({ access_token: 'fake-token', expires_in: 3600 }) };
+      if (String(url) === 'https://sheets.googleapis.com/v4/spreadsheets') return { ok: true, json: async () => ({ spreadsheetId: 'SS1', sheets: [{ properties: { sheetId: 7 } }] }) };
+      if (String(url).includes('/values/Leads!A1')) return { ok: true, json: async () => ({}) };
+      if (String(url).includes(':batchUpdate')) { batchUpdateBody = JSON.parse(opts.body); return { ok: true, json: async () => ({}) }; }
+      throw new Error('unexpected: ' + url);
+    };
+    try {
+      const header = ['First Name', 'Last Name', 'Closing Reason'];
+      await m.createLeadsExportSheet([header, ['Jane', 'Doe', 'Went with a competitor.']], 'title');
+      assert.ok(batchUpdateBody, 'batchUpdate must be called');
+      const reqs = batchUpdateBody.requests;
+      assert.ok(reqs.some(r => r.setBasicFilter), 'must still set a basic filter');
+      assert.ok(reqs.some(r => r.autoResizeDimensions
+        && r.autoResizeDimensions.dimensions.dimension === 'COLUMNS'
+        && r.autoResizeDimensions.dimensions.endIndex === header.length),
+        'must auto-resize every column');
+      const widen = reqs.find(r => r.updateDimensionProperties);
+      assert.ok(widen, 'must widen a specific column');
+      assert.strictEqual(widen.updateDimensionProperties.range.startIndex, 2, 'must target the Closing Reason column found by header text (index 2), not a hardcoded index');
+      assert.strictEqual(widen.updateDimensionProperties.properties.pixelSize, 420);
+      const wrap = reqs.find(r => r.repeatCell);
+      assert.ok(wrap, 'must apply text wrapping');
+      assert.strictEqual(wrap.repeatCell.range.startColumnIndex, 2);
+      assert.strictEqual(wrap.repeatCell.cell.userEnteredFormat.wrapStrategy, 'WRAP');
+    } finally { global.fetch = originalFetch; }
+  });
+});
+
+test('createLeadsExportSheet: a header with no "Closing Reason" column never targets a wrong column — widen/wrap requests are simply omitted', async () => {
+  const fakeKey = JSON.stringify({ client_email: 'sa@example.iam.gserviceaccount.com', private_key: generateTestKey() });
+  await withEnv({ GOOGLE_SHEETS_EXPORT_SUB: 'sub@example.com', GOOGLE_SERVICE_ACCOUNT_KEY: fakeKey }, async () => {
+    const m = freshModule();
+    let batchUpdateBody = null;
+    const originalFetch = global.fetch;
+    global.fetch = async (url, opts) => {
+      if (String(url).includes('oauth2.googleapis.com')) return { ok: true, json: async () => ({ access_token: 'fake-token', expires_in: 3600 }) };
+      if (String(url) === 'https://sheets.googleapis.com/v4/spreadsheets') return { ok: true, json: async () => ({ spreadsheetId: 'SS2', sheets: [{ properties: { sheetId: 0 } }] }) };
+      if (String(url).includes('/values/Leads!A1')) return { ok: true, json: async () => ({}) };
+      if (String(url).includes(':batchUpdate')) { batchUpdateBody = JSON.parse(opts.body); return { ok: true, json: async () => ({}) }; }
+      throw new Error('unexpected: ' + url);
+    };
+    try {
+      await m.createLeadsExportSheet([['First Name', 'Last Name'], ['Jane', 'Doe']], 'title');
+      assert.ok(!batchUpdateBody.requests.some(r => r.updateDimensionProperties || r.repeatCell));
+    } finally { global.fetch = originalFetch; }
+  });
+});
+
 test('createLeadsExportSheet: a failure writing data throws with the real status/body, never silently succeeds, and cleans up the orphaned spreadsheet', async () => {
   const fakeKey = JSON.stringify({ client_email: 'sa@example.iam.gserviceaccount.com', private_key: generateTestKey() });
   await withEnv({ GOOGLE_SHEETS_EXPORT_SUB: 'sub@example.com', GOOGLE_SERVICE_ACCOUNT_KEY: fakeKey }, async () => {
