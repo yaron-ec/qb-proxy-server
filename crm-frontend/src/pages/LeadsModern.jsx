@@ -16,6 +16,7 @@ import TruncatedTooltip from "@/components/TruncatedTooltip";
 import { callPhone } from "@/lib/contactActions";
 import DragStatusOverlay, { STATUSES } from "@/components/DragStatusOverlay";
 import LeadsExportPanel from "@/components/LeadsExportPanel";
+import InitialsAvatar from "@/components/ui/InitialsAvatar";
 
 function fmtCreateDate(iso) {
   if (!iso) return null;
@@ -628,9 +629,6 @@ function LeadCard({ lead, navigate, onLeadUpdate, onDragStart, isDragging, userR
     }
   };
 
-  const colors = ['bg-blue-500', 'bg-purple-500', 'bg-pink-500', 'bg-green-500', 'bg-orange-500', 'bg-cyan-500'];
-  const avatarColor = colors[lead.id.charCodeAt(0) % colors.length];
-
   const handleMouseDown = (e) => {
     if (e.button !== 0) return;
     if (e.target.closest('button, input, select, textarea, [role="button"]')) return;
@@ -770,9 +768,7 @@ function LeadCard({ lead, navigate, onLeadUpdate, onDragStart, isDragging, userR
         {/* Identity / Project — avatar + name lead visually; status directly
             beside the name; project type quietly underneath. */}
         <div className="flex items-center gap-2.5 lg:w-[220px] lg:flex-shrink-0 min-w-0">
-          <div className={`w-8 h-8 rounded-md ${avatarColor} flex items-center justify-center text-white font-bold text-xs flex-shrink-0`}>
-            {`${lead.first_name?.[0] || ''}${lead.last_name?.[0] || ''}`.toUpperCase()}
-          </div>
+          <InitialsAvatar firstName={lead.first_name} lastName={lead.last_name} id={lead.id} size="sm" shape="rounded-md" />
           <div className="min-w-0">
             <div className="flex items-center gap-1.5 flex-wrap relative pointer-events-none">
               <TruncatedTooltip text={`${toTitleCase(lead.first_name)} ${toTitleCase(lead.last_name)}`} className="text-[15px] font-bold text-slate-900 leading-tight" />

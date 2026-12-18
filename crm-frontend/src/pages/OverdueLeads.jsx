@@ -2,6 +2,7 @@ import { useState, useEffect, useMemo } from "react";
 import { apiCall } from "@/api/railway/client";
 import { Link } from "react-router-dom";
 import { ArrowLeft, AlertTriangle, User, Phone, Calendar } from "lucide-react";
+import InitialsAvatar from "@/components/ui/InitialsAvatar";
 
 function parseLocalDate(dateStr) {
   const m = String(dateStr || '').match(/(\d{4})-(\d{2})-(\d{2})/);
@@ -155,9 +156,13 @@ export default function OverdueLeads() {
             >
               <div className="p-4 flex items-start gap-4">
                 {/* Avatar */}
-                <div className="w-10 h-10 rounded-lg bg-red-100 flex items-center justify-center flex-shrink-0 text-sm font-bold text-red-700">
-                  {lead.first_name?.[0]}{lead.last_name?.[0]}
-                </div>
+                <InitialsAvatar
+                  firstName={lead.first_name}
+                  lastName={lead.last_name}
+                  size="md"
+                  bgClassName="bg-red-100"
+                  textClassName="text-red-700"
+                />
 
                 {/* Info */}
                 <div className="flex-1 min-w-0">

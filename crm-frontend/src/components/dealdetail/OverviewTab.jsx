@@ -9,6 +9,7 @@ import * as railwayDealTimeline from "@/api/railway/dealTimeline";
 import { EditableInfoRow, EditableClientField, ReadOnlyInfoRow } from "./EditableFields";
 import ProjectTypeSelector from "@/components/ProjectTypeSelector";
 import { fmtDate } from "@/lib/formatters";
+import InitialsAvatar from "@/components/ui/InitialsAvatar";
 
 const PIPELINE_STAGES = [
   "Sold / Estimate Approved",
@@ -87,9 +88,12 @@ export default function OverviewTab({ deal, lead, updateField, setDeal, setLead,
           <p className="typography-section-header mb-3">CLIENT</p>
           {lead ? (
             <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-lg bg-gradient-to-br from-orange to-amber-600 flex items-center justify-center flex-shrink-0">
-                <span className="text-sm font-bold text-white">{lead.first_name?.[0]}{lead.last_name?.[0]}</span>
-              </div>
+              <InitialsAvatar
+                firstName={lead.first_name}
+                lastName={lead.last_name}
+                size="md"
+                bgClassName="bg-gradient-to-br from-orange to-amber-600"
+              />
               <div className="flex-1 min-w-0 space-y-1">
                 <EditableClientField
                   label="Name"

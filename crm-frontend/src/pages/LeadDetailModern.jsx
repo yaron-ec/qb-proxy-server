@@ -46,6 +46,7 @@ import ProposalPanel from "../components/ProposalPanel";
 import RightSidebarAccordion from "../components/RightSidebarAccordion";
 import SubmissionHistory from "../components/SubmissionHistory";
 import ErrorBoundary from "../components/ErrorBoundary";
+import InitialsAvatar from "../components/ui/InitialsAvatar";
 
 const STATUSES = ["New", "Appointment scheduled", "Canceled – Waiting for Reschedule", "Answered, no appointment set", "No answer", "Proposal Sent", "No show", "DNQ", "Sold", "Lost"];
 const DEFAULT_PROJECT_TYPES = EC_PROJECT_TYPES;
@@ -670,9 +671,14 @@ function LeftSidebarContent({ lead, updateField, onLeadUpdate, contactOwners, pr
           bigger avatar + name than a routine field row. ── */}
       <div className="px-5 pt-5 pb-4">
         <div className="flex items-center gap-3.5 mb-4">
-          <div className="w-14 h-14 rounded-xl bg-gradient-to-br from-orange to-amber-600 flex items-center justify-center flex-shrink-0 shadow-sm">
-            <span className="text-lg font-bold text-white tracking-wide">{lead.first_name?.[0]}{lead.last_name?.[0]}</span>
-          </div>
+          <InitialsAvatar
+            firstName={lead.first_name}
+            lastName={lead.last_name}
+            size="lg"
+            shape="rounded-xl"
+            bgClassName="bg-gradient-to-br from-orange to-amber-600"
+            className="shadow-sm tracking-wide"
+          />
           <div className="flex-1 min-w-0">
             <div className="flex items-start gap-1 min-w-0">
               <h2 className="text-xl font-bold text-slate-900 flex-1 min-w-0 leading-tight break-words">{toTitleCase(lead.first_name)} {toTitleCase(lead.last_name)}</h2>

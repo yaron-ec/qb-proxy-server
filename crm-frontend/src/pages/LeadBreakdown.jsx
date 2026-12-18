@@ -3,6 +3,7 @@ import { apiCall } from "@/api/railway/client";
 import { Link } from "react-router-dom";
 import { Search, TrendingUp, TrendingDown, AlertCircle, ArrowRight } from "lucide-react";
 import { CARD, SPINNER, STATUS_STYLES } from "@/lib/design-system";
+import InitialsAvatar from "@/components/ui/InitialsAvatar";
 
 const LEAD_STATUS_COLORS = {
   'New': 'bg-blue-100 text-blue-700 border border-blue-200',
@@ -145,11 +146,12 @@ export default function LeadBreakdown() {
                 className="bg-white rounded-xl border border-slate-200 shadow-sm hover:shadow-md transition-all duration-200 cursor-pointer p-4 flex items-center gap-4 group"
               >
                 {/* Avatar */}
-                <div className="w-10 h-10 rounded-lg bg-gradient-to-br from-amber-500 to-amber-700 flex items-center justify-center flex-shrink-0">
-                  <span className="text-sm font-bold text-white">
-                    {lead.first_name?.[0]}{lead.last_name?.[0]}
-                  </span>
-                </div>
+                <InitialsAvatar
+                  firstName={lead.first_name}
+                  lastName={lead.last_name}
+                  size="md"
+                  bgClassName="bg-gradient-to-br from-amber-500 to-amber-700"
+                />
 
                 {/* Main Info */}
                 <div className="flex-1 min-w-0">

@@ -12,6 +12,7 @@ import { CARD, CARD_PADDED, INPUT, SPINNER, MUTED, statusBadgeClass } from "@/li
 import { toTitleCase } from "@/lib/formatters";
 import { openGmailCompose } from "@/lib/gmailCompose";
 import { countActiveSalesLeads } from "@/lib/activeLeadFilter";
+import InitialsAvatar from "@/components/ui/InitialsAvatar";
 
 const DATE_RANGE_OPTIONS = [
   { label: 'Next 7 Days', value: 'next7', days: 7, direction: 'future' },
@@ -433,9 +434,14 @@ export default function Dashboard() {
                 className="flex items-center justify-between px-4 py-3 border-b border-slate-50 hover:bg-amber-50 transition-all cursor-pointer last:border-0"
               >
                 <div className="flex items-center gap-3">
-                  <div className="w-8 h-8 rounded-full bg-slate-100 flex items-center justify-center text-xs font-bold text-slate-600 flex-shrink-0">
-                    {(lead.first_name?.[0] || "")}{(lead.last_name?.[0] || "")}
-                  </div>
+                  <InitialsAvatar
+                    firstName={lead.first_name}
+                    lastName={lead.last_name}
+                    size="sm"
+                    shape="rounded-full"
+                    bgClassName="bg-slate-100"
+                    textClassName="text-slate-600"
+                  />
                   <div>
                     <div className="text-sm font-semibold text-slate-800">{toTitleCase(lead.first_name)} {toTitleCase(lead.last_name)}</div>
                     <div className="text-xs text-slate-400">
