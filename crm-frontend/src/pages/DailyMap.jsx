@@ -2,12 +2,13 @@ import { useState, useEffect, useCallback } from "react";
 import { useAuth } from "@/lib/AuthContext";
 import { routing as routingApi } from "@/api/railway";
 import { Link } from "react-router-dom";
-import { MapPin, Clock, User, Phone, ExternalLink, Navigation, Filter, RefreshCw, AlertTriangle, List, Map as MapIcon, ChevronDown } from "lucide-react";
+import { MapPin, Clock, User, Phone, ExternalLink, Navigation, Filter, RefreshCw, AlertTriangle, List, Map as MapIcon, ChevronDown, X } from "lucide-react";
 import { formatPhone, toTitleCase } from "@/lib/formatters";
 import MapView from "@/components/dailymap/MapView";
 import AppointmentList from "@/components/dailymap/AppointmentList";
 import MapFilters from "@/components/dailymap/MapFilters";
 import { getOwnerColor } from "@/lib/ownerColors";
+import { getAppleMapsDirectionsUrl, getAppleMapsDirectionsUrlFromCoords } from "@/lib/myDayDirections";
 
 // PRODUCTIZATION: EC's own known email-alias list (a sales_rep user whose
 // login email differs from their stored full_name) — see
@@ -107,6 +108,7 @@ export default function DailyMap({ date: controlledDate, onDateChange, hideDateP
   const [userRole, setUserRole] = useState(null);
   const [ownerConfig, setOwnerConfig] = useState({});
   const [routeDropdownOpen, setRouteDropdownOpen] = useState(false);
+  const [routePanelOwner, setRoutePanelOwner] = useState(null);
 
   const { user } = useAuth();
 
@@ -163,28 +165,56 @@ export default function DailyMap({ date: controlledDate, onDateChange, hideDateP
     await loadSchedule();
   };
 
-  const openGoogleMapsRoute = () => {
-    // Single owner selected — open route for that owner
+  const openRouteForSelectedOwner = () => {
+    // Single owner selected — open the route panel for that owner
     if (ownerFilter !== 'all') {
       openOwnerRoute(ownerFilter);
     }
   };
 
+  // "Open Route" — December 2026: Apple Maps' public web link has no
+  // documented multi-stop/waypoint-chaining parameter the way Google's
+  // `/maps/dir/A/B/C/...` does (confirmed platform limitation, not a
+  // workaround-able bug), and the CRM must never open Google Maps for any
+  // navigation/directions action. Per explicit product decision, this no
+  // longer opens one combined multi-stop link at all — it opens a
+  // same-page panel listing the owner's stops IN ORDER, each with its own
+  // single-destination Apple Maps Directions button (the exact same
+  // lib/myDayDirections.js helper every other Directions/Navigate action
+  // in the CRM already uses). The rep taps through stop by stop instead
+  // of one combined route — no functionality is silently dropped, every
+  // stop (including the configured starting address, if any) is still
+  // listed and still navigable.
   const openOwnerRoute = (ownerName) => {
     setRouteDropdownOpen(false);
     const ownerAppts = appointments.filter(a => a.coords && (a.assigned_rep || 'Unassigned') === ownerName);
     if (!ownerAppts.length) return;
     ownerAppts.sort((a, b) => (a.follow_up_time || '23:59').localeCompare(b.follow_up_time || '23:59'));
-    const startConfig = ownerConfig[ownerName];
-    const waypoints = [];
+    setRoutePanelOwner(ownerName);
+  };
+
+  const routePanelStops = (() => {
+    if (!routePanelOwner) return [];
+    const startConfig = ownerConfig[routePanelOwner];
+    const ownerAppts = appointments
+      .filter(a => a.coords && (a.assigned_rep || 'Unassigned') === routePanelOwner)
+      .sort((a, b) => (a.follow_up_time || '23:59').localeCompare(b.follow_up_time || '23:59'));
+    const stops = [];
     if (startConfig?.address) {
-      waypoints.push(encodeURIComponent(startConfig.address));
+      stops.push({ label: 'Starting location', address: startConfig.address, directionsUrl: getAppleMapsDirectionsUrl(startConfig.address) });
     }
     for (const a of ownerAppts) {
-      waypoints.push(encodeURIComponent(a.fullAddress));
+      stops.push({
+        label: a.first_name || a.last_name ? `${a.first_name || ''} ${a.last_name || ''}`.trim() : 'Appointment',
+        time: a.follow_up_time,
+        address: a.fullAddress,
+        directionsUrl: a.coords
+          ? (getAppleMapsDirectionsUrlFromCoords(a.coords.lat, a.coords.lng) || getAppleMapsDirectionsUrl(a.fullAddress))
+          : getAppleMapsDirectionsUrl(a.fullAddress),
+      });
     }
-    window.open(`https://www.google.com/maps/dir/${waypoints.join('/')}`, '_blank');
-  };
+    return stops;
+  })();
 
   return (
     <div className="flex flex-col h-full">
@@ -211,7 +241,7 @@ export default function DailyMap({ date: controlledDate, onDateChange, hideDateP
           {appointments.filter(a => a.coords).length > 0 && (
             ownerFilter !== "all" ? (
               <button
-                onClick={openGoogleMapsRoute}
+                onClick={openRouteForSelectedOwner}
                 className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700"
               >
                 <Navigation className="w-3.5 h-3.5" /> Open Route
@@ -346,6 +376,52 @@ export default function DailyMap({ date: controlledDate, onDateChange, hideDateP
           </>
         )}
       </div>
+
+      {/* "Open Route" panel — sequential per-stop Apple Maps, never one
+          combined Google Maps multi-stop link. See openOwnerRoute's own
+          comment above for why. */}
+      {routePanelOwner && (
+        <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4" onClick={() => setRoutePanelOwner(null)}>
+          <div
+            className="bg-white rounded-xl shadow-xl max-w-md w-full max-h-[80vh] flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200 flex-shrink-0">
+              <div>
+                <p className="text-sm font-bold text-slate-900">Today's Route — {routePanelOwner}</p>
+                <p className="text-xs text-slate-500 mt-0.5">Tap Directions for each stop, in order, to navigate with Apple Maps.</p>
+              </div>
+              <button onClick={() => setRoutePanelOwner(null)} aria-label="Close" className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 flex-shrink-0">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="overflow-y-auto flex-1 p-2">
+              {routePanelStops.map((stop, i) => (
+                <div key={i} className="flex items-center gap-3 px-2 py-2.5 border-b border-slate-100 last:border-0">
+                  <div className="w-6 h-6 rounded-full bg-slate-900 text-white text-xs font-bold flex items-center justify-center flex-shrink-0">
+                    {i + 1}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm font-semibold text-slate-800 truncate">{stop.label}{stop.time ? ` — ${stop.time}` : ''}</p>
+                    <p className="text-xs text-slate-500 truncate">{stop.address}</p>
+                  </div>
+                  {stop.directionsUrl ? (
+                    <a
+                      href={stop.directionsUrl}
+                      target="_blank" rel="noreferrer"
+                      className="flex items-center gap-1 text-xs font-semibold text-blue-600 border border-blue-200 py-1.5 px-2.5 rounded-lg hover:bg-blue-50 transition-colors flex-shrink-0"
+                    >
+                      <Navigation className="w-3 h-3" /> Directions
+                    </a>
+                  ) : (
+                    <span className="text-xs text-slate-300 flex-shrink-0">No address</span>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

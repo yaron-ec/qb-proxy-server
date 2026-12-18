@@ -259,3 +259,41 @@ describe('DailyMap — click-to-open-Lead-Detail regression (reported: clicking 
     expect(await screen.findByText('LEAD DETAIL LOADED')).toBeInTheDocument();
   });
 });
+
+describe('DailyMap — "Open Route" opens a sequential Apple Maps panel, never a combined Google Maps link', () => {
+  it('clicking Open Route (single owner selected) shows an ordered per-stop panel with Apple Maps Directions links, never opens a Google Maps tab', async () => {
+    getDailySchedule.mockResolvedValue({
+      appointments: [
+        apptFixture({ id: 'lead-a', first_name: 'Ann', last_name: 'Early', follow_up_time: '09:00', coords: { lat: 1, lng: 2 }, verifiedAddress: '1 First St, LA, CA' }),
+        apptFixture({ id: 'lead-b', first_name: 'Ben', last_name: 'Late', follow_up_time: '15:00', coords: { lat: 3, lng: 4 }, verifiedAddress: '2 Second St, LA, CA' }),
+      ],
+      owner_config: { 'Yaron Drilevich': { address: '0 Home Base, LA, CA' } },
+    });
+    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => {});
+    const { container } = render(
+      <MemoryRouter>
+        <DailyMap ownerFilter="Yaron Drilevich" />
+      </MemoryRouter>
+    );
+    await waitFor(() => expect(screen.queryByText(/Loading daily schedule/i)).not.toBeInTheDocument());
+
+    fireEvent.click(screen.getByText('Open Route'));
+
+    expect(await screen.findByText(/Today's Route/i)).toBeInTheDocument();
+    // Ordered: starting location, then 9am appt, then 3pm appt.
+    const rows = container.querySelectorAll('.fixed .overflow-y-auto > div');
+    expect(rows.length).toBe(3);
+    expect(rows[0].textContent).toContain('Starting location');
+    expect(rows[1].textContent).toContain('Ann Early');
+    expect(rows[2].textContent).toContain('Ben Late');
+
+    const directionsLinks = screen.getAllByText('Directions').map((el) => el.closest('a'));
+    expect(directionsLinks).toHaveLength(3);
+    for (const link of directionsLinks) {
+      expect(link.getAttribute('href')).toMatch(/^https:\/\/maps\.apple\.com\/\?daddr=/);
+      expect(link.getAttribute('href')).not.toContain('google.com');
+    }
+    // Clicking Open Route itself never calls window.open with a Google Maps URL.
+    expect(openSpy).not.toHaveBeenCalled();
+  });
+});

@@ -76,17 +76,17 @@ describe('AppointmentList — the undefined .map() crash on the expanded admin r
     expect(screen.getByText(/Address needs review/i)).toBeInTheDocument();
   });
 
-  it('Directions links to Google Maps using resolved coordinates when expanded', () => {
+  it('Directions links to Apple Maps using resolved coordinates when expanded', () => {
     render(
       <MemoryRouter>
         <AppointmentList appointments={[oneAppt]} selectedLead="lead-mia" onSelectLead={() => {}} userRole="admin" />
       </MemoryRouter>
     );
     const link = screen.getByText('Directions').closest('a');
-    expect(link.getAttribute('href')).toBe('https://www.google.com/maps/dir/?api=1&destination=34.05%2C-118.24');
+    expect(link.getAttribute('href')).toBe('https://maps.apple.com/?daddr=34.05%2C-118.24&dirflg=d');
   });
 
-  it('Directions is still shown — and links to Google Maps by address — when internal geocoding failed (never hidden)', () => {
+  it('Directions is still shown — and links to Apple Maps by address — when internal geocoding failed (never hidden)', () => {
     render(
       <MemoryRouter>
         <AppointmentList
@@ -100,7 +100,7 @@ describe('AppointmentList — the undefined .map() crash on the expanded admin r
     const link = screen.getByText('Directions').closest('a');
     expect(link).toBeTruthy();
     expect(link.getAttribute('href')).toBe(
-      `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent('123 Main St, Los Angeles, CA')}`
+      `https://maps.apple.com/?daddr=${encodeURIComponent('123 Main St, Los Angeles, CA')}&dirflg=d`
     );
   });
 

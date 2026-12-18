@@ -3,6 +3,7 @@ import { apiCall } from "@/api/railway/client";
 import { Link, useNavigate } from "react-router-dom";
 import { ArrowLeft, Search, Phone, Mail, MapPin, Plus, Trash2, ExternalLink } from "lucide-react";
 import { formatPhone, toTitleCase } from "@/lib/formatters";
+import InitialsAvatar from "@/components/ui/InitialsAvatar";
 
 export default function Contacts() {
   const navigate = useNavigate();
@@ -108,9 +109,12 @@ export default function Contacts() {
               <div key={contact.id} className="bg-white rounded-xl border border-slate-200 shadow-sm hover:shadow-md transition-all p-4">
                 <div className="flex items-start justify-between gap-4">
                   {/* Avatar */}
-                  <div className="w-10 h-10 rounded-lg bg-gradient-to-br from-slate-300 to-slate-500 flex items-center justify-center text-white font-bold text-sm flex-shrink-0">
-                    {contact.first_name?.[0]}{contact.last_name?.[0]}
-                  </div>
+                  <InitialsAvatar
+                    firstName={contact.first_name}
+                    lastName={contact.last_name}
+                    size="md"
+                    bgClassName="bg-gradient-to-br from-slate-300 to-slate-500"
+                  />
 
                   {/* Info */}
                   <div className="flex-1 min-w-0">

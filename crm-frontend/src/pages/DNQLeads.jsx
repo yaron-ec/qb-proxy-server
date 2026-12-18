@@ -3,6 +3,7 @@ import { apiCall } from "@/api/railway/client";
 import { Link } from "react-router-dom";
 import { Search, Phone, Mail, MapPin, User, Calendar, ArrowRight } from "lucide-react";
 import { formatPhone, toTitleCase } from "@/lib/formatters";
+import InitialsAvatar from "@/components/ui/InitialsAvatar";
 
 function fmtCreateDate(iso) {
   if (!iso) return null;
@@ -104,9 +105,6 @@ export default function DNQLeads() {
 }
 
 function DNQLeadCard({ lead }) {
-  const colors = ['bg-blue-500', 'bg-purple-500', 'bg-pink-500', 'bg-green-500', 'bg-orange-500', 'bg-cyan-500'];
-  const avatarColor = colors[lead.id.charCodeAt(0) % colors.length];
-
   return (
     <Link
       to={`/leads/${lead.id}`}
@@ -114,9 +112,7 @@ function DNQLeadCard({ lead }) {
     >
       <div className="flex items-start gap-4">
         {/* Avatar */}
-        <div className={`w-10 h-10 rounded-lg ${avatarColor} flex items-center justify-center text-white font-bold text-sm flex-shrink-0 mt-0.5`}>
-          {`${lead.first_name?.[0] || ''}${lead.last_name?.[0] || ''}`.toUpperCase()}
-        </div>
+        <InitialsAvatar firstName={lead.first_name} lastName={lead.last_name} id={lead.id} size="md" className="mt-0.5" />
 
         {/* Main Info */}
         <div className="flex-1 min-w-0">
