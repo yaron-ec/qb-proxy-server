@@ -91,6 +91,7 @@ export default function OverviewTab({ deal, lead, updateField, setDeal, setLead,
               <InitialsAvatar
                 firstName={lead.first_name}
                 lastName={lead.last_name}
+                email={lead.email}
                 size="md"
                 bgClassName="bg-gradient-to-br from-orange to-amber-600"
               />

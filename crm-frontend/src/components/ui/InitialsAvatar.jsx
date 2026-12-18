@@ -25,7 +25,16 @@
  * "?" rather than an empty box, and it falls back to parsing a combined
  * display name (couples joined by "&"/"and", a company-style single
  * field, a lone first-or-last name) when the structured first/last
- * fields don't produce two usable letters on their own.
+ * fields don't produce two usable letters on their own. A further
+ * fallback, added after a production report (Amelie Frank — investigated
+ * and found to have correctly populated first_name/last_name in the
+ * database the whole time, so this was NOT the actual cause of that
+ * report, but a genuine hardening gap found while investigating it):
+ * when BOTH firstName/lastName AND fallbackName come up empty, an
+ * `email` prop is used as a last structured source before giving up and
+ * showing "?" — e.g. "poetamelie@aol.com" -> "P" (one word, one initial)
+ * or "john.smith@example.com" -> "JS" (two word-like segments), from the
+ * local-part's own word-like segments, same splitting rules as fallbackName.
  *
  * Deliberately NOT changed by this component: each page's own existing
  * background color scheme (Overdue Leads' red alert theme, Lead/Deal
@@ -57,6 +66,26 @@ function firstUsableChar(str) {
 }
 
 /**
+ * Splits a combined display-name-shaped string into word-like segments —
+ * whitespace, "&"/"and" (for a couple's joint name), or (for the email
+ * fallback) '.', '_', '-', '@' between the local-part and domain.
+ */
+function splitIntoWords(str) {
+  const cleaned = String(str).replace(/["'()]/g, ' ').trim();
+  return cleaned.split(/\s+|&|\band\b|[._\-@]/i).filter(Boolean);
+}
+
+/** First letter of the first word + first letter of the last distinct word, from an already-split word list. '' if none usable. */
+function initialsFromWords(words) {
+  if (!words.length) return { a: '', b: '' };
+  if (words.length === 1) return { a: firstUsableChar(words[0]), b: '' };
+  const a = firstUsableChar(words[0]);
+  const lastWord = words[words.length - 1];
+  const b = firstUsableChar(lastWord);
+  return { a, b: b && b !== a ? b : '' };
+}
+
+/**
  * Robust initials computation. Never returns an empty string — the
  * absolute last resort is "?", never a blank avatar.
  *
@@ -69,30 +98,37 @@ function firstUsableChar(str) {
  * whitespace or "&"/"and") -> first letter of the first word + first
  * letter of the last word, so "Jaime & Lesly Zarco" still reads as "JZ"
  * rather than nothing.
+ *
+ * Second fallback (only when firstName/lastName/fallbackName ALL come up
+ * empty): `email`'s local-part, split the same way (plus '.', '_', '-' as
+ * additional word boundaries) — e.g. "john.smith@example.com" -> "JS",
+ * or "madonna@example.com" -> "M" when the local-part has no internal
+ * separator. This is a defense-in-depth layer for a record with no
+ * usable name field at all; it never overrides a real name that IS
+ * present.
  */
-export function getInitials({ firstName, lastName, fallbackName } = {}) {
+export function getInitials({ firstName, lastName, fallbackName, email } = {}) {
   let a = firstUsableChar(firstName);
   let b = firstUsableChar(lastName);
 
   if (!a && !b && fallbackName) {
-    const cleaned = String(fallbackName).replace(/["'()]/g, ' ').trim();
-    const words = cleaned.split(/\s+|&|\band\b/i).filter(Boolean);
-    if (words.length === 1) {
-      a = firstUsableChar(words[0]);
-    } else if (words.length > 1) {
-      a = firstUsableChar(words[0]);
-      b = firstUsableChar(words[words.length - 1]);
-    }
+    const r = initialsFromWords(splitIntoWords(fallbackName));
+    a = r.a; b = r.b;
   } else if (a && !b && fallbackName) {
     // Exactly one structured name field usable (e.g. first_name set,
     // last_name null) — a second initial from the combined name is
     // still better than a single, lonely letter when we have one.
-    const cleaned = String(fallbackName).replace(/["'()]/g, ' ').trim();
-    const words = cleaned.split(/\s+|&|\band\b/i).filter(Boolean);
+    const words = splitIntoWords(fallbackName);
     if (words.length > 1) {
       const last = firstUsableChar(words[words.length - 1]);
       if (last && last !== a) b = last;
     }
+  }
+
+  if (!a && !b && email) {
+    const localPart = String(email).split('@')[0];
+    const r = initialsFromWords(splitIntoWords(localPart));
+    a = r.a; b = r.b;
   }
 
   const initials = `${a}${b}`;
@@ -109,7 +145,8 @@ export function getAvatarColorForId(id) {
 /**
  * The shared avatar element. Pass `firstName`/`lastName` (+ optionally
  * `fallbackName` for a lead/contact whose name may only exist as one
- * combined field) and either:
+ * combined field, and/or `email` as a last-resort source when no name
+ * field at all is usable) and either:
  *   - `id` to get the existing per-record rotating color (Active Leads/
  *     DNQ Leads' prior behavior), or
  *   - `bgClassName`/`textClassName` to use a page's own fixed color
@@ -119,6 +156,7 @@ export default function InitialsAvatar({
   firstName,
   lastName,
   fallbackName,
+  email,
   id,
   size = 'md',
   shape = 'rounded-lg',
@@ -126,7 +164,7 @@ export default function InitialsAvatar({
   textClassName = 'text-white',
   className = '',
 }) {
-  const initials = getInitials({ firstName, lastName, fallbackName });
+  const initials = getInitials({ firstName, lastName, fallbackName, email });
   const bg = bgClassName || getAvatarColorForId(id);
   const sizeClasses = SIZE_PRESETS[size] || size;
 

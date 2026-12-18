@@ -674,6 +674,7 @@ function LeftSidebarContent({ lead, updateField, onLeadUpdate, contactOwners, pr
           <InitialsAvatar
             firstName={lead.first_name}
             lastName={lead.last_name}
+            email={lead.email}
             size="lg"
             shape="rounded-xl"
             bgClassName="bg-gradient-to-br from-orange to-amber-600"
