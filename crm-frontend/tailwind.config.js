@@ -1,3 +1,5 @@
+const defaultColors = require('tailwindcss/colors');
+
 /** @type {import('tailwindcss').Config} */
 module.exports = {
     darkMode: ["class"],
@@ -45,7 +47,31 @@ module.exports = {
   			input: 'hsl(var(--input))',
   			ring: 'hsl(var(--ring))',
   			midnight: '#0f1c2e',
-  			orange: '#D4A017',
+  			// ROOT-CAUSE FIX (Dec 2026, "missing avatar" investigation): this
+  			// used to be a flat string ('#D4A017', the brand gold) which, in a
+  			// Tailwind `extend`, REPLACES the entire default `orange` shade
+  			// scale rather than adding to it — silently breaking every
+  			// numbered orange-NNN utility (bg-orange-500, text-orange-700,
+  			// border-orange-200, from-orange-500, to-orange-600, ...) across
+  			// the whole app. Confirmed by inspecting the real production
+  			// build output: zero orange-NNN rules existed anywhere in the
+  			// generated CSS. This is what made InitialsAvatar's rotating
+  			// palette (which includes 'bg-orange-500') render as a fully
+  			// invisible box — no background, no visible text — for any
+  			// lead whose id happened to hash to that palette slot (e.g.
+  			// Amelie Frank's lead id starts with 'd', charCodeAt(0)=100,
+  			// 100 % 6 === 4 -> ROTATING_PALETTE[4] === 'bg-orange-500').
+  			// The same missing-CSS-rule bug silently affected every other
+  			// pre-existing orange-NNN usage across the CRM (status badges,
+  			// the Deals page's own solid bg-orange-500 avatar, several
+  			// gradient end-stops) — not just this one component.
+  			// Fix: restore the real default orange-50..950 scale, and keep
+  			// the bare `orange` (no shade suffix) token — used
+  			// intentionally elsewhere for brand-gold gradients like
+  			// "from-orange to-amber-600" — mapped to the brand color via
+  			// `DEFAULT`, so every existing bare-`orange` call site is
+  			// completely unaffected by this fix.
+  			orange: { ...defaultColors.orange, DEFAULT: '#D4A017' },
   			blueprint: '#1B2A4A',
   			concrete: '#1e3050',
   			chart: {
