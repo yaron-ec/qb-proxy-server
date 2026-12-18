@@ -99,6 +99,24 @@ router.post('/detect-duplicates', async (req, res) => {
   }
 });
 
+// ── GET /audit-lead-names ────────────────────────────────────────────────────
+// Read-only diagnostic for the "missing customer initials avatar" report
+// (Amelie Frank, December 2026) — never writes anything. See
+// scripts/auditLeadNameFields.js's own header for the exact queries this
+// runs (blank first_name/last_name, and a full name captured in one
+// field rather than split). Lets an operator confirm a specific lead's
+// real stored first_name/last_name without any database credential.
+router.get('/audit-lead-names', requireWorkerSecret, async (req, res) => {
+  try {
+    const { runAudit } = require('../scripts/auditLeadNameFields');
+    const report = await runAudit({ q: req.query.q, limit: req.query.limit ? parseInt(req.query.limit, 10) : undefined });
+    res.json({ ok: true, job: 'audit-lead-names', ...report });
+  } catch (e) {
+    console.error('[cron] audit-lead-names error:', e.message);
+    res.status(500).json({ error: e.message });
+  }
+});
+
 // ── POST /clear-intake-markers ───────────────────────────────────────────────
 // Replaces Base44 automation: clearNewIntakeLeadMarker
 // Clears is_new_intake_lead flag for leads that have been reviewed (reviewed_at IS NOT NULL)
