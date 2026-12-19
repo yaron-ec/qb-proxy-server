@@ -361,20 +361,28 @@ test('10. a mapped field whose live value disagrees with the resolved CRM value 
   }
 });
 
+// NOTE: these two template ids are deliberately scoped to THIS test file
+// (prefixed fieldmap-only) — test/integration/signnowRoleMapping.int.test.js
+// has its own, already-established fixture literally named 'tmpl-noc' for
+// an unrelated scenario, and both files run against the same shared
+// Postgres database; signnow_template_field_mappings has no per-test-run
+// isolation, so reusing that literal here would leak a required mapping
+// into that file's own test 7 (reproduced and confirmed during this
+// change — fixed by this rename, not by touching the other file at all).
 test('11. Notice of Completion: field_overrides.completion_date is required and flows into prefill — absent, /prepare blocks 422; present, it resolves verbatim', { skip }, async () => {
-  await api('PUT', '/api/v1/signnow/field-mappings/tmpl-noc', {
+  await api('PUT', '/api/v1/signnow/field-mappings/tmpl-fieldmap-noc', {
     mappings: [{ signnow_field_name: 'customer_full_name', crm_source: 'completion_date', required: true }],
   }, adminToken);
 
   const missing = await api('POST', `/api/v1/signnow/by-external/${leadId}/prepare`, {
-    template_id: 'tmpl-noc', template_name: 'Notice of Completion', deal_id: dealId,
+    template_id: 'tmpl-fieldmap-noc', template_name: 'Notice of Completion', deal_id: dealId,
   }, adminToken);
   assert.strictEqual(missing.status, 422, JSON.stringify(missing.body));
   assert.strictEqual(missing.body.error, 'missing_required_fields');
 
   const before = prefillCalls.length;
   const ok = await api('POST', `/api/v1/signnow/by-external/${leadId}/prepare`, {
-    template_id: 'tmpl-noc', template_name: 'Notice of Completion', document_name: 'NOC Doc', deal_id: dealId,
+    template_id: 'tmpl-fieldmap-noc', template_name: 'Notice of Completion', document_name: 'NOC Doc', deal_id: dealId,
     field_overrides: { completion_date: '2026-12-25' },
   }, adminToken);
   assert.strictEqual(ok.status, 201, JSON.stringify(ok.body));
@@ -385,13 +393,13 @@ test('11. Notice of Completion: field_overrides.completion_date is required and 
 });
 
 test('12. Notice of Completion: company identity (company_name) resolves from lib/companyConfig.js, never a hardcoded literal', { skip }, async () => {
-  await api('PUT', '/api/v1/signnow/field-mappings/tmpl-noc-company', {
+  await api('PUT', '/api/v1/signnow/field-mappings/tmpl-fieldmap-noc-company', {
     mappings: [{ signnow_field_name: 'job_address', crm_source: 'company_name', required: false }],
   }, adminToken);
 
   const before = prefillCalls.length;
   const r = await api('POST', `/api/v1/signnow/by-external/${leadId}/prepare`, {
-    template_id: 'tmpl-noc-company', template_name: 'Notice of Completion', document_name: 'NOC Company Doc', deal_id: dealId,
+    template_id: 'tmpl-fieldmap-noc-company', template_name: 'Notice of Completion', document_name: 'NOC Company Doc', deal_id: dealId,
   }, adminToken);
   assert.strictEqual(r.status, 201, JSON.stringify(r.body));
   assert.strictEqual(prefillCalls.length, before + 1);
