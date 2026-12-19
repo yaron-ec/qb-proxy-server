@@ -1639,10 +1639,14 @@ router.post('/', requireAuth, async (req, res) => {
     }
 
     // ── Post-commit: activity note + notification (best-effort) ─────────
+    // A genuine, rep-typed free-text message entered at lead creation —
+    // flagged is_manual_entry=true (see lib/leadsExport.js's header) so
+    // it is eligible as a Closing Reason if it ends up being the most
+    // recent manual note on file when the lead is later closed.
     if (body.message) {
       try {
         await query(
-          `INSERT INTO activities (lead_id, type, content, author, source) VALUES ($1, 'note', $2, $3, 'manual')`,
+          `INSERT INTO activities (lead_id, type, content, author, source, is_manual_entry) VALUES ($1, 'note', $2, $3, 'manual', true)`,
           [fullRow.id, String(body.message).slice(0, 4000), req.user?.email || 'CRM']
         );
       } catch (e) { console.warn('[leads] activity insert failed:', e.message); }
@@ -2265,16 +2269,21 @@ router.post('/:id/activities', requireAuth, async (req, res) => {
       return res.status(403).json({ error: 'forbidden' });
     }
 
-    const { type, content, author, source = 'manual', metadata } = req.body || {};
+    const { type, content, author, source = 'manual', metadata, manual_entry } = req.body || {};
     if (!type || !content) return res.status(400).json({ error: 'type and content required' });
 
     const validTypes = ['note', 'call', 'email', 'meeting', 'task'];
     if (!validTypes.includes(type)) return res.status(400).json({ error: 'invalid activity type' });
 
+    // See lib/leadsExport.js's header: this generic route is not known to
+    // be called by the real CRM UI today (the Lead Detail composer uses
+    // routes/activities.js's POST / instead), but passes manual_entry
+    // through identically for consistency should a future caller use it —
+    // defaults to false, same as that route.
     const ins = await query(
-      `INSERT INTO activities (lead_id, type, content, author, source, metadata)
-       VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
-      [leadRow.id, type, content, author || req.user.email || null, source, JSON.stringify(metadata || null)]
+      `INSERT INTO activities (lead_id, type, content, author, source, metadata, is_manual_entry)
+       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
+      [leadRow.id, type, content, author || req.user.email || null, source, JSON.stringify(metadata || null), manual_entry === true]
     );
 
     // ── Notify admins of the new activity (best-effort) ─────────────────
