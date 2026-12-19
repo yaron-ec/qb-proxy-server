@@ -18,8 +18,8 @@ const {
   CRM_ROLES,
 } = require('../lib/signnowRoleMapping');
 
-test('CRM_ROLES is exactly customer and company_rep', () => {
-  assert.deepStrictEqual(CRM_ROLES, ['customer', 'company_rep']);
+test('CRM_ROLES is exactly customer, company_rep, and company_no_signature', () => {
+  assert.deepStrictEqual(CRM_ROLES, ['customer', 'company_rep', 'company_no_signature']);
 });
 
 // ── suggestRoleMappings — pre-fill ONLY, never auto-applied ────────────────
@@ -58,6 +58,33 @@ test('suggestRoleMappings: with no configured company signer name, a multi-role 
 test('suggestRoleMappings: empty roles list returns empty suggestions, never throws', () => {
   assert.deepStrictEqual(suggestRoleMappings([], 'Someone'), []);
   assert.deepStrictEqual(suggestRoleMappings(null, 'Someone'), []);
+});
+
+test('suggestRoleMappings: a template with clean, generic "Company"/"Customer" roles (the updated Notice of Completion template) suggests company_no_signature and customer respectively', () => {
+  const roles = [
+    { name: 'Company', signing_order: '1' },
+    { name: 'Customer', signing_order: '2' },
+  ];
+  const out = suggestRoleMappings(roles, null);
+  const byName = Object.fromEntries(out.map((o) => [o.signnow_role_name, o.suggested_crm_role]));
+  assert.strictEqual(byName.Company, 'company_no_signature');
+  assert.strictEqual(byName.Customer, 'customer');
+});
+
+test('suggestRoleMappings: role-name matching is case-insensitive for the Company/Customer heuristic', () => {
+  const out = suggestRoleMappings([{ name: 'company' }, { name: 'CUSTOMER' }], null);
+  const byName = Object.fromEntries(out.map((o) => [o.signnow_role_name, o.suggested_crm_role]));
+  assert.strictEqual(byName.company, 'company_no_signature');
+  assert.strictEqual(byName.CUSTOMER, 'customer');
+});
+
+test('suggestRoleMappings: a role matching the configured company signer NAME still wins over the generic "Company" heuristic when they genuinely coincide', () => {
+  // If an installation's company signer is literally named "Company" (an
+  // edge case, but the signer-name match is the more specific, explicitly
+  // configured signal), it should win — confirmed by checking the signer-
+  // name branch runs first in the implementation.
+  const out = suggestRoleMappings([{ name: 'Company' }], 'company');
+  assert.strictEqual(out[0].suggested_crm_role, 'company_rep');
 });
 
 // ── isFullyConfigured ────────────────────────────────────────────────────
@@ -142,4 +169,25 @@ test('resolveRecipientsForRoles: an unmapped role (no saved mapping at all) is r
 test('resolveRecipientsForRoles: never throws on empty/null inputs', () => {
   assert.doesNotThrow(() => resolveRecipientsForRoles([], [], { lead: {}, companySigner: {} }));
   assert.doesNotThrow(() => resolveRecipientsForRoles(null, null, { lead: null, companySigner: null }));
+});
+
+test('resolveRecipientsForRoles: company_no_signature is NEVER invited — no signer, no error, regardless of whether a company signer is configured', () => {
+  const liveRoles = [
+    { name: 'Company', signing_order: '1' },
+    { name: 'Customer', signing_order: '2' },
+  ];
+  const savedMappings = [
+    { signnow_role_name: 'Company', crm_role: 'company_no_signature' },
+    { signnow_role_name: 'Customer', crm_role: 'customer' },
+  ];
+  // No companySigner configured at all — must not matter for company_no_signature.
+  const { signers, errors } = resolveRecipientsForRoles(liveRoles, savedMappings, {
+    lead: { first_name: 'Deena', last_name: 'Novak', email: 'deena@example.com' },
+    companySigner: { name: null, email: null },
+  });
+  assert.deepStrictEqual(errors, [], 'company_no_signature must never produce an error, even with no company signer configured');
+  assert.strictEqual(signers.length, 1, 'only the customer is invited');
+  assert.strictEqual(signers[0].role, 'Customer');
+  assert.strictEqual(signers[0].email, 'deena@example.com');
+  assert.ok(!signers.some((s) => s.role === 'Company'), 'the Company role must never receive an invite');
 });

@@ -109,9 +109,15 @@ if (DB_URL) {
       listTemplates: async () => [{ id: 'tmpl-noc', name: 'EC Construction Group - Notice Of Completion', roles: NOC_LIVE_ROLES }],
       createDocumentFromTemplate: async (templateId, name) => {
         createFromTemplateCalls.push({ templateId, name });
-        return { id: `doc-${Date.now()}-${createFromTemplateCalls.length}`, document_name: name };
+        // See test/integration/signnowFieldMapping.int.test.js's matching
+        // comment — Date.now()+per-file-counter alone can collide with
+        // another integration test file's identically-shaped stub when
+        // both run in the same `node --test` invocation against the same
+        // shared database (document_id has a real UNIQUE constraint).
+        // crypto.randomUUID() makes that collision practically impossible.
+        return { id: `doc-rolemap-${require('crypto').randomUUID()}`, document_name: name };
       },
-      uploadDocument: async (buf, name) => ({ id: `uploaded-doc-${Date.now()}`, name }),
+      uploadDocument: async (buf, name) => ({ id: `uploaded-doc-rolemap-${require('crypto').randomUUID()}`, name }),
       sendInvite: async (docId, signers, fromEmail) => {
         sendInviteCalls.push({ docId, signers, fromEmail });
         return { id: docId, result: 'ok' };
