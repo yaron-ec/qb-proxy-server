@@ -23,6 +23,7 @@ const { query } = require('../db/client');
 const { resolveLeadByIdentifier } = require('../lib/leadResolver');
 const signnowClient = require('../lib/signnowClient');
 const fieldMapping = require('../lib/signnowFieldMapping');
+const roleMapping = require('../lib/signnowRoleMapping');
 const { requireModuleEnabled } = require('../lib/moduleGate');
 
 const router = express.Router();
@@ -219,6 +220,101 @@ router.put('/field-mappings/:templateId', requireAdminManager, async (req, res) 
   }
 });
 
+// ── GET /role-mappings/:templateId — current ROLE mapping config for a
+//    template, PLUS this template's real live roles (so the admin UI can
+//    show actual role names to map against, never guessed field IDs) and a
+//    pre-fill SUGGESTION for any role that doesn't have a saved mapping yet
+//    — never auto-applied, purely a starting point for the admin's own
+//    one-time review (see lib/signnowRoleMapping.js's header for why this
+//    must never be fully automatic). Live roles are read from the
+//    TEMPLATE itself (listTemplates(), already fetched for the template
+//    picker) when available, falling back to the most recently prepared
+//    document's own live roles — role NAMES are stable between a template
+//    and its copies even though their IDs differ.
+router.get('/role-mappings/:templateId', requireAdminManager, async (req, res) => {
+  try {
+    const { templateId } = req.params;
+    const mappings = await roleMapping.getRoleMappingsForTemplate(templateId);
+
+    let liveRoles = [];
+    let liveRolesError = null;
+    try {
+      const templates = await signnowClient.listTemplates();
+      const match = templates.find((t) => t.id === templateId);
+      if (match) {
+        liveRoles = match.roles;
+      } else {
+        const recent = await query(
+          `SELECT document_id FROM signnow_documents WHERE template_id = $1 ORDER BY created_at DESC LIMIT 1`,
+          [templateId]
+        );
+        if (recent.rows[0]?.document_id) {
+          const live = await signnowClient.getDocumentFields(recent.rows[0].document_id);
+          liveRoles = live.roles;
+        }
+      }
+    } catch (e) {
+      liveRolesError = e.code === 'SIGNNOW_NOT_CONFIGURED' ? 'signnow_not_configured' : e.message;
+    }
+
+    const signerCfg = await roleMapping.getCompanySignerConfig();
+    const suggestions = roleMapping.suggestRoleMappings(liveRoles, signerCfg.name);
+    const fullyConfigured = roleMapping.isFullyConfigured(liveRoles, mappings);
+
+    res.json({
+      template_id: templateId,
+      mappings,
+      live_roles: liveRoles,
+      live_roles_error: liveRolesError,
+      suggestions,
+      fully_configured: fullyConfigured,
+      company_signer_configured: !!signerCfg.email,
+    });
+  } catch (e) {
+    console.error('[signnow] get role-mappings error:', e.message);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ── PUT /role-mappings/:templateId — replace a template's ROLE mapping config
+// Body: { mappings: [{ signnow_role_name, display_label, crm_role, signing_order }] }
+router.put('/role-mappings/:templateId', requireAdminManager, async (req, res) => {
+  try {
+    const { templateId } = req.params;
+    const { mappings } = req.body || {};
+    const saved = await roleMapping.setRoleMappingsForTemplate(templateId, mappings);
+    res.json({ template_id: templateId, mappings: saved });
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+// ── GET/PUT /company-signer — the real, stable person who signs as this
+//    installation's authorized company representative on a SignNow
+//    document (never "whoever is logged in"). See
+//    lib/signnowRoleMapping.js#getCompanySignerConfig/setCompanySignerConfig.
+router.get('/company-signer', requireAdminManager, async (req, res) => {
+  try {
+    const cfg = await roleMapping.getCompanySignerConfig();
+    res.json(cfg);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+router.put('/company-signer', requireAdminManager, async (req, res) => {
+  try {
+    const { name, email } = req.body || {};
+    if (email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+      return res.status(400).json({ error: 'invalid_email' });
+    }
+    const cfg = await roleMapping.setCompanySignerConfig({ name, email }, req.user.email);
+    res.json(cfg);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
 // ── GET /by-external/:externalRef — list documents for a lead ──────────────
 router.get('/by-external/:externalRef', async (req, res) => {
   try {
@@ -266,6 +362,17 @@ router.post('/by-external/:externalRef/upload', requireAdminManager, async (req,
     const { file_url, document_name, signers, send_invite } = req.body || {};
     if (!file_url) return res.status(400).json({ error: 'file_url required (upload the PDF first via /api/v1/lead-attachments)' });
 
+    // Recipient pre-flight validation — same fix as /prepare's: never
+    // silently create/store a document with zero recipients when the
+    // caller didn't explicitly supply its own signer list.
+    const hasExplicitSigners = Array.isArray(signers) && signers.length > 0;
+    if (!hasExplicitSigners && !lead.email) {
+      return res.status(422).json({
+        error: 'missing_customer_email',
+        message: 'Cannot prepare this document: the customer has no email on file. Add an email to this lead before preparing it for signature.',
+      });
+    }
+
     // Fetch the PDF from the file URL
     const pdfRes = await fetch(file_url);
     if (!pdfRes.ok) return res.status(400).json({ error: 'Failed to fetch PDF from file_url' });
@@ -276,8 +383,13 @@ router.post('/by-external/:externalRef/upload', requireAdminManager, async (req,
 
     // Send field invite ONLY when explicitly requested (POST /document/{docId}/invite)
     // — never implied by upload itself. Defaults to false: never auto-send.
+    // Uses the exact same `hasExplicitSigners` check above — `signers ||
+    // fallback` would never fall through for an accidentally-empty-but-
+    // truthy array (`[] || X` is always `[]` in JS), which is the exact
+    // class of bug that left a real production document with zero
+    // recipients (see lib/signnowRoleMapping.js's header).
     let inviteSent = false;
-    const signerList = signers || (lead.email ? [{ email: lead.email, name: `${lead.first_name} ${lead.last_name}`, role: 'Signer 1' }] : []);
+    const signerList = hasExplicitSigners ? signers : (lead.email ? [{ email: lead.email, name: `${lead.first_name} ${lead.last_name}`, role: 'Signer 1' }] : []);
     if (send_invite === true && signerList.length > 0 && doc.id) {
       try {
         const userInfo = await signnowClient.getUserInfo().catch(() => null);
@@ -360,6 +472,22 @@ router.post('/by-external/:externalRef/prepare', requireAdminManager, async (req
       });
     }
 
+    // RECIPIENT pre-flight validation (closes the "document created with
+    // zero recipients" gap found via a live production audit — Bruce
+    // Nelson's Notice of Completion has a document with NO invite ever
+    // sent and an empty signers column, because the frontend never passed
+    // `signers` and nothing validated that `lead.email` was present
+    // before this route happily inserted an empty array and returned
+    // 201). Only checked when the caller isn't supplying an explicit
+    // signers override (which always remains fully the caller's own
+    // responsibility, exactly as before).
+    if (!(Array.isArray(signers) && signers.length > 0) && !lead.email) {
+      return res.status(422).json({
+        error: 'missing_customer_email',
+        message: 'Cannot prepare this document: the customer has no email on file. Add an email to this lead before preparing it for signature.',
+      });
+    }
+
     // Idempotency: check for existing non-terminal document from this template
     const existing = await query(
       `SELECT * FROM signnow_documents
@@ -388,22 +516,36 @@ router.post('/by-external/:externalRef/prepare', requireAdminManager, async (req
     let prefilledCount = 0;
     let prefillWarning = null;
     let identityRisks = [];
+    let signerList = [];
+    let roleMappingStatus = 'not_applicable'; // 'fully_configured' | 'unconfigured' | 'not_applicable' (explicit signers override)
+    let unmappedRoles = [];
+    let roleResolutionErrors = [];
     try {
       const docResult = await signnowClient.createDocumentFromTemplate(template_id, finalDocName);
       docId = docResult.id;
 
+      // Read the COPY's own fields/roles ONCE here — SignNow assigns a copy
+      // its own field/role IDs, distinct from the template's, so this must
+      // never reuse the template's own listTemplates() roles for anything
+      // beyond the admin-configuration UI's display purposes. Used below
+      // for BOTH text-field prefill (existing behavior) AND role-aware
+      // recipient resolution (the actual fix for this investigation).
+      let live = { fields: [], roles: [] };
+      try {
+        live = await signnowClient.getDocumentFields(docId);
+      } catch (liveErr) {
+        console.warn('[signnow] prepare: could not read live fields/roles (non-fatal):', liveErr.message);
+      }
+
       // CRM STABILITY PHASE (Section A4/A5): populate the copy's TEXT fields
       // from CRM data via the configured mapping, BEFORE any invite is sent
       // (this runs regardless of send_invite — populating fields is never
-      // the same action as sending, and never implies it). Must read the
-      // COPY's own fields/roles here, never the template's — SignNow assigns
-      // a copy its own field/role IDs, distinct from the template's. This is
-      // entirely best-effort: a prefill failure never blocks document
-      // creation or /prepare's success — the user can still fill the
-      // document manually exactly as before this feature existed.
-      if (resolved.length > 0) {
+      // the same action as sending, and never implies it). This is entirely
+      // best-effort: a prefill failure never blocks document creation or
+      // /prepare's success — the user can still fill the document manually
+      // exactly as before this feature existed.
+      if (resolved.length > 0 && live.fields.length > 0) {
         try {
-          const live = await signnowClient.getDocumentFields(docId);
           const liveNames = new Set(live.fields.map((f) => f.name));
           const toPrefill = resolved
             .filter((r) => r.value && liveNames.has(r.signnow_field_name))
@@ -416,6 +558,53 @@ router.post('/by-external/:externalRef/prepare', requireAdminManager, async (req
           console.warn('[signnow] prepare: prefill-texts failed (non-fatal):', prefillErr.message);
           prefillWarning = prefillErr.message;
         }
+      }
+
+      // ROLE-AWARE RECIPIENT RESOLUTION — the actual fix for "recipient
+      // information and signing-field assignments are not being reliably
+      // populated" (see lib/signnowRoleMapping.js's own header for the full
+      // root-cause writeup). An explicit `signers` override from the
+      // caller always wins, exactly as before. Otherwise: only when EVERY
+      // one of this document's real roles has an admin-saved mapping do we
+      // auto-build a (possibly multi-recipient) signer list; a template
+      // that isn't fully configured yet falls back to the historical
+      // single-customer-role behavior, and the response tells the admin
+      // exactly which role(s) still need a one-time review in Settings.
+      if (Array.isArray(signers) && signers.length > 0) {
+        signerList = signers;
+        roleMappingStatus = 'not_applicable';
+      } else if (live.roles.length > 0) {
+        const roleMappings = await roleMapping.getRoleMappingsForTemplate(template_id);
+        if (roleMapping.isFullyConfigured(live.roles, roleMappings)) {
+          roleMappingStatus = 'fully_configured';
+          let companySigner = { name: null, email: null };
+          const needsCompanyRep = roleMappings.some((m) => m.crm_role === 'company_rep');
+          if (needsCompanyRep) {
+            const signerCfg = await roleMapping.getCompanySignerConfig();
+            companySigner = { name: signerCfg.name, email: signerCfg.email };
+            if (!companySigner.email) {
+              // Fall back to the connected SignNow account's own identity —
+              // never fabricated, and only fetched when actually needed.
+              const userInfo = await signnowClient.getUserInfo().catch(() => null);
+              if (userInfo?.email) companySigner = { name: userInfo.full_name || userInfo.first_name || null, email: userInfo.email };
+            }
+          }
+          const resolution = roleMapping.resolveRecipientsForRoles(live.roles, roleMappings, { lead, companySigner });
+          signerList = resolution.signers;
+          roleResolutionErrors = resolution.errors;
+        } else {
+          roleMappingStatus = 'unconfigured';
+          const mappedNames = new Set(roleMappings.map((m) => m.signnow_role_name));
+          unmappedRoles = live.roles.filter((r) => !mappedNames.has(r.name)).map((r) => r.name);
+          // Historical fallback: a single, customer-only invite — never
+          // worse than this route's pre-existing behavior for a template
+          // nobody has configured yet.
+          signerList = lead.email ? [{ email: lead.email, name: customerName, role: live.roles[0]?.name || 'Signer 1', order: 1 }] : [];
+        }
+      } else {
+        // No live roles could be read at all (e.g. the live-fields fetch
+        // itself failed above) — same historical single-signer fallback.
+        signerList = lead.email ? [{ email: lead.email, name: customerName, role: 'Signer 1', order: 1 }] : [];
       }
 
       // IDENTITY-SAFETY CHECK (November 2026 production incident — see
@@ -442,7 +631,6 @@ router.post('/by-external/:externalRef/prepare', requireAdminManager, async (req
       // false regardless: preparing a contract must never auto-send it
       // (see POST /documents/:docId/send, the explicit, separate action).
       const shouldSend = send_invite === true && identityRisks.length === 0;
-      const signerList = signers || (lead.email ? [{ email: lead.email, name: customerName, role: 'Signer 1' }] : []);
       if (shouldSend && signerList.length > 0 && docId) {
         const userInfo = await signnowClient.getUserInfo().catch(() => null);
         const fromEmail = userInfo?.email || '';
@@ -466,13 +654,20 @@ router.post('/by-external/:externalRef/prepare', requireAdminManager, async (req
     // without the admin having to open SignNow itself to notice.
     const initialStatus = identityRisks.length > 0 ? 'needs_review' : (inviteSent ? 'sent' : 'pending');
 
-    // Store in Postgres
+    // Store in Postgres. Uses the SAME signerList that /prepare just
+    // resolved (role-aware, multi-recipient when fully configured) and
+    // actually used for the invite above — fixing the historical bug
+    // where this column could independently end up `[]` (via
+    // `signers || fallback`, which never falls through for an
+    // accidentally-empty-but-truthy array) even when a real recipient was
+    // computed. See lib/signnowRoleMapping.js's header for the full
+    // root-cause writeup.
     const ins = await query(
       `INSERT INTO signnow_documents (lead_id, document_id, template_id, document_name, status, signers, created_by, unverified_fields)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
       [lead.id, docId, template_id, finalDocName,
        initialStatus,
-       JSON.stringify(signers || (lead.email ? [{ email: lead.email, name: customerName }] : [])),
+       JSON.stringify(signerList),
        req.user.email,
        identityRisks.length > 0 ? JSON.stringify(identityRisks) : null]
     );
@@ -507,6 +702,17 @@ router.post('/by-external/:externalRef/prepare', requireAdminManager, async (req
       prefill_warning: prefillWarning,
       identity_risks: identityRisks,
       send_blocked_by_identity_risk: send_invite === true && identityRisks.length > 0,
+      // Role-mapping diagnostics (the actual fix for "recipient information
+      // and signing-field assignments are not being reliably populated"):
+      // 'fully_configured' means every real role on this document had a
+      // saved mapping and signerList above was built automatically from
+      // CRM data; 'unconfigured' means at least one role still needs a
+      // one-time admin review (see unmapped_roles) and only a
+      // customer-only fallback invite was built; 'not_applicable' means
+      // the caller supplied its own explicit signers.
+      role_mapping_status: roleMappingStatus,
+      unmapped_roles: unmappedRoles,
+      role_resolution_errors: roleResolutionErrors,
     });
   } catch (e) {
     console.error('[signnow] prepare error:', e.message);
