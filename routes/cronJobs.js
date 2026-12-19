@@ -1118,4 +1118,28 @@ router.post('/email-suppression-backfill', async (req, res) => {
   }
 });
 
+// ── GET /audit-signnow-roles — READ-ONLY SignNow role/recipient diagnostic ──
+// Built to investigate the "recipient/signing-field assignment not
+// reliably populated" report (production example: Bruce Nelson's pending
+// Notice of Completion). Calls ONLY GET-shaped SignNow operations — never
+// creates, prefills, sends, voids, or deletes anything, and never calls
+// POST /document/{id}/invite. See scripts/auditSignnowRolesAndRecipients.js
+// for the full logic (this route is a thin, worker-secret-gated wrapper so
+// it can be run against production without exposing a database credential).
+router.get('/audit-signnow-roles', async (req, res) => {
+  try {
+    const { runAudit } = require('../scripts/auditSignnowRolesAndRecipients');
+    const report = await runAudit({
+      leadName: req.query.lead || null,
+      docNameSubstring: req.query.doc_name || null,
+      documentId: req.query.document_id || null,
+      templatesOnly: req.query.templates_only === 'true',
+    });
+    res.json(report);
+  } catch (e) {
+    console.error('[cron] audit-signnow-roles error:', e.message);
+    res.status(500).json({ error: e.message });
+  }
+});
+
 module.exports = router;
