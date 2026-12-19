@@ -24,6 +24,7 @@ const { resolveLeadByIdentifier } = require('../lib/leadResolver');
 const signnowClient = require('../lib/signnowClient');
 const fieldMapping = require('../lib/signnowFieldMapping');
 const roleMapping = require('../lib/signnowRoleMapping');
+const companyConfig = require('../lib/companyConfig');
 const { requireModuleEnabled } = require('../lib/moduleGate');
 
 const router = express.Router();
@@ -440,7 +441,7 @@ router.post('/by-external/:externalRef/upload', requireAdminManager, async (req,
 router.post('/by-external/:externalRef/prepare', requireAdminManager, async (req, res) => {
   try {
     const { externalRef } = req.params;
-    const { template_id, template_name, document_name, signers, send_invite, deal_id } = req.body || {};
+    const { template_id, template_name, document_name, signers, send_invite, deal_id, field_overrides } = req.body || {};
 
     const lead = await resolveLeadByIdentifier(externalRef);
     if (!lead) return res.status(404).json({ error: 'not_found' });
@@ -455,6 +456,10 @@ router.post('/by-external/:externalRef/prepare', requireAdminManager, async (req
       const dealRes = await query('SELECT * FROM deals WHERE id = $1 AND lead_id = $2', [deal_id, lead.id]);
       deal = dealRes.rows[0] || null;
     }
+    // Company identity (name/address/phone/license), the same installation-
+    // wide source of truth the branded estimate PDF already reads — never a
+    // hardcoded literal. Cheap, cached read (lib/companyConfig.js#CACHE_MS).
+    const company = await companyConfig.getCompanyConfig();
 
     // CRM STABILITY PHASE (Section A2/A4): pre-flight validation against this
     // template's configured field mappings, BEFORE any SignNow API call —
@@ -462,8 +467,15 @@ router.post('/by-external/:externalRef/prepare', requireAdminManager, async (req
     // malformed contract." A template with no mappings configured yet has
     // nothing to validate (this is purely additive; existing templates keep
     // working exactly as before until an admin configures mappings for them).
+    // `field_overrides` is the one small, explicit escape hatch for a value
+    // that is NOT already in the CRM at all (e.g. the Notice of Completion
+    // workflow's rep-entered "project completion date") — see
+    // lib/signnowFieldMapping.js's CRM_SOURCES.completion_date; every other
+    // key a caller might put in this object is simply never read by any
+    // allowlisted source, so this can never become an arbitrary-field
+    // injection point.
     const mappings = await fieldMapping.getMappingsForTemplate(template_id);
-    const { missing, resolved } = fieldMapping.resolveMappingValues(mappings, { lead, deal });
+    const { missing, resolved } = fieldMapping.resolveMappingValues(mappings, { lead, deal, company, overrides: field_overrides });
     if (missing.length > 0) {
       return res.status(422).json({
         error: 'missing_required_fields',

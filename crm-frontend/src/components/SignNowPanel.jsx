@@ -11,6 +11,7 @@
  */
 import { useState, useEffect, useCallback, useRef } from "react";
 import { signnow as railwaySignnow } from "@/api/railway";
+import * as railwaySettings from "@/api/railway/settings";
 import { uploadFileToStorage } from "@/lib/fileUpload";
 import { useToast } from "@/components/ui/use-toast";
 import {
@@ -36,6 +37,37 @@ export default function SignNowPanel({ lead, onLeadUpdate, deal }) {
   const [reverifyingDocId, setReverifyingDocId] = useState(null);
   const { toast } = useToast();
   const refreshTimer = useRef(null);
+
+  // Notice of Completion — a dedicated, permanent shortcut over the exact
+  // same template-copy/prepare/send/track infrastructure above. The admin-
+  // configured template id lives in the generic `signnow_template_config`
+  // setting (Settings → SignNow), the same key ec_hic_id/waiver_id already
+  // use — never a second config surface. nocConfig stays null (the button
+  // never renders its "Create" action) until that's actually configured.
+  const [nocConfig, setNocConfig] = useState(null);
+  const [nocConfigLoading, setNocConfigLoading] = useState(true);
+  const [showNocForm, setShowNocForm] = useState(false);
+  const [nocCompletionDate, setNocCompletionDate] = useState("");
+  const [creatingNoc, setCreatingNoc] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await railwaySettings.get('signnow_template_config');
+        if (!cancelled && res?.value?.noc_id) {
+          setNocConfig({ id: res.value.noc_id, name: res.value.noc_name || 'Notice of Completion' });
+        }
+      } catch {
+        // Not configured yet, or this role can't read settings (same
+        // admin/manager scope /prepare itself already requires) — leave
+        // nocConfig null, which renders the "not configured" hint below.
+      } finally {
+        if (!cancelled) setNocConfigLoading(false);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, []);
 
   const loadDocuments = useCallback(async () => {
     if (!lead?.id) {
@@ -171,6 +203,66 @@ export default function SignNowPanel({ lead, onLeadUpdate, deal }) {
       }
     } finally {
       setPreparing(false);
+    }
+  };
+
+  const handleCreateNoc = async () => {
+    if (!nocConfig?.id || !lead?.id) return;
+
+    setCreatingNoc(true);
+    try {
+      // field_overrides carries ONLY the one value genuinely not already in
+      // the CRM (the rep-entered completion date) — every other field on
+      // the NOC comes straight from existing lead/deal/company data via
+      // lib/signnowFieldMapping.js's CRM_SOURCES, exactly like every other
+      // template. NEVER auto-sends (send_invite: false) — the rep reviews
+      // the prepared draft and explicitly clicks "Send for Signature"
+      // below, same as every other document in this list.
+      const result = await railwaySignnow.prepareFromTemplate(lead.id, {
+        template_id: nocConfig.id,
+        template_name: nocConfig.name,
+        deal_id: deal?.id || undefined,
+        send_invite: false,
+        field_overrides: { completion_date: nocCompletionDate },
+      });
+
+      const prefillNote = result.prefilled_fields > 0 ? ` ${result.prefilled_fields} field(s) auto-filled from CRM data.` : '';
+      toast({
+        title: 'Notice of Completion prepared',
+        description: `"${result.document?.document_name || 'Notice of Completion'}" created.${prefillNote} Review it, then click Send for Signature when ready.`,
+        duration: 5000,
+      });
+      setShowNocForm(false);
+      await loadDocuments();
+    } catch (e) {
+      // The SAME /prepare idempotency guard every template already has
+      // (one non-terminal document per lead+template) covers the NOC
+      // template too — no second duplicate-prevention mechanism needed.
+      if (e.data?.error === 'duplicate') {
+        toast({
+          title: 'Notice of Completion already exists',
+          description: 'A pending Notice of Completion already exists for this lead — review it in the list below.',
+          variant: 'destructive',
+          duration: 5000,
+        });
+        setShowNocForm(false);
+      } else if (e.data?.error === 'missing_required_fields' || e.data?.error === 'missing_customer_email') {
+        toast({
+          title: 'Cannot prepare Notice of Completion',
+          description: e.data.message,
+          variant: 'destructive',
+          duration: 8000,
+        });
+      } else {
+        toast({
+          title: 'Failed to create Notice of Completion',
+          description: e.data?.message || e.message || 'SignNow template error',
+          variant: 'destructive',
+          duration: 5000,
+        });
+      }
+    } finally {
+      setCreatingNoc(false);
     }
   };
 
@@ -348,6 +440,67 @@ export default function SignNowPanel({ lead, onLeadUpdate, deal }) {
 
   return (
     <div className="space-y-3">
+      {/* Notice of Completion — permanent, dedicated shortcut (admin/manager
+          configures the real template once in Settings → SignNow; every
+          other field auto-populates from CRM data, same as any template). */}
+      {!nocConfigLoading && (
+        <div className="bg-slate-900 border border-amber-500/40 rounded-lg p-3 space-y-2.5">
+          <div className="flex items-center gap-1.5">
+            <FileSignature className="w-3.5 h-3.5 text-amber-400" />
+            <p className="text-xs font-bold text-amber-400">Notice of Completion</p>
+          </div>
+
+          {!nocConfig ? (
+            <p className="text-[11px] text-slate-300">
+              Notice of Completion template not configured yet. An admin can set it in Settings → SignNow.
+            </p>
+          ) : !showNocForm ? (
+            <button
+              onClick={() => {
+                setNocCompletionDate(new Date().toISOString().slice(0, 10));
+                setShowNocForm(true);
+              }}
+              disabled={!lead?.email}
+              className="w-full flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-bold text-slate-900 bg-amber-400 hover:bg-amber-300 disabled:opacity-50 rounded-lg transition-colors"
+            >
+              <FileSignature className="w-3.5 h-3.5" /> Create Notice of Completion
+            </button>
+          ) : (
+            <>
+              <label className="block text-[11px] font-semibold text-slate-300">Project Completion Date</label>
+              <input
+                type="date"
+                value={nocCompletionDate}
+                onChange={e => setNocCompletionDate(e.target.value)}
+                className="w-full border border-slate-600 rounded-lg px-2.5 py-2 text-xs font-medium text-slate-900 bg-white focus:outline-none focus:border-amber-400"
+              />
+              {!lead?.email && (
+                <p className="text-[10px] text-amber-400 font-semibold">
+                  ⚠ No email on this lead — add an email before preparing
+                </p>
+              )}
+              <div className="flex gap-2">
+                <button
+                  onClick={handleCreateNoc}
+                  disabled={creatingNoc || !lead?.email || !nocCompletionDate}
+                  className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-bold text-slate-900 bg-amber-400 hover:bg-amber-300 disabled:opacity-50 rounded-lg transition-colors"
+                >
+                  {creatingNoc ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FileSignature className="w-3.5 h-3.5" />}
+                  {creatingNoc ? 'Creating...' : 'Create'}
+                </button>
+                <button
+                  onClick={() => setShowNocForm(false)}
+                  disabled={creatingNoc}
+                  className="px-3 py-2 text-xs font-semibold text-slate-300 hover:text-white rounded-lg transition-colors"
+                >
+                  Cancel
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
       {/* PRIMARY: Template Selection */}
       <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 space-y-2.5">
         <div className="flex items-center gap-1.5">
