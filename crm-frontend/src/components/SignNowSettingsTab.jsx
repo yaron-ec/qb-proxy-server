@@ -6,6 +6,8 @@ import { useToast } from "@/components/ui/use-toast";
 import { FileSignature, Link as LinkIcon, Unlink, Loader2, CheckCircle, Eye, EyeOff, RefreshCw, AlertTriangle, Save } from "lucide-react";
 import { RAILWAY_API_URL } from "@/lib/apiConfig";
 import SignNowFieldMappingPanel from "./SignNowFieldMappingPanel";
+import SignNowRoleMappingPanel from "./SignNowRoleMappingPanel";
+import SignNowCompanySignerPanel from "./SignNowCompanySignerPanel";
 
 export default function SignNowSettingsTab() {
   const { toast } = useToast();
@@ -376,6 +378,40 @@ export default function SignNowSettingsTab() {
           templateId={selectedEhicId}
           templateName={templates.find((t) => t.id === selectedEhicId)?.name}
         />
+      )}
+
+      {/* Recipient / signing-field role mapping — the actual fix for
+          "recipient information and signing-field assignments are not
+          being reliably populated." Covers EVERY real SignNow template in
+          the account, not just the EC HIC/Notice of Completion selected
+          above — each template's roles are configured independently. */}
+      {status?.connected && (
+        <div className="space-y-3">
+          <SignNowCompanySignerPanel />
+          <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-3">
+            <div>
+              <h3 className="text-sm font-bold text-slate-700">Recipient / Signing Roles</h3>
+              <p className="text-xs text-slate-400 mt-0.5">
+                One-time, per-template review: tell the CRM which real SignNow role is the customer and which is your company representative, so preparing a document auto-builds and invites every signer correctly — no more manually configuring recipients inside SignNow.
+              </p>
+            </div>
+            {loadingTemplates ? (
+              <Loader2 className="w-4 h-4 animate-spin text-slate-400" />
+            ) : templateError ? (
+              <div className="flex items-start gap-2 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 text-xs text-amber-700">
+                <AlertTriangle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" /> {templateError}
+              </div>
+            ) : templates.length === 0 ? (
+              <p className="text-xs text-slate-400">No templates found in this SignNow account.</p>
+            ) : (
+              <div className="space-y-2">
+                {templates.map((t) => (
+                  <SignNowRoleMappingPanel key={t.id} templateId={t.id} templateName={t.name} />
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
       )}
 
       {/* Webhook Setup */}

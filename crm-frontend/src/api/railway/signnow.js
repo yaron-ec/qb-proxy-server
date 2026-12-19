@@ -14,6 +14,10 @@
  *   getCrmSources()                          -> { sources }
  *   getFieldMappings(templateId)             -> { template_id, mappings, live_fields, live_fields_error }
  *   setFieldMappings(templateId, mappings)   -> { template_id, mappings }
+ *   getRoleMappings(templateId)              -> { template_id, mappings, live_roles, live_roles_error, suggestions, fully_configured, company_signer_configured }
+ *   setRoleMappings(templateId, mappings)    -> { template_id, mappings }
+ *   getCompanySigner()                       -> { name, email, updated_by, updated_at }
+ *   setCompanySigner(name, email)            -> { name, email, updated_by, updated_at }
  */
 
 import { apiCall } from './client';
@@ -74,4 +78,20 @@ export function getFieldMappings(templateId) {
 
 export function setFieldMappings(templateId, mappings) {
   return apiCall(`/api/v1/signnow/field-mappings/${encodeURIComponent(templateId)}`, { method: 'PUT', body: { mappings } });
+}
+
+export function getRoleMappings(templateId) {
+  return apiCall(`/api/v1/signnow/role-mappings/${encodeURIComponent(templateId)}`, { method: 'GET' });
+}
+
+export function setRoleMappings(templateId, mappings) {
+  return apiCall(`/api/v1/signnow/role-mappings/${encodeURIComponent(templateId)}`, { method: 'PUT', body: { mappings } });
+}
+
+export function getCompanySigner() {
+  return apiCall(`/api/v1/signnow/company-signer`, { method: 'GET' });
+}
+
+export function setCompanySigner(name, email) {
+  return apiCall(`/api/v1/signnow/company-signer`, { method: 'PUT', body: { name, email } });
 }
