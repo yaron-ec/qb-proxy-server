@@ -285,11 +285,19 @@ router.post('/', submitLimiter, async (req, res) => {
       }
 
       // 2. Activity note for the message (mirrors submitLeadCapture Activity.create).
+      // Genuine free-text entered at intake (the LeadCapture form's message
+      // field, filled either by the customer on the public website embed or
+      // by a Philippines intake rep on the internal New Lead form — see
+      // CLAUDE.md "A Phone Call is never an appointment" section for that
+      // dual-use context). Flagged is_manual_entry=true for the same reason
+      // as routes/leads.js's own create-lead message note (lib/leadsExport.js's
+      // header): it is a genuine human-entered note, not an automated
+      // system log, and must be eligible as a Closing Reason.
       if (c.message) {
         try {
           await query(
-            `INSERT INTO activities (lead_id, type, content, author, source)
-             VALUES ($1, 'note', $2, $3, 'manual')`,
+            `INSERT INTO activities (lead_id, type, content, author, source, is_manual_entry)
+             VALUES ($1, 'note', $2, $3, 'manual', true)`,
             [leadId, c.message.slice(0, 4000), c.assigned_rep]
           );
         } catch (e) { console.warn('[public-capture] activity insert failed:', e.message); }

@@ -216,12 +216,16 @@ test('Closing info: a Lost lead reports the Lead-marked-Lost system-note timesta
 });
 
 // -- Closing Reason (db/migrations/2026-90-lead-closing-reasons.sql, plus
-// the real-workflow notes heuristic lib/leadsExport.js#getClosingReasonNoteBatch) --
+// the real-workflow latest-manual-note resolution
+// lib/leadsExport.js#getLatestManualNoteBatch, simplified December 2026
+// after a production report that the original ±7-day-window/author-
+// heuristic version was systematically backwards for this codebase's real
+// data -- see lib/leadsExport.js's own header) --
 test('Closing Reason: recording a real reason via PUT /:id with closingReason (the dedicated field) surfaces it in the export, taking priority over any note', { skip }, async () => {
   const leadId = await makeLead({ status: 'New' });
-  // A human note exists too, close to the closing action -- the dedicated,
-  // explicit field must still win over this heuristic fallback.
-  await db.query(`INSERT INTO activities (lead_id, type, content, author, source) VALUES ($1, 'note', 'Unrelated note text that should not be used.', 'rep@example.com', 'manual')`, [leadId]);
+  // A genuine manual note exists too -- the dedicated, explicit field must
+  // still win over this fallback.
+  await db.query(`INSERT INTO activities (lead_id, type, content, author, source, is_manual_entry) VALUES ($1, 'note', 'Unrelated note text that should not be used.', 'Rep Name', 'manual', true)`, [leadId]);
   const put = await fetch(`${base}/api/v1/leads/${leadId}`, {
     method: 'PUT',
     headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token('admin', 'yaron@ecconstructiongroup.com') },
@@ -240,12 +244,9 @@ test('Closing Reason: recording a real reason via PUT /:id with closingReason (t
   assert.strictEqual(table[1][h.indexOf('Closing Reason')], 'Customer went with a competitor on price.');
 });
 
-test('Closing Reason: the real operational workflow -- a human note written shortly BEFORE the status change is used as the Closing Reason (the dedicated field was never used)', { skip }, async () => {
+test('Closing Reason: the real operational workflow -- a genuine manual note is surfaced verbatim as the Closing Reason (the dedicated field was never used)', { skip }, async () => {
   const leadId = await makeLead({ status: 'New' });
-  await db.query(`INSERT INTO activities (lead_id, type, content, author, source) VALUES ($1, 'note', 'Customer said the project is on hold indefinitely, going with a different contractor.', 'rep@example.com', 'manual')`, [leadId]);
-  // A moment later, the rep flips the status -- the system note's created_at
-  // becomes the closing_date anchor, and is AFTER the human note above.
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await db.query(`INSERT INTO activities (lead_id, type, content, author, source, is_manual_entry) VALUES ($1, 'note', 'Customer said the project is on hold indefinitely, going with a different contractor.', 'Rep Name', 'manual', true)`, [leadId]);
   const put = await fetch(`${base}/api/v1/leads/${leadId}`, {
     method: 'PUT',
     headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token('admin', 'yaron@ecconstructiongroup.com') },
@@ -261,63 +262,73 @@ test('Closing Reason: the real operational workflow -- a human note written shor
   assert.strictEqual(
     table[1][h.indexOf('Closing Reason')],
     'Customer said the project is on hold indefinitely, going with a different contractor.',
-    'the human note written just before the status change must be surfaced verbatim as the Closing Reason'
+    'the genuine manual note must be surfaced verbatim as the Closing Reason, never summarized or modified'
   );
 });
 
-test('Closing Reason: a note written shortly AFTER the closing action is used when no earlier note exists within the window', { skip }, async () => {
+test('Closing Reason: a genuine manual note written MONTHS before the closing action is still used -- the 7-day window restriction was removed entirely per explicit instruction', { skip }, async () => {
   const leadId = await makeLead({ status: 'Lost' });
   await db.query(
-    `INSERT INTO activities (lead_id, type, content, author, source) VALUES ($1, 'note', 'Lead marked Lost: future reminders and follow-ups stopped.', 'system:terminal_lost', 'manual')`,
+    `INSERT INTO activities (lead_id, type, content, author, source, is_manual_entry, created_at) VALUES ($1, 'note', 'Lead marked Lost: future reminders and follow-ups stopped.', 'yaron@ecconstructiongroup.com', 'manual', false, '2026-09-10T18:00:00Z')`,
     [leadId]
   );
-  // The rep adds the real explanation a bit later, after already flipping the status.
-  await db.query(`INSERT INTO activities (lead_id, type, content, author, source) VALUES ($1, 'note', 'Following up -- turns out the budget fell through.', 'rep@example.com', 'manual')`, [leadId]);
+  await db.query(`INSERT INTO activities (lead_id, type, content, author, source, is_manual_entry, created_at) VALUES ($1, 'note', 'Customer went quiet months ago -- following up today confirmed they went with another contractor back in January.', 'Rep Name', 'manual', true, '2026-01-01T12:00:00Z')`, [leadId]);
 
   const r = await api('admin', 'yaron@ecconstructiongroup.com', `/api/v1/leads/export?leadIds=${leadId}`);
   const table = parseCsv(r.text);
   const h = table[0];
-  assert.strictEqual(table[1][h.indexOf('Closing Reason')], 'Following up -- turns out the budget fell through.');
+  assert.strictEqual(
+    table[1][h.indexOf('Closing Reason')],
+    'Customer went quiet months ago -- following up today confirmed they went with another contractor back in January.',
+    'a note from months before the closing action must still be used -- there is no longer any time-window restriction'
+  );
 });
 
-test('Closing Reason: a note from months before/after the closing action (outside the window) is never used -- left blank rather than guessed', { skip }, async () => {
+test('Closing Reason: the most recent entry being AUTOMATED (e.g. SMS consent) is skipped -- searches backward to the most recent GENUINE manual note', { skip }, async () => {
   const leadId = await makeLead({ status: 'Lost' });
-  await db.query(
-    `INSERT INTO activities (lead_id, type, content, author, source, created_at) VALUES ($1, 'note', 'Lead marked Lost: future reminders and follow-ups stopped.', 'system:terminal_lost', 'manual', '2026-09-10T18:00:00Z')`,
-    [leadId]
-  );
-  await db.query(`INSERT INTO activities (lead_id, type, content, author, source, created_at) VALUES ($1, 'note', 'Totally unrelated note from months earlier.', 'rep@example.com', 'manual', '2026-01-01T12:00:00Z')`, [leadId]);
+  // The genuine explanation, written first...
+  await db.query(`INSERT INTO activities (lead_id, type, content, author, source, is_manual_entry, created_at) VALUES ($1, 'note', 'Budget fell through -- customer can no longer afford the project.', 'Rep Name', 'manual', true, '2026-09-10T17:00:00Z')`, [leadId]);
+  // ...followed by two automated entries that must never be mistaken for
+  // the reason, even though they are both MORE recent and one even has a
+  // real staff member's own email as its author (the exact reported
+  // production defect this fix closes).
+  await db.query(`INSERT INTO activities (lead_id, type, content, author, source, is_manual_entry, created_at) VALUES ($1, 'note', 'SMS consent revoked by yaron@ecconstructiongroup.com via Lead Detail.', 'yaron@ecconstructiongroup.com', 'manual', false, '2026-09-10T17:30:00Z')`, [leadId]);
+  await db.query(`INSERT INTO activities (lead_id, type, content, author, source, is_manual_entry, created_at) VALUES ($1, 'note', 'Lead marked Lost: future reminders and follow-ups stopped.', 'yaron@ecconstructiongroup.com', 'manual', false, '2026-09-10T18:00:00Z')`, [leadId]);
 
   const r = await api('admin', 'yaron@ecconstructiongroup.com', `/api/v1/leads/export?leadIds=${leadId}`);
   const table = parseCsv(r.text);
   const h = table[0];
-  assert.strictEqual(table[1][h.indexOf('Closing Reason')], '', 'a note months away from the closing action must never be treated as its reason');
+  assert.strictEqual(
+    table[1][h.indexOf('Closing Reason')],
+    'Budget fell through -- customer can no longer afford the project.',
+    'must search backward past both automated entries to find the genuine manual note'
+  );
 });
 
-test('Closing Reason: a system-authored note (no @ author) near the closing action is never mistaken for a human reason', { skip }, async () => {
+test('Closing Reason: no genuine manual note exists at all -- left blank, never guessed from an automated entry', { skip }, async () => {
   const leadId = await makeLead({ status: 'Lost' });
   await db.query(
-    `INSERT INTO activities (lead_id, type, content, author, source, created_at) VALUES ($1, 'note', 'Lead marked Lost: future reminders and follow-ups stopped.', 'system:terminal_lost', 'manual', '2026-09-10T18:00:00Z')`,
+    `INSERT INTO activities (lead_id, type, content, author, source, is_manual_entry) VALUES ($1, 'note', 'Lead marked Lost: future reminders and follow-ups stopped.', 'yaron@ecconstructiongroup.com', 'manual', false)`,
     [leadId]
   );
-  await db.query(`INSERT INTO activities (lead_id, type, content, author, source, created_at) VALUES ($1, 'note', 'Automated QB sync note right around the same time.', 'QB Direct Sync', 'manual', '2026-09-10T18:05:00Z')`, [leadId]);
+  await db.query(`INSERT INTO activities (lead_id, type, content, author, source, is_manual_entry) VALUES ($1, 'note', 'SMS consent confirmed for appointment confirmations/reminders.', 'yaron@ecconstructiongroup.com', 'manual', false)`, [leadId]);
 
   const r = await api('admin', 'yaron@ecconstructiongroup.com', `/api/v1/leads/export?leadIds=${leadId}`);
   const table = parseCsv(r.text);
   const h = table[0];
-  assert.strictEqual(table[1][h.indexOf('Closing Reason')], '', 'a system-authored note must never be surfaced as a human closing reason');
+  assert.strictEqual(table[1][h.indexOf('Closing Reason')], '', 'no row has is_manual_entry=true -- must be left blank, never an automated entry\'s text');
 });
 
-test('Closing Reason: applies to a HISTORICAL closing with zero backfill needed -- the note heuristic is purely read-time', { skip }, async () => {
-  // Simulates a lead closed long before this feature existed: the status,
-  // the system note, and a human note all already exist with old
-  // timestamps and no script was ever run against them.
+test('Closing Reason: applies to a HISTORICAL closing with zero re-resolution needed -- the lookup is purely read-time against whatever is_manual_entry already says', { skip }, async () => {
+  // Simulates a lead closed long before this feature existed, where
+  // scripts/backfillManualNoteFlag.js has already (in this simulation)
+  // correctly flagged the one genuine historical note.
   const leadId = await makeLead({ status: 'DNQ', firstName: 'HistoricalClosing' });
   await db.query(
-    `INSERT INTO activities (lead_id, type, content, author, source, created_at) VALUES ($1, 'note', 'Lead marked DNQ: future reminders and follow-ups stopped.', 'system:terminal_lost', 'manual', '2024-03-01T16:00:00Z')`,
+    `INSERT INTO activities (lead_id, type, content, author, source, is_manual_entry, created_at) VALUES ($1, 'note', 'Lead marked DNQ: future reminders and follow-ups stopped.', 'yaron@ecconstructiongroup.com', 'manual', false, '2024-03-01T16:00:00Z')`,
     [leadId]
   );
-  await db.query(`INSERT INTO activities (lead_id, type, content, author, source, created_at) VALUES ($1, 'note', 'Does not qualify -- outside our service area.', 'rep@example.com', 'manual', '2024-03-01T15:50:00Z')`, [leadId]);
+  await db.query(`INSERT INTO activities (lead_id, type, content, author, source, is_manual_entry, created_at) VALUES ($1, 'note', 'Does not qualify -- outside our service area.', 'Rep Name', 'manual', true, '2024-03-01T15:50:00Z')`, [leadId]);
 
   const r = await api('admin', 'yaron@ecconstructiongroup.com', `/api/v1/leads/export?leadIds=${leadId}`);
   const table = parseCsv(r.text);
@@ -325,7 +336,7 @@ test('Closing Reason: applies to a HISTORICAL closing with zero backfill needed 
   assert.strictEqual(table[1][h.indexOf('Closing Reason')], 'Does not qualify -- outside our service area.');
 });
 
-test('Closing Reason: omitting closingReason on a status-change request is a complete no-op for the dedicated field -- no row; export may still fall back to a note', { skip }, async () => {
+test('Closing Reason: omitting closingReason on a status-change request is a complete no-op for the dedicated field -- no row; export may still fall back to a manual note', { skip }, async () => {
   const leadId = await makeLead({ status: 'New' });
   const put = await fetch(`${base}/api/v1/leads/${leadId}`, {
     method: 'PUT',
@@ -339,7 +350,7 @@ test('Closing Reason: omitting closingReason on a status-change request is a com
   const r = await api('admin', 'yaron@ecconstructiongroup.com', `/api/v1/leads/export?leadIds=${leadId}`);
   const table = parseCsv(r.text);
   const h = table[0];
-  assert.strictEqual(table[1][h.indexOf('Closing Reason')], '', 'no dedicated reason and no note near the closing action exists for this lead');
+  assert.strictEqual(table[1][h.indexOf('Closing Reason')], '', 'no dedicated reason and no manual note exists for this lead');
 });
 
 

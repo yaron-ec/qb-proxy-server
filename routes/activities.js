@@ -31,6 +31,7 @@ function serializeActivity(row) {
     content: row.content,
     author: row.author,
     source: row.source,
+    is_manual_entry: !!row.is_manual_entry,
     metadata: row.metadata || {},
     timestamp: row.created_at,
     created_date: row.created_at,
@@ -72,7 +73,7 @@ router.get('/', requireAuth, async (req, res) => {
 // ── POST / — create ──────────────────────────────────────────────────────────
 router.post('/', requireAuth, async (req, res) => {
   try {
-    const { lead_id, type, content, author, source = 'manual', metadata } = req.body || {};
+    const { lead_id, type, content, author, source = 'manual', metadata, manual_entry } = req.body || {};
     if (!lead_id) return res.status(400).json({ error: 'lead_id required' });
     if (!UUID_RE.test(String(lead_id))) return res.status(400).json({ error: 'invalid_lead_id', message: 'lead_id must be a valid Railway UUID' });
     if (!type) return res.status(400).json({ error: 'type required' });
@@ -80,6 +81,13 @@ router.post('/', requireAuth, async (req, res) => {
 
     const validTypes = ['note', 'call', 'email', 'meeting', 'task'];
     if (!validTypes.includes(type)) return res.status(400).json({ error: 'invalid activity type' });
+    // Deliberately set by the caller, never inferred — true ONLY when the
+    // REAL Lead Detail "Notes" composer (crm-frontend's ActivityComposer)
+    // sends it, so lib/leadsExport.js's Closing Reason resolution can find
+    // a genuine human-typed entry without guessing from author/content.
+    // Every other caller of this shared, generic endpoint (financial
+    // activity logging, Gmail sync, etc.) omits it and defaults to false.
+    const isManualEntry = manual_entry === true;
 
     // A sales_rep must not be able to log an activity against another rep's
     // lead merely by knowing its id.
@@ -87,9 +95,9 @@ router.post('/', requireAuth, async (req, res) => {
     if (!access.allowed || access.readOnly) return res.status(403).json({ error: 'forbidden' });
 
     const { rows } = await query(
-      `INSERT INTO activities (lead_id, type, content, author, source, metadata)
-       VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
-      [lead_id, type, content, author || req.user.email || null, source, JSON.stringify(metadata || null)]
+      `INSERT INTO activities (lead_id, type, content, author, source, metadata, is_manual_entry)
+       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
+      [lead_id, type, content, author || req.user.email || null, source, JSON.stringify(metadata || null), isManualEntry]
     );
 
     // ── Notify admins of the new activity (best-effort, non-blocking) ────

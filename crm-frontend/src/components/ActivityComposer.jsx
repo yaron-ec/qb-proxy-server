@@ -179,6 +179,13 @@ export default function ActivityComposer({ lead, onActivityCreated, onLeadUpdate
           author: currentUser?.full_name || "User",
           metadata: getMetadataForType(),
           source: "manual",
+          // This IS the real, human-typed Notes/Call/Email/Task/Meeting
+          // composer — the one place a rep genuinely types free text, as
+          // opposed to the many automated backend writers that also create
+          // activities. lib/leadsExport.js's Closing Reason column relies
+          // on this flag to find a genuine note without guessing from
+          // author/content (see that module's header).
+          manual_entry: true,
         });
         activity = res?.activity || null;
       }
