@@ -48,6 +48,11 @@ export default function SignNowPanel({ lead, onLeadUpdate, deal }) {
   const [nocConfigLoading, setNocConfigLoading] = useState(true);
   const [showNocForm, setShowNocForm] = useState(false);
   const [nocCompletionDate, setNocCompletionDate] = useState("");
+  // Job Description: genuinely CRM-sourced (deals.description) when a deal
+  // already has one — pre-filled from it below — but editable here too,
+  // since no other screen in this CRM currently writes that column (see
+  // lib/signnowFieldMapping.js's job_description CRM_SOURCE header).
+  const [nocJobDescription, setNocJobDescription] = useState("");
   const [creatingNoc, setCreatingNoc] = useState(false);
 
   useEffect(() => {
@@ -223,7 +228,7 @@ export default function SignNowPanel({ lead, onLeadUpdate, deal }) {
         template_name: nocConfig.name,
         deal_id: deal?.id || undefined,
         send_invite: false,
-        field_overrides: { completion_date: nocCompletionDate },
+        field_overrides: { completion_date: nocCompletionDate, job_description: nocJobDescription },
       });
 
       const prefillNote = result.prefilled_fields > 0 ? ` ${result.prefilled_fields} field(s) auto-filled from CRM data.` : '';
@@ -458,6 +463,7 @@ export default function SignNowPanel({ lead, onLeadUpdate, deal }) {
             <button
               onClick={() => {
                 setNocCompletionDate(new Date().toISOString().slice(0, 10));
+                setNocJobDescription(deal?.description || "");
                 setShowNocForm(true);
               }}
               disabled={!lead?.email}
@@ -473,6 +479,14 @@ export default function SignNowPanel({ lead, onLeadUpdate, deal }) {
                 value={nocCompletionDate}
                 onChange={e => setNocCompletionDate(e.target.value)}
                 className="w-full border border-slate-600 rounded-lg px-2.5 py-2 text-xs font-medium text-slate-900 bg-white focus:outline-none focus:border-amber-400"
+              />
+              <label className="block text-[11px] font-semibold text-slate-300">Job / Scope of Work Description</label>
+              <textarea
+                value={nocJobDescription}
+                onChange={e => setNocJobDescription(e.target.value)}
+                placeholder="Describe the completed work..."
+                rows={2}
+                className="w-full border border-slate-600 rounded-lg px-2.5 py-2 text-xs font-medium text-slate-900 bg-white focus:outline-none focus:border-amber-400 resize-none"
               />
               {!lead?.email && (
                 <p className="text-[10px] text-amber-400 font-semibold">

@@ -103,9 +103,19 @@ if (DB_URL) {
       listTemplates: async () => [{ id: 'tmpl-mapped', name: 'HIC Template' }],
       createDocumentFromTemplate: async (templateId, name) => {
         createFromTemplateCalls.push({ templateId, name });
-        return { id: `doc-${Date.now()}-${createFromTemplateCalls.length}`, document_name: name };
+        // Globally unique across a process AND across this file and any
+        // other integration test file run in the SAME `node --test`
+        // invocation against the same shared database (document_id has a
+        // real UNIQUE constraint — signnow_documents_document_id_key) —
+        // Date.now()+a per-file call counter alone can collide with
+        // another file's identically-shaped stub landing on the same
+        // millisecond+counter value (reproduced: ~1-in-4 runs of this file
+        // together with signnowRoleMapping.int.test.js, unrelated to any
+        // feature change). crypto.randomUUID() makes a collision
+        // practically impossible regardless of timing or run order.
+        return { id: `doc-fieldmap-${require('crypto').randomUUID()}`, document_name: name };
       },
-      uploadDocument: async (buf, name) => ({ id: `uploaded-doc-${Date.now()}`, name }),
+      uploadDocument: async (buf, name) => ({ id: `uploaded-doc-fieldmap-${require('crypto').randomUUID()}`, name }),
       sendInvite: async (docId, signers, fromEmail) => ({ id: docId, result: 'ok' }),
       getDocumentStatus: async () => ({ field_invites: [], signatures: [] }),
       getDocumentFields: async (docId) => {

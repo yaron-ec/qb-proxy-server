@@ -186,19 +186,36 @@ router.get('/field-mappings/:templateId', requireAdminManager, async (req, res) 
     const { templateId } = req.params;
     const mappings = await fieldMapping.getMappingsForTemplate(templateId);
 
+    // A SignNow template IS a document (GET /document/{id} works on a
+    // template's own id directly — confirmed via scripts/
+    // auditSignnowRolesAndRecipients.js's --template-fields diagnostic),
+    // so this reads the template's OWN current fields FIRST — no need to
+    // prepare a throwaway document just to see what a brand-new or
+    // recently-edited template's fields are named. Only falls back to the
+    // most-recently-prepared document when the direct read fails (e.g. a
+    // template whose own document-read is for some reason blocked) —
+    // never the other way around, since the template's own live state is
+    // always the more current, more authoritative source.
     let liveFields = [];
     let liveFieldsError = null;
     try {
-      const recent = await query(
-        `SELECT document_id FROM signnow_documents WHERE template_id = $1 ORDER BY created_at DESC LIMIT 1`,
-        [templateId]
-      );
-      if (recent.rows[0]?.document_id) {
-        const live = await signnowClient.getDocumentFields(recent.rows[0].document_id);
-        liveFields = live.fields;
+      const live = await signnowClient.getDocumentFields(templateId);
+      liveFields = live.fields;
+    } catch (directErr) {
+      try {
+        const recent = await query(
+          `SELECT document_id FROM signnow_documents WHERE template_id = $1 ORDER BY created_at DESC LIMIT 1`,
+          [templateId]
+        );
+        if (recent.rows[0]?.document_id) {
+          const live = await signnowClient.getDocumentFields(recent.rows[0].document_id);
+          liveFields = live.fields;
+        } else {
+          liveFieldsError = directErr.code === 'SIGNNOW_NOT_CONFIGURED' ? 'signnow_not_configured' : directErr.message;
+        }
+      } catch (e) {
+        liveFieldsError = e.code === 'SIGNNOW_NOT_CONFIGURED' ? 'signnow_not_configured' : e.message;
       }
-    } catch (e) {
-      liveFieldsError = e.code === 'SIGNNOW_NOT_CONFIGURED' ? 'signnow_not_configured' : e.message;
     }
 
     res.json({ template_id: templateId, mappings, live_fields: liveFields, live_fields_error: liveFieldsError });

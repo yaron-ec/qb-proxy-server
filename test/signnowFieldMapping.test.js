@@ -18,11 +18,21 @@ const test = require('node:test');
 const assert = require('node:assert');
 const { CRM_SOURCES, listCrmSources, resolveMappingValues } = require('../lib/signnowFieldMapping');
 
-test('listCrmSources includes every company-identity and completion_date source', () => {
+test('listCrmSources includes every company-identity, completion_date, and job_description source', () => {
   const keys = listCrmSources().map((s) => s.key);
-  for (const k of ['company_name', 'company_address', 'company_phone', 'company_license_number', 'completion_date']) {
+  for (const k of ['company_name', 'company_address', 'company_phone', 'company_license_number', 'completion_date', 'job_description']) {
     assert.ok(keys.includes(k), `expected ${k} in CRM_SOURCES`);
   }
+});
+
+test('job_description prefers an explicit override, falls back to deals.description, never throws when neither exists', () => {
+  assert.strictEqual(CRM_SOURCES.job_description.get({}), '');
+  assert.strictEqual(CRM_SOURCES.job_description.get({ deal: { description: 'Full kitchen remodel' } }), 'Full kitchen remodel');
+  assert.strictEqual(
+    CRM_SOURCES.job_description.get({ deal: { description: 'Stale deal text' }, overrides: { job_description: 'Fresh, rep-entered scope' } }),
+    'Fresh, rep-entered scope',
+    'an explicit override takes precedence over a stale/unrelated deal description'
+  );
 });
 
 test('company_* sources read from ctx.company, never from ctx.lead/ctx.deal', () => {

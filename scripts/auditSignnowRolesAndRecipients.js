@@ -30,6 +30,18 @@
  *   node scripts/auditSignnowRolesAndRecipients.js --lead="Bruce Nelson" [--doc-name=Notice] [--json]
  *   node scripts/auditSignnowRolesAndRecipients.js --document-id=<signnow doc id> [--json]
  *   node scripts/auditSignnowRolesAndRecipients.js --templates-only [--json]
+ *   node scripts/auditSignnowRolesAndRecipients.js --template-fields=<signnow template id> [--json]
+ *
+ * --template-fields is the newest mode: a SignNow template IS a document
+ * (confirmed via signnowClient.js — GET /document/{id} is the same call
+ * getDocumentFields already uses for a real, copied document), so this
+ * calls getDocumentFields(templateId) DIRECTLY on the TEMPLATE's own id —
+ * no copy is ever created. Reports the template's own live roles AND
+ * fields (name/type/id/current-value, straight from live.raw so a stale
+ * value left over from a prior "make template from document" workflow is
+ * visible before any customer is ever affected), plus this installation's
+ * currently-saved signnow_template_config (so a stale noc_id pointing at
+ * the wrong/old template is caught, not assumed).
  */
 'use strict';
 
@@ -42,6 +54,40 @@ function arg(name) {
 }
 const asJson = process.argv.includes('--json');
 const templatesOnly = process.argv.includes('--templates-only');
+
+/**
+ * auditTemplateFields — read a TEMPLATE's own current live fields/roles
+ * directly (never a copy). Includes raw per-field data (not just the
+ * name/type/id/value shape getDocumentFields() normalizes) so role
+ * attribution (whichever raw key SignNow actually uses for it — this
+ * account's exact shape is unknowable without a live read, so this
+ * reports the raw object rather than guessing a key name) and any
+ * leftover non-blank value is visible to a human reviewing the report,
+ * not silently dropped by a field-shape assumption made before ever
+ * seeing real data.
+ */
+async function auditTemplateFields(templateId) {
+  const out = { template_id: templateId };
+  try {
+    const live = await signnowClient.getDocumentFields(templateId);
+    out.roles = live.roles;
+    out.approver_roles = live.approverRoles;
+    out.viewer_roles = live.viewerRoles;
+    out.fields = live.fields; // normalized: name/type/id/value
+    out.raw_fields = Array.isArray(live.raw?.fields) ? live.raw.fields : [];
+    out.non_blank_field_values = live.fields.filter((f) => f.value != null && String(f.value).trim() !== '');
+  } catch (e) {
+    out.error = e.message;
+    out.error_status = e.status || null;
+  }
+  try {
+    const { rows } = await db.query(`SELECT value FROM app_settings WHERE key = 'signnow_template_config'`);
+    out.saved_signnow_template_config = rows[0]?.value || null;
+  } catch (e) {
+    out.saved_signnow_template_config_error = e.message;
+  }
+  return out;
+}
 
 async function auditTemplates() {
   const templates = await signnowClient.listTemplates();
@@ -137,8 +183,12 @@ async function auditOneDocument(docRecord) {
  * below) — never ends the shared db pool itself, so it's safe to call
  * in-process from a long-lived server.
  */
-async function runAudit({ leadName, docNameSubstring, documentId, templatesOnly: tOnly } = {}) {
+async function runAudit({ leadName, docNameSubstring, documentId, templatesOnly: tOnly, templateFieldsId } = {}) {
   const out = { templates: await auditTemplates() };
+  if (templateFieldsId) {
+    out.template_fields = await auditTemplateFields(templateFieldsId);
+    return out;
+  }
   if (!tOnly) {
     const target = await findTargetDocument({ leadName, docNameSubstring, documentId });
     if (!target) {
@@ -156,6 +206,7 @@ async function main() {
     leadName: arg('lead'),
     docNameSubstring: arg('doc-name'),
     documentId: arg('document-id'),
+    templateFieldsId: arg('template-fields'),
     templatesOnly,
   });
 
@@ -165,6 +216,24 @@ async function main() {
     console.log(`SignNow account has ${out.templates.length} template(s):`);
     for (const t of out.templates) {
       console.log(`  - "${t.name}" (${t.id}) — ${t.role_count} role(s): ${(t.roles || []).map((r) => r.name).join(', ') || '(none)'}`);
+    }
+    if (out.template_fields) {
+      const tf = out.template_fields;
+      console.log(`\nTemplate fields for ${tf.template_id}:`);
+      if (tf.error) {
+        console.log(`  ERROR: ${tf.error} (status ${tf.error_status})`);
+      } else {
+        console.log(`  Roles: ${(tf.roles || []).map((r) => r.name).join(', ') || '(none)'}`);
+        console.log(`  Fields:`);
+        for (const f of tf.fields || []) {
+          console.log(`    - name="${f.name}" type="${f.type}" id="${f.id}" value=${JSON.stringify(f.value)}`);
+        }
+        if ((tf.non_blank_field_values || []).length > 0) {
+          console.log(`  !! NON-BLANK values already present on the TEMPLATE itself (every future copy inherits these until cleared):`);
+          for (const f of tf.non_blank_field_values) console.log(`    - "${f.name}": ${JSON.stringify(f.value)}`);
+        }
+      }
+      console.log(`  Saved signnow_template_config: ${JSON.stringify(tf.saved_signnow_template_config)}`);
     }
     if (out.target_document) {
       const d = out.target_document;
@@ -191,7 +260,7 @@ async function main() {
   await db.pool.end();
 }
 
-module.exports = { runAudit, auditTemplates, findTargetDocument, auditOneDocument };
+module.exports = { runAudit, auditTemplates, findTargetDocument, auditOneDocument, auditTemplateFields };
 
 if (require.main === module) {
   main().catch((e) => {

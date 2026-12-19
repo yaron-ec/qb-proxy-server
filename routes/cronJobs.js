@@ -1133,6 +1133,7 @@ router.get('/audit-signnow-roles', async (req, res) => {
       leadName: req.query.lead || null,
       docNameSubstring: req.query.doc_name || null,
       documentId: req.query.document_id || null,
+      templateFieldsId: req.query.template_fields || null,
       templatesOnly: req.query.templates_only === 'true',
     });
     res.json(report);

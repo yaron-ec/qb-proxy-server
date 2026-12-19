@@ -79,7 +79,7 @@ describe('SignNowPanel — Notice of Completion', () => {
     expect(await screen.findByText(/Notice of Completion template not configured yet/i)).toBeTruthy();
   });
 
-  it('once configured, opens a Completion Date form and calls /prepare with field_overrides, never auto-sending', async () => {
+  it('once configured, opens a Completion Date + Job Description form and calls /prepare with field_overrides, never auto-sending', async () => {
     settingsGet.mockResolvedValue({ value: { noc_id: 'tmpl-noc', noc_name: 'EC Notice of Completion' } });
     prepareFromTemplate.mockResolvedValue({ document: { document_name: 'Deena Novak - EC Notice of Completion' }, prefilled_fields: 5 });
 
@@ -90,6 +90,9 @@ describe('SignNowPanel — Notice of Completion', () => {
     const dateInput = await screen.findByDisplayValue(new Date().toISOString().slice(0, 10));
     expect(dateInput).toBeTruthy();
 
+    const jobDescInput = screen.getByPlaceholderText(/describe the completed work/i);
+    fireEvent.change(jobDescInput, { target: { value: 'Full kitchen remodel completed per contract.' } });
+
     fireEvent.click(screen.getByText('Create'));
 
     await waitFor(() => expect(prepareFromTemplate).toHaveBeenCalled());
@@ -98,10 +101,20 @@ describe('SignNowPanel — Notice of Completion', () => {
     expect(body.template_id).toBe('tmpl-noc');
     expect(body.template_name).toBe('EC Notice of Completion');
     expect(body.send_invite).toBe(false);
-    expect(body.field_overrides).toEqual({ completion_date: new Date().toISOString().slice(0, 10) });
+    expect(body.field_overrides).toEqual({
+      completion_date: new Date().toISOString().slice(0, 10),
+      job_description: 'Full kitchen remodel completed per contract.',
+    });
 
     await waitFor(() => expect(toastSpy).toHaveBeenCalled());
     expect(listDocuments).toHaveBeenCalledTimes(2); // initial mount + post-create refresh
+  });
+
+  it('Job Description is pre-filled from the deal\'s own description when one already exists', async () => {
+    settingsGet.mockResolvedValue({ value: { noc_id: 'tmpl-noc', noc_name: 'EC Notice of Completion' } });
+    await renderPanel({ deal: { id: 'deal-1', description: 'Existing CRM-sourced scope of work' } });
+    fireEvent.click(await screen.findByText('Create Notice of Completion'));
+    expect(screen.getByDisplayValue('Existing CRM-sourced scope of work')).toBeTruthy();
   });
 
   it('a duplicate (409) response is handled the same way every other template duplicate already is', async () => {

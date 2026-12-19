@@ -5,7 +5,8 @@ import { Loader2, Save, RefreshCw, AlertTriangle, CheckCircle2, ChevronDown, Che
 
 const CRM_ROLE_LABELS = {
   customer: 'Customer',
-  company_rep: 'Company Representative',
+  company_rep: 'Company Representative (signs)',
+  company_no_signature: 'Company (no signature required)',
 };
 
 /**
