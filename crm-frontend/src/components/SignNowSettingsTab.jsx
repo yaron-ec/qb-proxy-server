@@ -25,6 +25,7 @@ export default function SignNowSettingsTab() {
   const [accountEmail, setAccountEmail] = useState('');
   const [selectedEhicId, setSelectedEhicId] = useState('');
   const [selectedWaiverId, setSelectedWaiverId] = useState('');
+  const [selectedNocId, setSelectedNocId] = useState('');
   const [savingConfig, setSavingConfig] = useState(false);
   const [configSettingId, setConfigSettingId] = useState(null);
 
@@ -56,6 +57,7 @@ export default function SignNowSettingsTab() {
       setConfigSettingId(config.id || 'signnow_template_config');
       if (c.ec_hic_id) setSelectedEhicId(c.ec_hic_id);
       if (c.waiver_id) setSelectedWaiverId(c.waiver_id);
+      if (c.noc_id) setSelectedNocId(c.noc_id);
     }
   };
 
@@ -85,11 +87,14 @@ export default function SignNowSettingsTab() {
     setSavingConfig(true);
     const ehicTemplate = templates.find(t => t.id === selectedEhicId);
     const waiverTemplate = templates.find(t => t.id === selectedWaiverId);
+    const nocTemplate = templates.find(t => t.id === selectedNocId);
     const value = {
       ec_hic_id: selectedEhicId,
       ec_hic_name: ehicTemplate?.name || 'EC HIC',
       waiver_id: selectedWaiverId || null,
       waiver_name: waiverTemplate?.name || 'Senior Client Waiver',
+      noc_id: selectedNocId || null,
+      noc_name: nocTemplate?.name || 'Notice of Completion',
     };
     await railwaySettings.upsert('signnow_template_config', value, 'json');
     setConfigSettingId('signnow_template_config');
@@ -355,6 +360,35 @@ export default function SignNowSettingsTab() {
                 </select>
                 {selectedWaiverId && (
                   <p className="text-[10px] text-slate-400 mt-1 font-mono">ID: {selectedWaiverId}</p>
+                )}
+              </div>
+
+              {/* Notice of Completion selector — the template the Lead
+                  Detail "Create Notice of Completion" button (SignNowPanel)
+                  uses. Legal wording lives entirely in this SignNow
+                  template — this screen only records WHICH template is
+                  "the" Notice of Completion, never its content. */}
+              <div>
+                <label className="text-xs font-semibold text-slate-600 mb-1.5 block">
+                  Notice of Completion Template <span className="text-slate-400">(optional)</span>
+                </label>
+                <select
+                  value={selectedNocId}
+                  onChange={e => setSelectedNocId(e.target.value)}
+                  className="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-orange"
+                >
+                  <option value="">— None / Not configured —</option>
+                  {templates.map(t => (
+                    <option key={t.id} value={t.id}>{t.name}</option>
+                  ))}
+                </select>
+                {selectedNocId && (
+                  <p className="text-[10px] text-slate-400 mt-1 font-mono">ID: {selectedNocId}</p>
+                )}
+                {!selectedNocId && (
+                  <p className="text-[10px] text-slate-400 mt-1">
+                    Until a template is selected here, Lead Detail's "Create Notice of Completion" button shows "not configured" instead.
+                  </p>
                 )}
               </div>
 

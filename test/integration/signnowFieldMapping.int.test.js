@@ -360,3 +360,50 @@ test('10. a mapped field whose live value disagrees with the resolved CRM value 
     staleFieldOverrides = {};
   }
 });
+
+test('11. Notice of Completion: field_overrides.completion_date is required and flows into prefill — absent, /prepare blocks 422; present, it resolves verbatim', { skip }, async () => {
+  await api('PUT', '/api/v1/signnow/field-mappings/tmpl-noc', {
+    mappings: [{ signnow_field_name: 'customer_full_name', crm_source: 'completion_date', required: true }],
+  }, adminToken);
+
+  const missing = await api('POST', `/api/v1/signnow/by-external/${leadId}/prepare`, {
+    template_id: 'tmpl-noc', template_name: 'Notice of Completion', deal_id: dealId,
+  }, adminToken);
+  assert.strictEqual(missing.status, 422, JSON.stringify(missing.body));
+  assert.strictEqual(missing.body.error, 'missing_required_fields');
+
+  const before = prefillCalls.length;
+  const ok = await api('POST', `/api/v1/signnow/by-external/${leadId}/prepare`, {
+    template_id: 'tmpl-noc', template_name: 'Notice of Completion', document_name: 'NOC Doc', deal_id: dealId,
+    field_overrides: { completion_date: '2026-12-25' },
+  }, adminToken);
+  assert.strictEqual(ok.status, 201, JSON.stringify(ok.body));
+  assert.strictEqual(ok.body.document.status, 'pending');
+  assert.strictEqual(prefillCalls.length, before + 1);
+  const byName = Object.fromEntries(prefillCalls[prefillCalls.length - 1].fields.map((f) => [f.field_name, f.prefilled_text]));
+  assert.strictEqual(byName.customer_full_name, '2026-12-25', 'the override value, never guessed/defaulted to "today"');
+});
+
+test('12. Notice of Completion: company identity (company_name) resolves from lib/companyConfig.js, never a hardcoded literal', { skip }, async () => {
+  await api('PUT', '/api/v1/signnow/field-mappings/tmpl-noc-company', {
+    mappings: [{ signnow_field_name: 'job_address', crm_source: 'company_name', required: false }],
+  }, adminToken);
+
+  const before = prefillCalls.length;
+  const r = await api('POST', `/api/v1/signnow/by-external/${leadId}/prepare`, {
+    template_id: 'tmpl-noc-company', template_name: 'Notice of Completion', document_name: 'NOC Company Doc', deal_id: dealId,
+  }, adminToken);
+  assert.strictEqual(r.status, 201, JSON.stringify(r.body));
+  assert.strictEqual(prefillCalls.length, before + 1);
+  const byName = Object.fromEntries(prefillCalls[prefillCalls.length - 1].fields.map((f) => [f.field_name, f.prefilled_text]));
+  // Read the real, currently-active company_name the same way the route
+  // itself does (companyConfig.getCompanyConfig()) rather than assuming a
+  // literal — this test file's own `setSignNowEnabled` only INSERTs a
+  // fresh company_settings row when none exists yet, so a shared test
+  // database already seeded by another test file keeps its own prior
+  // company_name untouched (exactly the installation-wide, never-
+  // hardcoded behavior this test is proving).
+  const liveCompany = await companyConfig.getCompanyConfig();
+  assert.ok(liveCompany.company_name, 'a real company_name must be configured for this assertion to be meaningful');
+  assert.strictEqual(byName.job_address, liveCompany.company_name, 'resolved from companyConfig.getCompanyConfig(), never a hardcoded literal');
+});
