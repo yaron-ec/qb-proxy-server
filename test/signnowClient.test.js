@@ -174,6 +174,22 @@ test('prefillTexts: a non-400 failure (e.g. 500) is never retried or reinterpret
   assert.equal(callCount, 1, 'never retried a 500');
 });
 
+test('sendInvite: never sends a custom subject/message — this account\'s plan rejects it with "Upgrade your subscription plan to personalize invite subject and message" (confirmed live)', async (t) => {
+  const origFetch = global.fetch;
+  let capturedBody = null;
+  global.fetch = async (url, init) => {
+    capturedBody = JSON.parse(init.body);
+    return fakeRes(200, { id: 'invite1', result: true });
+  };
+  t.after(() => { global.fetch = origFetch; });
+
+  await signnowClient.sendInvite('doc1', [{ email: 'customer@example.com', name: 'Customer Name', role: 'Customer' }], 'yaron@ecconstructiongroup.com');
+  assert.equal(capturedBody.from, 'yaron@ecconstructiongroup.com');
+  assert.ok(!('subject' in capturedBody), 'no subject field — this plan tier rejects it outright');
+  assert.ok(!('message' in capturedBody), 'no message field — this plan tier rejects it outright');
+  assert.equal(capturedBody.to[0].email, 'customer@example.com');
+});
+
 test('getDocumentFields: surfaces dateLabel=true for a SignNow "Date"-labeled text field, false for an ordinary text field', async (t) => {
   const origFetch = global.fetch;
   global.fetch = async () => fakeRes(200, {
