@@ -239,11 +239,18 @@ router.post('/', express.json(), async (req, res) => {
         } else if (r2Client.isConfigured()) {
           const result = await r2Client.uploadBuffer(pdfBuffer, 'application/pdf', fileName);
           pdfUrl = result.url;
-          // Create lead_attachment record
+          // Create lead_attachment record — deal_id (db/migrations/
+          // 2026-104-signnow-documents-deal-id.sql) is carried straight
+          // from the signnow_documents row this signed document already
+          // belongs to, so a per-project document (e.g. a Notice of
+          // Completion) lands under that SPECIFIC project's Documents,
+          // never just "somewhere on the lead" — null for every
+          // pre-existing, lead-level document (HIC, Waiver, Addendum),
+          // unchanged from before this column existed.
           await query(
-            `INSERT INTO lead_attachments (lead_id, file_name, file_url, file_type, uploaded_by)
-             VALUES ($1, $2, $3, 'application/pdf', 'SignNow (auto-sync)')`,
-            [docRecord.lead_id, fileName, pdfUrl]
+            `INSERT INTO lead_attachments (lead_id, deal_id, attachment_kind, file_name, file_url, file_type, uploaded_by)
+             VALUES ($1, $2, $3, $4, $5, 'application/pdf', 'SignNow (auto-sync)')`,
+            [docRecord.lead_id, docRecord.deal_id || null, docRecord.deal_id ? 'signed_contract' : null, fileName, pdfUrl]
           );
           pdfSaved = true;
           console.log(`[signnow-webhook] PDF saved: ${fileName}`);
