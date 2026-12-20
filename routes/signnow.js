@@ -585,13 +585,31 @@ router.post('/by-external/:externalRef/prepare', requireAdminManager, async (req
       // exactly as before this feature existed.
       if (resolved.length > 0 && live.fields.length > 0) {
         try {
-          const liveNames = new Set(live.fields.map((f) => f.name));
+          const liveByName = new Map(live.fields.map((f) => [f.name, f]));
           const toPrefill = resolved
-            .filter((r) => r.value && liveNames.has(r.signnow_field_name))
-            .map((r) => ({ field_name: r.signnow_field_name, prefilled_text: r.value }));
+            .filter((r) => r.value && liveByName.has(r.signnow_field_name))
+            .map((r) => {
+              const liveField = liveByName.get(r.signnow_field_name);
+              // A SignNow "Date"-labeled text field (e.g. the NOC template's
+              // "Date and Time 1") validates its prefilled value against a
+              // US MM/DD/YYYY pattern — a plain ISO YYYY-MM-DD value 400s
+              // (see signnowClient.js#prefillTexts's header). Reformat only
+              // when the resolved value actually looks like an ISO date;
+              // an already-correctly-formatted or free-text value passes
+              // through unchanged.
+              let value = r.value;
+              if (liveField.dateLabel) {
+                const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+                if (iso) value = `${iso[2]}/${iso[3]}/${iso[1]}`;
+              }
+              return { field_name: r.signnow_field_name, prefilled_text: value };
+            });
           if (toPrefill.length > 0) {
-            await signnowClient.prefillTexts(docId, toPrefill);
-            prefilledCount = toPrefill.length;
+            const prefillResult = await signnowClient.prefillTexts(docId, toPrefill);
+            prefilledCount = prefillResult.appliedCount;
+            if (prefillResult.rejectedFields?.length > 0) {
+              prefillWarning = `SignNow rejected ${prefillResult.rejectedFields.length} field(s), the rest were applied: ${prefillResult.rejectedFields.join(', ')}`;
+            }
           }
         } catch (prefillErr) {
           console.warn('[signnow] prepare: prefill-texts failed (non-fatal):', prefillErr.message);
