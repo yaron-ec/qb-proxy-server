@@ -308,6 +308,15 @@ about topology, this file wins; go correct `railway.json` and
   calendar-outbox code follows this correctly (network calls happen outside
   any held transaction) — match that pattern in new code.
 
+## AI spending (owner decision 2026-12-20)
+
+- The CRM has **no AI functionality**. All EC business systems share ONE AI
+  budget ($40/month), enforced by the website's shared spend ledger
+  (website repo `server/lib/ai-ledger.js`, `growth/spend-ledger.json`).
+- Do not add any AI provider SDK, AI API call, AI key or AI dependency here
+  without the owner's explicit approval AND booking that same shared budget.
+  `test/aiBudgetGuard.test.js` fails CI otherwise.
+
 ## Deployment rules
 
 - Push to `main` auto-deploys via Railway. **A CI workflow now exists**
