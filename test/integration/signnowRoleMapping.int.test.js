@@ -234,6 +234,30 @@ test('3. PUT then GET round-trips a fully-configured role mapping for both NOC r
   assert.strictEqual(byName['Lilac91304@yahoo.com'], 'customer');
 });
 
+// Regression test for a real production bug found while live-configuring
+// the Notice of Completion template right after PR #132 shipped:
+// 'company_no_signature' (a role that holds prefillable text fields but
+// is NEVER invited to sign) was added to the JS-level CRM_ROLES allowlist
+// but the DB's own CHECK constraint on signnow_template_role_mappings
+// (2026-101) was never widened to match — the very first real save for
+// this crm_role value failed outright. See db/migrations/
+// 2026-103-signnow-role-mappings-no-signature-value.sql for the fix.
+test('3b. PUT saves a company_no_signature role mapping (2026-103 regression) without hitting the DB CHECK constraint', { skip }, async () => {
+  const put = await api('PUT', '/api/v1/signnow/role-mappings/tmpl-noc-no-signature', {
+    mappings: [
+      { signnow_role_name: 'Company', display_label: 'Company', crm_role: 'company_no_signature', signing_order: '1' },
+      { signnow_role_name: 'Customer', display_label: 'Customer', crm_role: 'customer', signing_order: '1' },
+    ],
+  }, adminToken);
+  assert.strictEqual(put.status, 200, JSON.stringify(put.body));
+  assert.strictEqual(put.body.mappings.length, 2);
+
+  const get = await api('GET', '/api/v1/signnow/role-mappings/tmpl-noc-no-signature', undefined, adminToken);
+  const byName = Object.fromEntries(get.body.mappings.map((m) => [m.signnow_role_name, m.crm_role]));
+  assert.strictEqual(byName['Company'], 'company_no_signature');
+  assert.strictEqual(byName['Customer'], 'customer');
+});
+
 test('4. a fully-configured template auto-builds a correct multi-recipient signerList, falling back to getUserInfo() for the company signer', { skip }, async () => {
   const before = sendInviteCalls.length;
   const r = await api('POST', `/api/v1/signnow/by-external/${leadId}/prepare`, {

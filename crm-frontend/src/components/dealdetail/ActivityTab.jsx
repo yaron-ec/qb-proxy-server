@@ -18,6 +18,7 @@ import * as railwayDealTimeline from "@/api/railway/dealTimeline";
 import { uploadFileToStorage } from "@/lib/fileUpload";
 import { fmtMoney, fmtDate, fmtBusinessDate } from "@/lib/formatters";
 import { EmptyState } from "@/components/DesignSystem";
+import NoticeOfCompletionAction from "@/components/dealdetail/NoticeOfCompletionAction";
 
 const CATEGORY_META = {
   milestone:    { label: "Milestone",    icon: Flag,          color: "bg-blue-100 text-blue-700 border-blue-200" },
@@ -126,7 +127,7 @@ function TimelineEvent({ event, previewOpen, onTogglePreview }) {
   );
 }
 
-export default function ActivityTab({ deal }) {
+export default function ActivityTab({ deal, lead }) {
   const [events, setEvents] = useState([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(null);
@@ -216,7 +217,7 @@ export default function ActivityTab({ deal }) {
           ))}
         </div>
 
-        <div>
+        <div className="flex items-center gap-2 flex-wrap">
           <button
             onClick={() => fileInputRef.current?.click()}
             disabled={uploading || !deal?.id}
@@ -232,6 +233,7 @@ export default function ActivityTab({ deal }) {
             className="hidden"
             onChange={handleUpload}
           />
+          {lead?.id && <NoticeOfCompletionAction lead={lead} deal={deal} onChanged={load} />}
         </div>
       </div>
 

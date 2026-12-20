@@ -299,7 +299,7 @@ export default function DealDetail() {
           )}
           {activeTab === "documents" && <DocumentsTab lead={lead} setLead={setLead} deal={deal} />}
           {activeTab === "project" && <ProjectTab deal={deal} lead={lead} updateField={updateField} setLead={setLead} saving={saving} />}
-          {activeTab === "activity" && <ActivityTab deal={deal} />}
+          {activeTab === "activity" && <ActivityTab deal={deal} lead={lead} />}
         </div>
       </div>
     </>

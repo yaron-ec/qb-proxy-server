@@ -51,7 +51,15 @@ router.get('/:id/timeline', async (req, res) => {
     if (!deal) return res.status(404).json({ error: 'not_found' });
 
     const [signnowRes, attachmentsRes, activitiesRes] = await Promise.all([
-      query('SELECT * FROM signnow_documents WHERE lead_id = $1 ORDER BY created_at ASC', [deal.lead_id]),
+      // Deal-scoped (db/migrations/2026-104-signnow-documents-deal-id.sql):
+      // a document explicitly tied to THIS deal, OR a legacy row created
+      // before that column existed (deal_id IS NULL) — never a different
+      // deal's own per-project document (e.g. another project's Notice of
+      // Completion for the same customer).
+      query(
+        'SELECT * FROM signnow_documents WHERE lead_id = $1 AND (deal_id = $2 OR deal_id IS NULL) ORDER BY created_at ASC',
+        [deal.lead_id, dealId]
+      ),
       query(
         `SELECT * FROM lead_attachments WHERE lead_id = $1 AND deal_id = $2 AND attachment_kind = 'completion_form' ORDER BY created_at ASC`,
         [deal.lead_id, dealId]

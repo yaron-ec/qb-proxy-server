@@ -351,6 +351,7 @@ router.get('/by-external/:externalRef', async (req, res) => {
         document_id: d.document_id,
         document_name: d.document_name,
         template_id: d.template_id,
+        deal_id: d.deal_id,
         status: d.status,
         signers: d.signers || [],
         signing_url: d.signing_url,
@@ -517,13 +518,22 @@ router.post('/by-external/:externalRef/prepare', requireAdminManager, async (req
       });
     }
 
-    // Idempotency: check for existing non-terminal document from this template
+    // Idempotency: check for existing non-terminal document from this
+    // template — now DEAL-SCOPED when the caller supplies a deal_id (the
+    // Notice of Completion workflow, one per project), so a second
+    // project's document is never rejected as a "duplicate" of the
+    // first project's. When no deal_id is supplied (every other,
+    // lead-level template — HIC, Waiver, Addendum), this is byte-for-byte
+    // the original, lead+template-scoped check — see db/migrations/
+    // 2026-104-signnow-documents-deal-id.sql's header for the full
+    // root-cause writeup.
     const existing = await query(
       `SELECT * FROM signnow_documents
        WHERE lead_id = $1 AND template_id = $2
        AND status NOT IN ('completed', 'voided', 'error')
+       AND ($3::uuid IS NULL OR deal_id = $3)
        ORDER BY created_at DESC LIMIT 1`,
-      [lead.id, template_id]
+      [lead.id, template_id, deal?.id || null]
     );
     if (existing.rows[0]) {
       return res.status(409).json({
@@ -692,9 +702,9 @@ router.post('/by-external/:externalRef/prepare', requireAdminManager, async (req
     // computed. See lib/signnowRoleMapping.js's header for the full
     // root-cause writeup.
     const ins = await query(
-      `INSERT INTO signnow_documents (lead_id, document_id, template_id, document_name, status, signers, created_by, unverified_fields)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
-      [lead.id, docId, template_id, finalDocName,
+      `INSERT INTO signnow_documents (lead_id, deal_id, document_id, template_id, document_name, status, signers, created_by, unverified_fields)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
+      [lead.id, deal?.id || null, docId, template_id, finalDocName,
        initialStatus,
        JSON.stringify(signerList),
        req.user.email,
@@ -722,6 +732,7 @@ router.post('/by-external/:externalRef/prepare', requireAdminManager, async (req
         id: ins.rows[0].id,
         document_id: docId,
         template_id,
+        deal_id: ins.rows[0].deal_id,
         document_name: ins.rows[0].document_name,
         status: ins.rows[0].status,
         signers: ins.rows[0].signers,

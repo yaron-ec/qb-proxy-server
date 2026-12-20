@@ -80,16 +80,32 @@ test('C: a signed SignNow document produces exactly one Contract Signed event', 
   assert.strictEqual(contractEvents[0].document.url, 'https://signnow/doc-1.pdf');
 });
 
-test('multiple signed SignNow documents pick the EARLIEST as Contract Signed, not the most recent', () => {
+test('multiple signed SignNow documents for the same deal each get their own Contract Signed event, sorted earliest-first', () => {
+  // Superseded assumption (2026-104): a deal can genuinely have more than
+  // one real signed SignNow document — the sale contract AND a later,
+  // per-project Notice of Completion — so both must appear, never just
+  // the earliest.
   const deal = baseDeal();
   const docs = [
-    { id: 'doc-later', status: 'completed', created_at: '2026-09-10T00:00:00Z', updated_at: '2026-09-10T00:00:00Z' },
-    { id: 'doc-earliest', status: 'signed', created_at: '2026-08-24T00:00:00Z', updated_at: '2026-08-24T00:00:00Z' },
+    { id: 'doc-later', document_name: 'Jane Doe - Notice of Completion', status: 'completed', created_at: '2026-09-10T00:00:00Z', updated_at: '2026-09-10T00:00:00Z' },
+    { id: 'doc-earliest', document_name: 'Jane Doe - HIC', status: 'signed', created_at: '2026-08-24T00:00:00Z', updated_at: '2026-08-24T00:00:00Z' },
   ];
   const events = buildDealTimeline(deal, docs);
   const contractEvents = events.filter(e => e.category === 'contract');
+  assert.strictEqual(contractEvents.length, 2);
+  // buildDealTimeline returns newest-first overall.
+  const byId = Object.fromEntries(contractEvents.map((e) => [e.id, e]));
+  assert.strictEqual(byId['contract_signed:doc-earliest'].title, 'Contract Signed');
+  assert.strictEqual(byId['contract_signed:doc-later'].title, 'Notice of Completion Signed');
+});
+
+test('a Notice of Completion document is titled distinctly even as the only signed document', () => {
+  const deal = baseDeal();
+  const docs = [{ id: 'doc-noc', document_name: 'John Smith - EC Construction Group - Notice Of Completion', status: 'completed', created_at: '2026-09-10T00:00:00Z', updated_at: '2026-09-10T00:00:00Z' }];
+  const events = buildDealTimeline(deal, docs);
+  const contractEvents = events.filter(e => e.category === 'contract');
   assert.strictEqual(contractEvents.length, 1);
-  assert.strictEqual(contractEvents[0].id, 'contract_signed:doc-earliest');
+  assert.strictEqual(contractEvents[0].title, 'Notice of Completion Signed');
 });
 
 test('a SignNow document that never reached signed/completed produces no Contract Signed event', () => {
