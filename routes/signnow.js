@@ -631,28 +631,22 @@ router.post('/by-external/:externalRef/prepare', requireAdminManager, async (req
         signerList = signers;
         roleMappingStatus = 'not_applicable';
       } else if (live.roles.length > 0) {
-        const roleMappings = await roleMapping.getRoleMappingsForTemplate(template_id);
-        if (roleMapping.isFullyConfigured(live.roles, roleMappings)) {
-          roleMappingStatus = 'fully_configured';
-          let companySigner = { name: null, email: null };
-          const needsCompanyRep = roleMappings.some((m) => m.crm_role === 'company_rep');
-          if (needsCompanyRep) {
-            const signerCfg = await roleMapping.getCompanySignerConfig();
-            companySigner = { name: signerCfg.name, email: signerCfg.email };
-            if (!companySigner.email) {
-              // Fall back to the connected SignNow account's own identity —
-              // never fabricated, and only fetched when actually needed.
-              const userInfo = await signnowClient.getUserInfo().catch(() => null);
-              if (userInfo?.email) companySigner = { name: userInfo.full_name || userInfo.first_name || null, email: userInfo.email };
-            }
-          }
-          const resolution = roleMapping.resolveRecipientsForRoles(live.roles, roleMappings, { lead, companySigner });
+        // Shared with the /send self-heal path below — see
+        // lib/signnowRoleMapping.js#resolveSignersForDocument's own header
+        // for why this orchestration lives there rather than being
+        // duplicated inline here and in the repair path.
+        const resolution = await roleMapping.resolveSignersForDocument({
+          liveRoles: live.roles,
+          templateId: template_id,
+          lead,
+          getUserInfo: signnowClient.getUserInfo,
+        });
+        roleMappingStatus = resolution.roleMappingStatus === 'fully_configured' ? 'fully_configured' : 'unconfigured';
+        if (resolution.roleMappingStatus === 'fully_configured') {
           signerList = resolution.signers;
           roleResolutionErrors = resolution.errors;
         } else {
-          roleMappingStatus = 'unconfigured';
-          const mappedNames = new Set(roleMappings.map((m) => m.signnow_role_name));
-          unmappedRoles = live.roles.filter((r) => !mappedNames.has(r.name)).map((r) => r.name);
+          unmappedRoles = resolution.unmappedRoles;
           // Historical fallback: a single, customer-only invite — never
           // worse than this route's pre-existing behavior for a template
           // nobody has configured yet.
@@ -812,8 +806,61 @@ router.post('/documents/:docId/send', requireAdminManager, async (req, res) => {
       return res.status(409).json({ error: 'already_sent', message: `This document is already "${doc.status}" — it can only be sent while pending.` });
     }
 
-    const signerList = Array.isArray(doc.signers) && doc.signers.length > 0 ? doc.signers : null;
-    if (!signerList) return res.status(400).json({ error: 'no_signers', message: 'This document has no signer on file.' });
+    let signerList = Array.isArray(doc.signers) && doc.signers.length > 0 ? doc.signers : null;
+    let selfHealed = false;
+    if (!signerList) {
+      // SELF-HEAL (production incident — Bruce Nelson's Notice of
+      // Completion, created 2026-12-18 before this template's role mapping
+      // was ever saved on 2026-12-20): a document whose `signers` column
+      // was left empty at /prepare time has no way to recover short of
+      // deleting and recreating it — unacceptable for a document the
+      // customer may have already been told about. Rather than require
+      // that, make ONE best-effort attempt to resolve signers from this
+      // document's LIVE roles using the template's role mapping — the
+      // exact same resolution /prepare already uses for a brand-new
+      // document (lib/signnowRoleMapping.js#resolveSignersForDocument) —
+      // and persist the result before proceeding. This never changes WHAT
+      // gets sent versus a document /prepare built correctly from the
+      // start; it only recovers data that should have been there
+      // originally. Never silently retried forever: if this also fails
+      // (role mapping still unconfigured, or the lead still has no email),
+      // the existing, unchanged 400 below still applies.
+      try {
+        const leadRes = await query('SELECT * FROM leads WHERE id = $1', [doc.lead_id]);
+        const lead = leadRes.rows[0];
+        const live = await signnowClient.getDocumentFields(docId);
+        const resolution = await roleMapping.resolveSignersForDocument({
+          liveRoles: live.roles,
+          templateId: doc.template_id,
+          lead,
+          getUserInfo: signnowClient.getUserInfo,
+        });
+        if (resolution.signers.length > 0) {
+          signerList = resolution.signers;
+          selfHealed = true;
+          // Backfill deal_id too, but ONLY when unambiguous — never guess
+          // which of a customer's several projects an orphaned document
+          // belongs to. An already-set deal_id is never overwritten.
+          let dealIdToSet = doc.deal_id || null;
+          if (!dealIdToSet) {
+            const dealsRes = await query('SELECT id FROM deals WHERE lead_id = $1', [doc.lead_id]);
+            if (dealsRes.rows.length === 1) dealIdToSet = dealsRes.rows[0].id;
+          }
+          await query(
+            `UPDATE signnow_documents SET signers = $1, deal_id = COALESCE(deal_id, $2), updated_at = NOW() WHERE document_id = $3`,
+            [JSON.stringify(signerList), dealIdToSet, docId]
+          );
+        }
+      } catch (healErr) {
+        console.warn('[signnow] send: self-heal signer resolution failed (non-fatal):', healErr.message);
+      }
+    }
+    if (!signerList) {
+      return res.status(400).json({
+        error: 'no_signers',
+        message: "This document has no signer on file, and it could not be automatically resolved from the template's role mapping. Open Settings → SignNow and confirm every role on this template is mapped, or add signers manually.",
+      });
+    }
 
     const userInfo = await signnowClient.getUserInfo().catch(() => null);
     const fromEmail = userInfo?.email || '';
@@ -827,10 +874,11 @@ router.post('/documents/:docId/send', requireAdminManager, async (req, res) => {
     );
 
     try {
+      const healNote = selfHealed ? ' (recipient was automatically recovered from the template\'s role mapping before sending — this document had no signer on file)' : '';
       await query(
         `INSERT INTO activities (lead_id, type, content, author, source, created_at)
          VALUES ($1, 'note', $2, $3, 'manual', NOW())`,
-        [doc.lead_id, `📤 SignNow contract "${doc.document_name}" sent for signature.`, req.user.email]
+        [doc.lead_id, `📤 SignNow contract "${doc.document_name}" sent for signature.${healNote}`, req.user.email]
       );
     } catch (actErr) {
       console.warn('[signnow] send activity log failed:', actErr.message);
@@ -838,6 +886,7 @@ router.post('/documents/:docId/send', requireAdminManager, async (req, res) => {
 
     res.json({
       success: true,
+      self_healed: selfHealed,
       document: {
         id: upd.rows[0].id,
         document_id: docId,
