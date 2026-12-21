@@ -191,3 +191,125 @@ test('resolveRecipientsForRoles: company_no_signature is NEVER invited — no si
   assert.strictEqual(signers[0].email, 'deena@example.com');
   assert.ok(!signers.some((s) => s.role === 'Company'), 'the Company role must never receive an invite');
 });
+
+// ── resolveSignersForDocument — the shared orchestration used by both
+//    /prepare (new documents) and /send's self-heal (existing documents
+//    whose signers column was left empty) ──────────────────────────────────
+// DB-backed (getRoleMappingsForTemplate/getCompanySignerConfig), so these
+// stub ../db/client's query() before re-requiring the module fresh, the
+// same require.cache-swap convention test/reminderDiagnosticsRoute.test.js
+// already uses for lib/rbac.
+
+const path = require('path');
+const ROOT = path.join(__dirname, '..');
+
+function stubDbClient(queryImpl) {
+  const p = require.resolve(path.join(ROOT, 'db/client'));
+  const prev = require.cache[p];
+  delete require.cache[p];
+  require.cache[p] = { id: p, filename: p, loaded: true, exports: { query: queryImpl } };
+  delete require.cache[require.resolve(path.join(ROOT, 'lib/signnowRoleMapping'))];
+  const fresh = require(path.join(ROOT, 'lib/signnowRoleMapping'));
+  return {
+    resolveSignersForDocument: fresh.resolveSignersForDocument,
+    restore: () => {
+      if (prev) require.cache[p] = prev; else delete require.cache[p];
+      delete require.cache[require.resolve(path.join(ROOT, 'lib/signnowRoleMapping'))];
+    },
+  };
+}
+
+test('resolveSignersForDocument: no live roles at all -> no_live_roles, never throws, never queries the DB', async () => {
+  let queried = false;
+  const { resolveSignersForDocument, restore } = stubDbClient(async () => { queried = true; return { rows: [] }; });
+  try {
+    const out = await resolveSignersForDocument({ liveRoles: [], templateId: 't1', lead: {} });
+    assert.strictEqual(out.roleMappingStatus, 'no_live_roles');
+    assert.deepStrictEqual(out.signers, []);
+    assert.strictEqual(queried, false);
+  } finally {
+    restore();
+  }
+});
+
+test('resolveSignersForDocument: the Bruce Nelson production shape — Company/Customer roles already fully mapped, lead has an email -> resolves the real customer signer, Company never invited', async () => {
+  const { resolveSignersForDocument, restore } = stubDbClient(async (sql) => {
+    if (sql.includes('FROM signnow_template_role_mappings')) {
+      return { rows: [
+        { signnow_role_name: 'Company', display_label: 'Company', crm_role: 'company_no_signature' },
+        { signnow_role_name: 'Customer', display_label: 'Customer', crm_role: 'customer' },
+      ] };
+    }
+    if (sql.includes('FROM signnow_company_signer')) return { rows: [] };
+    throw new Error(`unexpected query: ${sql}`);
+  });
+  try {
+    const liveRoles = [{ name: 'Company', signing_order: '1' }, { name: 'Customer', signing_order: '1' }];
+    const lead = { first_name: 'Bruce', last_name: 'Nelson', email: 'bnelson22@socal.rr.com' };
+    const out = await resolveSignersForDocument({ liveRoles, templateId: '893078...', lead });
+    assert.strictEqual(out.roleMappingStatus, 'fully_configured');
+    assert.strictEqual(out.signers.length, 1, 'only the customer is invited — Company (company_no_signature) is never a signer');
+    assert.strictEqual(out.signers[0].email, 'bnelson22@socal.rr.com');
+    assert.strictEqual(out.signers[0].role, 'Customer');
+    assert.deepStrictEqual(out.errors, []);
+  } finally {
+    restore();
+  }
+});
+
+test('resolveSignersForDocument: role mapping still missing a role -> unconfigured, reports exactly the unmapped role name(s), resolves zero signers', async () => {
+  const { resolveSignersForDocument, restore } = stubDbClient(async (sql) => {
+    if (sql.includes('FROM signnow_template_role_mappings')) {
+      return { rows: [{ signnow_role_name: 'Customer', display_label: 'Customer', crm_role: 'customer' }] };
+    }
+    return { rows: [] };
+  });
+  try {
+    const liveRoles = [{ name: 'Company', signing_order: '1' }, { name: 'Customer', signing_order: '1' }];
+    const out = await resolveSignersForDocument({ liveRoles, templateId: 't1', lead: { email: 'x@example.com' } });
+    assert.strictEqual(out.roleMappingStatus, 'unconfigured');
+    assert.deepStrictEqual(out.unmappedRoles, ['Company']);
+    assert.deepStrictEqual(out.signers, []);
+  } finally {
+    restore();
+  }
+});
+
+test('resolveSignersForDocument: fully configured but the lead has no email -> resolves zero signers with a clear error, never fabricates a recipient', async () => {
+  const { resolveSignersForDocument, restore } = stubDbClient(async (sql) => {
+    if (sql.includes('FROM signnow_template_role_mappings')) {
+      return { rows: [{ signnow_role_name: 'Customer', display_label: 'Customer', crm_role: 'customer' }] };
+    }
+    return { rows: [] };
+  });
+  try {
+    const liveRoles = [{ name: 'Customer', signing_order: '1' }];
+    const out = await resolveSignersForDocument({ liveRoles, templateId: 't1', lead: { first_name: 'No', last_name: 'Email', email: null } });
+    assert.strictEqual(out.roleMappingStatus, 'fully_configured');
+    assert.deepStrictEqual(out.signers, []);
+    assert.strictEqual(out.errors.length, 1);
+    assert.ok(/no email on file/.test(out.errors[0]));
+  } finally {
+    restore();
+  }
+});
+
+test('resolveSignersForDocument: a company_rep role with no configured company signer falls back to the connected SignNow account email via getUserInfo', async () => {
+  const { resolveSignersForDocument, restore } = stubDbClient(async (sql) => {
+    if (sql.includes('FROM signnow_template_role_mappings')) {
+      return { rows: [{ signnow_role_name: 'Company Rep', display_label: 'Company Rep', crm_role: 'company_rep' }] };
+    }
+    if (sql.includes('FROM signnow_company_signer')) return { rows: [] };
+    return { rows: [] };
+  });
+  try {
+    const liveRoles = [{ name: 'Company Rep', signing_order: '1' }];
+    const getUserInfo = async () => ({ email: 'yaron@ecconstructiongroup.com', full_name: 'Yaron Drilevich' });
+    const out = await resolveSignersForDocument({ liveRoles, templateId: 't1', lead: {}, getUserInfo });
+    assert.strictEqual(out.signers.length, 1);
+    assert.strictEqual(out.signers[0].email, 'yaron@ecconstructiongroup.com');
+    assert.strictEqual(out.signers[0].name, 'Yaron Drilevich');
+  } finally {
+    restore();
+  }
+});
