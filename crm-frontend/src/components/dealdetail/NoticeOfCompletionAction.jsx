@@ -24,8 +24,21 @@
 import { useState, useEffect, useCallback } from "react";
 import { signnow as railwaySignnow } from "@/api/railway";
 import * as railwaySettings from "@/api/railway/settings";
-import { FileSignature, Loader2, ExternalLink, Download, Send, AlertCircle, CheckCircle2, Clock, XCircle } from "lucide-react";
+import { FileSignature, Loader2, ExternalLink, Download, Send, AlertCircle, CheckCircle2, Clock, XCircle, Info } from "lucide-react";
 import { useToast } from "@/components/ui/use-toast";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
+
+// Plain 'YYYY-MM-DD' extraction for a <input type="date"> value — mirrors
+// lib/dealTimeline.js#dateOnlyLiteral on the backend: a DATE column (e.g.
+// deals.work_end_date) has no time-of-day to convert, so this deliberately
+// never constructs a timezone-aware Date object, just reads the Y-M-D
+// digits straight out of whatever ISO-shaped string/Date the API returned.
+function dateOnlyLiteral(v) {
+  if (!v) return "";
+  const iso = v instanceof Date ? v.toISOString() : String(v);
+  const m = iso.match(/^(\d{4}-\d{2}-\d{2})/);
+  return m ? m[1] : "";
+}
 
 // signnow_documents.status -> one of exactly four required states.
 // 'needs_review' and 'declined' both report as 'failed' — both require a
@@ -54,6 +67,10 @@ export default function NoticeOfCompletionAction({ lead, deal, onChanged, classN
   const [showForm, setShowForm] = useState(false);
   const [completionDate, setCompletionDate] = useState("");
   const [jobDescription, setJobDescription] = useState("");
+  // Tracks whether jobDescription came from a genuine scope-of-work
+  // (deal.description) vs. a fallback (project type / deal name) — used
+  // only to show a "review this" hint; never changes what gets sent.
+  const [jobDescriptionIsFallback, setJobDescriptionIsFallback] = useState(false);
   const [creating, setCreating] = useState(false);
   const [sending, setSending] = useState(false);
   const [opening, setOpening] = useState(false);
@@ -111,12 +128,27 @@ export default function NoticeOfCompletionAction({ lead, deal, onChanged, classN
       });
       toast({
         title: 'Completion Form prepared',
-        description: `"${result.document?.document_name || 'Notice of Completion'}" created. Preview it, then click Send for Signature when ready.`,
+        description: `"${result.document?.document_name || 'Notice of Completion'}" created — opening preview now.`,
         duration: 5000,
       });
       setShowForm(false);
       await loadDoc();
       onChanged?.();
+      // Auto-open the populated preview right away — "one simple workflow"
+      // (create -> preview -> review/edit -> send), rather than requiring a
+      // second click to see what was just built. Uses the freshly-returned
+      // document_id directly rather than waiting on `doc` state (which
+      // hasn't necessarily re-rendered yet at this point in the same tick).
+      const freshDocId = result.document?.document_id;
+      if (freshDocId) {
+        try {
+          const { url } = await railwaySignnow.getOpenLink(freshDocId);
+          window.open(url, '_blank', 'noopener,noreferrer');
+        } catch {
+          // Non-fatal — the document was created successfully either way;
+          // the admin can still click Preview manually below.
+        }
+      }
     } catch (e) {
       if (e.data?.error === 'duplicate') {
         toast({ title: 'A Completion Form already exists for this project', variant: 'destructive', duration: 5000 });
@@ -218,8 +250,15 @@ export default function NoticeOfCompletionAction({ lead, deal, onChanged, classN
         {!doc && !showForm && (
           <button
             onClick={() => {
-              setCompletionDate(new Date().toISOString().slice(0, 10));
-              setJobDescription(deal?.description || "");
+              // Auto-populate from the deal's REAL data — never "today" for
+              // a completion date (left blank, requiring an explicit pick,
+              // when the deal has no work_end_date yet) and never a blank
+              // job description when a real fallback exists (project_type,
+              // then the deal's own name — every deal has one).
+              setCompletionDate(dateOnlyLiteral(deal?.work_end_date));
+              const description = deal?.description || deal?.project_type || deal?.name || "";
+              setJobDescription(description);
+              setJobDescriptionIsFallback(!deal?.description);
               setShowForm(true);
             }}
             disabled={!lead?.email}
@@ -283,47 +322,84 @@ export default function NoticeOfCompletionAction({ lead, deal, onChanged, classN
         )}
       </div>
 
-      {showForm && (
-        <div className="mt-2 bg-slate-900 border border-amber-500/40 rounded-lg p-3 space-y-2.5 max-w-sm">
-          <label className="block text-[11px] font-semibold text-slate-300">Project Completion Date</label>
-          <input
-            type="date"
-            value={completionDate}
-            onChange={(e) => setCompletionDate(e.target.value)}
-            className="w-full border border-slate-600 rounded-lg px-2.5 py-2 text-xs font-medium text-slate-900 bg-white focus:outline-none focus:border-amber-400"
-          />
-          <label className="block text-[11px] font-semibold text-slate-300">Job / Scope of Work Description</label>
-          <textarea
-            value={jobDescription}
-            onChange={(e) => setJobDescription(e.target.value)}
-            placeholder="Describe the completed work..."
-            rows={2}
-            className="w-full border border-slate-600 rounded-lg px-2.5 py-2 text-xs font-medium text-slate-900 bg-white focus:outline-none focus:border-amber-400 resize-none"
-          />
-          {!lead?.email && (
-            <p className="text-[10px] text-amber-400 font-semibold flex items-center gap-1">
-              <AlertCircle className="w-3 h-3" /> No email on this lead — add an email before preparing
-            </p>
-          )}
-          <div className="flex gap-2">
-            <button
-              onClick={handleCreate}
-              disabled={creating || !lead?.email || !completionDate}
-              className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-bold text-slate-900 bg-amber-400 hover:bg-amber-300 disabled:opacity-50 rounded-lg transition-colors"
-            >
-              {creating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FileSignature className="w-3.5 h-3.5" />}
-              {creating ? 'Creating...' : 'Create'}
-            </button>
+      <Dialog open={showForm} onOpenChange={(open) => { if (!creating) setShowForm(open); }}>
+        <DialogContent className="sm:max-w-xl">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <FileSignature className="w-5 h-5 text-amber-600" /> Send Notice of Completion
+            </DialogTitle>
+            <DialogDescription>
+              Every available field below is already populated from this project's CRM record. Review, edit if needed, then click Create — you'll preview the completed document before anything is sent.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-4">
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1.5 text-sm">
+              <div><span className="text-slate-500">Customer:</span> <span className="font-semibold text-slate-800">{`${lead?.first_name || ''} ${lead?.last_name || ''}`.trim() || '—'}</span></div>
+              <div><span className="text-slate-500">Email:</span> <span className="font-semibold text-slate-800">{lead?.email || '—'}</span></div>
+              <div className="sm:col-span-2"><span className="text-slate-500">Project Address:</span> <span className="font-semibold text-slate-800">{[lead?.property_address, lead?.city, lead?.state, lead?.zip].filter(Boolean).join(', ') || '—'}</span></div>
+            </div>
+
+            <div>
+              <label className="block text-sm font-semibold text-slate-700 mb-1">
+                Project Completion Date {!completionDate && <span className="text-red-500">*</span>}
+              </label>
+              <input
+                type="date"
+                value={completionDate}
+                onChange={(e) => setCompletionDate(e.target.value)}
+                className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm font-medium text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500"
+              />
+              {!completionDate && (
+                <p className="text-xs text-amber-600 font-medium mt-1 flex items-center gap-1">
+                  <AlertCircle className="w-3 h-3" /> This project has no completion date on file yet — pick the actual date; it is never defaulted to today.
+                </p>
+              )}
+            </div>
+
+            <div>
+              <label className="block text-sm font-semibold text-slate-700 mb-1">Job / Scope of Work Description</label>
+              <textarea
+                value={jobDescription}
+                onChange={(e) => { setJobDescription(e.target.value); setJobDescriptionIsFallback(false); }}
+                placeholder="Describe the completed work..."
+                rows={3}
+                className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm font-medium text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500 resize-none"
+              />
+              {jobDescriptionIsFallback && jobDescription && (
+                <p className="text-xs text-blue-600 font-medium mt-1 flex items-center gap-1">
+                  <Info className="w-3 h-3" /> No detailed scope of work is on file for this project — this was filled in from the project type/name. Review and edit if a more specific description is wanted.
+                </p>
+              )}
+            </div>
+
+            {!lead?.email && (
+              <p className="text-sm text-red-600 font-semibold flex items-center gap-1.5 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                <AlertCircle className="w-4 h-4 flex-shrink-0" /> This lead has no email on file — add one before this can be prepared.
+              </p>
+            )}
+          </div>
+
+          <DialogFooter>
             <button
               onClick={() => setShowForm(false)}
               disabled={creating}
-              className="px-3 py-2 text-xs font-semibold text-slate-300 hover:text-white rounded-lg transition-colors"
+              className="px-4 py-2 text-sm font-semibold text-slate-600 hover:text-slate-900 rounded-lg transition-colors disabled:opacity-50"
             >
               Cancel
             </button>
-          </div>
-        </div>
-      )}
+            <button
+              onClick={handleCreate}
+              disabled={creating || !lead?.email || !completionDate}
+              title={!completionDate ? 'Pick the project completion date first' : undefined}
+              className="flex items-center justify-center gap-1.5 px-4 py-2 text-sm font-bold text-white bg-amber-500 hover:bg-amber-600 disabled:opacity-50 rounded-lg transition-colors"
+            >
+              {creating ? <Loader2 className="w-4 h-4 animate-spin" /> : <FileSignature className="w-4 h-4" />}
+              {creating ? 'Creating...' : 'Create & Preview'}
+            </button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
