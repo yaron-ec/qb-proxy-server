@@ -43,8 +43,8 @@ vi.mock('@/api/railway/settings', () => ({
 const toastSpy = vi.fn();
 vi.mock('@/components/ui/use-toast', () => ({ useToast: () => ({ toast: toastSpy }) }));
 
-const LEAD = { id: 'lead-noc-1', first_name: 'Deena', last_name: 'Novak', email: 'deena@example.com' };
-const DEAL_A = { id: 'deal-aaa', description: '' };
+const LEAD = { id: 'lead-noc-1', first_name: 'Deena', last_name: 'Novak', email: 'deena@example.com', property_address: '123 Main St', city: 'San Jose', state: 'CA', zip: '95110' };
+const DEAL_A = { id: 'deal-aaa', description: '', project_type: null, name: 'Deena Novak - Kitchen', work_end_date: '2026-12-14T00:00:00.000Z' };
 const DEAL_B = { id: 'deal-bbb', description: '' };
 
 async function renderAction(props = {}) {
@@ -110,18 +110,24 @@ describe('NoticeOfCompletionAction — create/preview/send', () => {
     listDocuments.mockResolvedValue({ documents: [] });
   });
 
-  it('opens a Completion Date + Job Description form and calls /prepare with deal_id + field_overrides, never auto-sending', async () => {
-    prepareFromTemplate.mockResolvedValue({ document: { document_name: 'Deena Novak - Notice of Completion', deal_id: DEAL_A.id }, prefilled_fields: 5 });
+  it('pre-populates Completion Date from the deal\'s own work_end_date (never "today"), and Job Description from project_type/name when no description exists, then calls /prepare with deal_id + field_overrides, never auto-sending', async () => {
+    prepareFromTemplate.mockResolvedValue({ document: { document_name: 'Deena Novak - Notice of Completion', document_id: 'doc-fresh', deal_id: DEAL_A.id }, prefilled_fields: 5 });
+    getOpenLink.mockResolvedValue({ url: 'https://app.signnow.com/editor/doc-fresh' });
+    window.open = vi.fn();
     await renderAction({ deal: DEAL_A });
 
     fireEvent.click(await screen.findByText('Send Completion Form'));
-    const dateInput = await screen.findByDisplayValue(new Date().toISOString().slice(0, 10));
+    // DEAL_A has work_end_date = 2026-12-14 -> auto-populated, never today.
+    const dateInput = await screen.findByDisplayValue('2026-12-14');
     expect(dateInput).toBeTruthy();
+    // DEAL_A has no description and no project_type -> falls back to its own name.
+    expect(await screen.findByDisplayValue('Deena Novak - Kitchen')).toBeTruthy();
+    expect(screen.getByText(/no detailed scope of work is on file/i)).toBeTruthy();
 
     fireEvent.change(screen.getByPlaceholderText(/describe the completed work/i), {
       target: { value: 'Full kitchen remodel completed per contract.' },
     });
-    fireEvent.click(screen.getByText('Create'));
+    fireEvent.click(screen.getByText('Create & Preview'));
 
     await waitFor(() => expect(prepareFromTemplate).toHaveBeenCalled());
     const [leadId, body] = prepareFromTemplate.mock.calls[0];
@@ -130,9 +136,30 @@ describe('NoticeOfCompletionAction — create/preview/send', () => {
     expect(body.deal_id).toBe(DEAL_A.id);
     expect(body.send_invite).toBe(false);
     expect(body.field_overrides).toEqual({
-      completion_date: new Date().toISOString().slice(0, 10),
+      completion_date: '2026-12-14',
       job_description: 'Full kitchen remodel completed per contract.',
     });
+    // The preview opens automatically right after a successful create —
+    // "one simple workflow," no second click needed to see the result.
+    await waitFor(() => expect(getOpenLink).toHaveBeenCalledWith('doc-fresh'));
+    expect(window.open).toHaveBeenCalledWith('https://app.signnow.com/editor/doc-fresh', '_blank', 'noopener,noreferrer');
+  });
+
+  it('leaves Completion Date blank (never defaults to today) and disables Create until a date is picked, when the deal has no work_end_date yet', async () => {
+    await renderAction({ deal: { id: 'deal-no-date', description: '', project_type: null, name: 'No Date Yet' } });
+    fireEvent.click(await screen.findByText('Send Completion Form'));
+
+    expect(screen.queryByDisplayValue(new Date().toISOString().slice(0, 10))).toBeNull();
+    expect(screen.getByText(/this project has no completion date on file yet/i)).toBeTruthy();
+    const createButton = screen.getByText('Create & Preview').closest('button');
+    expect(createButton.disabled).toBe(true);
+  });
+
+  it('shows no fallback hint, and pre-fills the real scope of work, when the deal already has a genuine description', async () => {
+    await renderAction({ deal: { ...DEAL_A, description: 'Full kitchen remodel completed per contract.' } });
+    fireEvent.click(await screen.findByText('Send Completion Form'));
+    expect(await screen.findByDisplayValue('Full kitchen remodel completed per contract.')).toBeTruthy();
+    expect(screen.queryByText(/no detailed scope of work is on file/i)).toBeNull();
   });
 
   it('a duplicate (409) response is handled the same way every other template duplicate already is', async () => {
@@ -142,7 +169,7 @@ describe('NoticeOfCompletionAction — create/preview/send', () => {
 
     await renderAction({ deal: DEAL_A });
     fireEvent.click(await screen.findByText('Send Completion Form'));
-    fireEvent.click(await screen.findByText('Create'));
+    fireEvent.click(await screen.findByText('Create & Preview'));
 
     await waitFor(() => expect(toastSpy).toHaveBeenCalled());
     expect(await screen.findByText('Send Completion Form')).toBeTruthy();

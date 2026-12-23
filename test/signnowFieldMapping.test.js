@@ -25,9 +25,23 @@ test('listCrmSources includes every company-identity, completion_date, and job_d
   }
 });
 
-test('job_description prefers an explicit override, falls back to deals.description, never throws when neither exists', () => {
-  assert.strictEqual(CRM_SOURCES.job_description.get({}), '');
-  assert.strictEqual(CRM_SOURCES.job_description.get({ deal: { description: 'Full kitchen remodel' } }), 'Full kitchen remodel');
+test('job_description: full fallback chain — override > deals.description > deals.project_type > deals.name > empty', () => {
+  assert.strictEqual(CRM_SOURCES.job_description.get({}), '', 'no deal/override at all -> empty, never throws');
+  assert.strictEqual(
+    CRM_SOURCES.job_description.get({ deal: { description: 'Full kitchen remodel' } }),
+    'Full kitchen remodel',
+    'a genuine scope-of-work on the deal wins over everything but an explicit override'
+  );
+  assert.strictEqual(
+    CRM_SOURCES.job_description.get({ deal: { description: null, project_type: 'Other, Fence' } }),
+    'Other, Fence',
+    'no description -> falls back to the deal\'s own project_type'
+  );
+  assert.strictEqual(
+    CRM_SOURCES.job_description.get({ deal: { description: null, project_type: null, name: 'Bruce Nelson - railing' } }),
+    'Bruce Nelson - railing',
+    'no description or project_type -> falls back to the deal\'s own name (every deal has one)'
+  );
   assert.strictEqual(
     CRM_SOURCES.job_description.get({ deal: { description: 'Stale deal text' }, overrides: { job_description: 'Fresh, rep-entered scope' } }),
     'Fresh, rep-entered scope',
@@ -58,25 +72,46 @@ test('company_* sources degrade to empty string (never throw) when no company sn
   }
 });
 
-test('completion_date reads ONLY ctx.overrides.completion_date — never defaults to "today" or any other field', () => {
-  assert.strictEqual(CRM_SOURCES.completion_date.get({}), '', 'no overrides at all -> empty, never today');
+test('completion_date: prefers an explicit override, then falls back to the deal\'s own work_end_date — never defaults to "today"', () => {
+  assert.strictEqual(CRM_SOURCES.completion_date.get({}), '', 'no deal/override at all -> empty, never today');
   assert.strictEqual(CRM_SOURCES.completion_date.get({ overrides: {} }), '');
   assert.strictEqual(CRM_SOURCES.completion_date.get({ overrides: { completion_date: '2026-12-25' } }), '2026-12-25');
+  assert.strictEqual(
+    CRM_SOURCES.completion_date.get({ deal: { work_end_date: '2026-12-14T00:00:00.000Z' } }),
+    '2026-12-14',
+    'the deal\'s real completion date auto-populates when no override is supplied'
+  );
+  assert.strictEqual(
+    CRM_SOURCES.completion_date.get({ deal: { work_end_date: '2026-12-14T00:00:00.000Z' }, overrides: { completion_date: '2026-12-20' } }),
+    '2026-12-20',
+    'an explicit override still wins over the deal\'s own work_end_date'
+  );
   // A sibling CRM_SOURCES key that DOES default to "today" must stay
   // completely independent of this one.
   assert.notStrictEqual(CRM_SOURCES.completion_date.get({}), CRM_SOURCES.today_date.get({}));
 });
 
-test('resolveMappingValues: a required mapping to completion_date is "missing" until overrides supplies it', () => {
+test('resolveMappingValues: a required mapping to completion_date is "missing" only when NEITHER the deal\'s work_end_date NOR an override supplies it', () => {
   const mappings = [{ signnow_field_name: 'completion_field', crm_source: 'completion_date', required: true, field_label: 'Completion Date' }];
 
-  const withoutOverride = resolveMappingValues(mappings, { lead: {}, deal: {} });
-  assert.strictEqual(withoutOverride.missing.length, 1);
-  assert.strictEqual(withoutOverride.missing[0].signnow_field_name, 'completion_field');
+  const withNeither = resolveMappingValues(mappings, { lead: {}, deal: {} });
+  assert.strictEqual(withNeither.missing.length, 1);
+  assert.strictEqual(withNeither.missing[0].signnow_field_name, 'completion_field');
+
+  const withWorkEndDate = resolveMappingValues(mappings, { lead: {}, deal: { work_end_date: '2026-12-14T00:00:00.000Z' } });
+  assert.strictEqual(withWorkEndDate.missing.length, 0, 'the deal\'s real completion date satisfies the required check automatically');
+  assert.strictEqual(withWorkEndDate.resolved[0].value, '2026-12-14');
 
   const withOverride = resolveMappingValues(mappings, { lead: {}, deal: {}, overrides: { completion_date: '2026-12-25' } });
   assert.strictEqual(withOverride.missing.length, 0);
   assert.strictEqual(withOverride.resolved[0].value, '2026-12-25');
+});
+
+test('resolveMappingValues: a required mapping to job_description is essentially never "missing" — the deal\'s own name is an always-available last resort (deals.name is NOT NULL in the schema)', () => {
+  const mappings = [{ signnow_field_name: 'job_field', crm_source: 'job_description', required: true, field_label: 'Job Description' }];
+  const result = resolveMappingValues(mappings, { lead: {}, deal: { description: null, project_type: null, name: 'Bruce Nelson - railing' } });
+  assert.strictEqual(result.missing.length, 0);
+  assert.strictEqual(result.resolved[0].value, 'Bruce Nelson - railing');
 });
 
 test('resolveMappingValues: company identity mappings resolve alongside lead/deal mappings in a single ctx', () => {
