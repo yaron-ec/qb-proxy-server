@@ -18,9 +18,9 @@ const test = require('node:test');
 const assert = require('node:assert');
 const { CRM_SOURCES, listCrmSources, resolveMappingValues } = require('../lib/signnowFieldMapping');
 
-test('listCrmSources includes every company-identity, completion_date, and job_description source', () => {
+test('listCrmSources includes every company-identity, completion_date, job_description, and assigned_rep_name source', () => {
   const keys = listCrmSources().map((s) => s.key);
-  for (const k of ['company_name', 'company_address', 'company_phone', 'company_license_number', 'completion_date', 'job_description']) {
+  for (const k of ['company_name', 'company_address', 'company_phone', 'company_license_number', 'completion_date', 'job_description', 'assigned_rep_name']) {
     assert.ok(keys.includes(k), `expected ${k} in CRM_SOURCES`);
   }
 });
@@ -70,6 +70,19 @@ test('company_* sources degrade to empty string (never throw) when no company sn
     assert.strictEqual(CRM_SOURCES[key].get({}), '');
     assert.strictEqual(CRM_SOURCES[key].get({ lead: {}, deal: {} }), '');
   }
+});
+
+test('assigned_rep_name: prefers owner_display_name, falls back to owner_email, then blank — never a guessed name', () => {
+  assert.strictEqual(
+    CRM_SOURCES.assigned_rep_name.get({ lead: { owner_display_name: 'Jane Rep', owner_email: 'jane@ecconstructiongroup.com' } }),
+    'Jane Rep'
+  );
+  assert.strictEqual(
+    CRM_SOURCES.assigned_rep_name.get({ lead: { owner_display_name: null, owner_email: 'jane@ecconstructiongroup.com' } }),
+    'jane@ecconstructiongroup.com'
+  );
+  assert.strictEqual(CRM_SOURCES.assigned_rep_name.get({ lead: {} }), '');
+  assert.strictEqual(CRM_SOURCES.assigned_rep_name.get({}), '');
 });
 
 test('completion_date: prefers an explicit override, then falls back to the deal\'s own work_end_date — never defaults to "today"', () => {
