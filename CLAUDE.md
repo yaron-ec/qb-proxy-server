@@ -8395,3 +8395,31 @@ safety, and the checkpoint health-status matrix). Full existing backend
 suite re-run clean (2309 pass, 0 fail, 1 pre-existing unrelated todo)
 with this module wired into `reminderWorker.js` and
 `lib/systemHealthChecks.js`.
+
+### Follow-up (December 23, 2026): outbound address gate widened
+
+Recent bounces showed undeliverable addresses still reaching Gmail after the
+`hubspot.local` fix: a misspelled consumer domain, a domain that does not
+exist, and placeholder addresses. `lib/emailSuppression.js#isSuppressed` —
+the one gate inside `emailService.send()` every email passes through — now
+blocks, before any send attempt, and records as a suppression (lead flagged,
+queued campaign sends cancelled, follow-up sequences stopped, exactly as a
+real hard bounce):
+- `structuralInvalidReason()` (pure): the `hubspot.local` placeholder,
+  malformed addresses, reserved names (`.local`, `.test`, `.invalid`,
+  `.example`, `.localhost`, `.internal`, `example.com/net/org`) and a short,
+  explicit list of well-known misspellings of the big consumer providers
+  (the detail names the likely correction for staff).
+- `domainHasNoMailServer()`: a definitive DNS answer of "does not exist"
+  (NXDOMAIN) or "no MX and no address record", confirmed by a second
+  lookup. Timeouts/SERVFAIL fail OPEN; the big providers and our own domain
+  are never looked up; answers cached 12 h; never runs under `node --test`
+  without an injected resolver; off-switch
+  `EMAIL_DOMAIN_DNS_CHECK_DISABLED=true`.
+
+Mailbox-modification audit (same date): neither this CRM (`gmail.send` +
+`gmail.readonly`) nor the website (`gmail.send`) holds a Gmail scope that can
+move, label, archive, trash or delete mail, and no code calls
+modify/trash/delete/filter APIs. Mail found in the owner's Trash was moved
+there by something outside both codebases.
+Regression coverage: `test/emailSuppression.test.js` (+6).
