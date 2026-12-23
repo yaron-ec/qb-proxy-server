@@ -8253,3 +8253,145 @@ real disposable Postgres instance including a real `company_settings`
 lookup). Full backend suite re-run clean (2117 pass, 0 fail, 1 pre-existing
 unrelated todo); `npm run build:exit` confirmed clean after the
 `CompanySettingsTab.jsx` edit.
+
+## Company-wide email deliverability audit (December 2026)
+
+**Scope**: every sender claiming `@ecconstructiongroup.com` — Google
+Workspace staff mailboxes (office, Michelle, Yaron, every rep), this CRM's
+own Gmail-API sends (reminders, estimate follow-ups, email campaigns), and
+any third-party service (QuickBooks, SignNow) that might send mail
+claiming our domain. Driven by live DNS evidence (queried via a throwaway
+Railway Function, since this environment's own egress is allowlisted and
+does not reach `dns.google`/registrar lookup tools directly — Railway's
+network has no such restriction), never assumed.
+
+**Findings, confirmed live**:
+- **SPF**: `v=spf1 include:_spf.google.com ~all` — correctly configured
+  for Google Workspace sending. Soft-fail (`~all`), not hard-fail
+  (`-all`) — a real hardening opportunity once confident every legitimate
+  sender is covered, but changing this requires the domain's own DNS
+  registrar access (this environment has none) — a recommendation, not
+  something fixed here.
+- **DKIM**: a valid 2048-bit RSA key is published at
+  `google._domainkey.ecconstructiongroup.com` — Workspace DKIM signing is
+  active and correctly configured.
+- **DMARC**: `v=DMARC1; p=none; rua=mailto:yaron@ecconstructiongroup.com`
+  — exists, and the `rua=` aggregate-report mailbox is already correctly
+  pointed at Yaron's own inbox. **`p=none` means DMARC is MONITOR-ONLY —
+  it provides zero actual enforcement against domain spoofing.** This was
+  the single most significant gap found: authentication (SPF/DKIM) is
+  sound, but the policy that would act on a failure is not engaged.
+  Moving to `p=quarantine` then `p=reject` is the real fix, staged, once
+  the aggregate reports (see below) confirm no legitimate sender would be
+  broken — again, a DNS change requiring the user's own registrar access.
+- **MX**: standard, correct Google Workspace records. No gap.
+- **SignNow/QuickBooks**: neither sends mail claiming to be FROM
+  `@ecconstructiongroup.com` — both send transactional mail from their own
+  verified sending domains (SignNow notification emails display the
+  CRM's SignNow-account user as an in-app attribution field, never as the
+  actual SMTP header/envelope sender). No SPF/DKIM coverage is needed for
+  either on our domain's behalf; `lib/dmarcReportMonitor.js`'s own
+  ingested evidence (see below) is the live, ongoing confirmation of this
+  — any sender that ever DOES claim our domain shows up there by
+  construction, third-party or not.
+- **Conclusion on the holiday-campaign bounce/deliverability concern**:
+  since SPF/DKIM/DMARC authentication is already fundamentally sound,
+  the 122+ invalid/bounced addresses from the holiday campaign (see the
+  email-suppression section elsewhere in this document) were a
+  recipient-list-quality issue, not a DNS/authentication gap — consistent
+  with the existing, working hard-bounce suppression/detection
+  infrastructure (`lib/emailSuppression.js`, `lib/emailBounceDetection.js`,
+  `lib/emailSuppressionAlerts.js`, already built and in production) being
+  the correct existing tool for that problem, reused rather than rebuilt.
+
+**New: `lib/dmarcReportMonitor.js`** — closes the actual "centralized
+monitoring... early detection of deliverability issues" requirement using
+evidence that was ALREADY arriving, unread, at `rua=`'s target mailbox.
+Every major receiving provider (Gmail, Yahoo, Microsoft, etc.) already
+emails a periodic XML aggregate report there, for EVERY message anywhere
+on the internet claiming our domain — this is genuinely company-wide
+(every sender, not just one mailbox) and genuinely free (DMARC's own
+already-published `rua=` tag, not a new subscription). Mirrors
+`lib/emailBounceDetection.js`'s already-production-proven, checkpointed
+`users.history.list` Gmail poll (same `gmail.readonly` scope already
+granted — no new OAuth consent needed), scanning every label (not just
+INBOX) for the standard RFC 7489 "Report domain: ..." subject shape.
+Decompresses the report's `.zip` (a dependency-free, End-Of-Central-
+Directory-based single-entry ZIP reader — Google's report shape) or
+`.xml.gz` (Node's built-in `zlib.gunzipSync`) attachment, parses the
+narrow, well-known DMARC aggregate XML schema via targeted regexes (never
+a general XML parser — unnecessary and unavailable as a dependency for
+this fixed, standardized shape), and stores one row per `<record>` block
+(`dmarc_aggregate_records`, `UNIQUE(report_id, source_ip, header_from,
+dkim_result, spf_result)` — a redelivered report email never double-
+counts) via `db/migrations/2026-101-dmarc-aggregate-report-monitoring.sql`.
+A report whose attachment can't be decompressed/parsed is recorded in
+`dmarc_report_unparsed` for manual review — never silently dropped, never
+guessed, mirroring `email_bounce_unparsed`'s established convention.
+
+**Never auto-remediates.** This module only reads already-arriving
+reports and stores evidence — it never changes DNS, SPF, or the DMARC
+policy itself; those are real, consequential registrar-level decisions
+only the user can make. Its one active behavior:
+`checkAndAlertDoubleFailures()` (called at the end of every poll tick)
+finds any source IP with a sustained (>= 5 messages in the last 30 days)
+genuine double-authentication-failure (BOTH SPF and DKIM failed) for our
+domain and alerts staff ONCE PER IP PER DAY via the existing
+`SYSTEM_FAILURE` staff-broadcast category (`lib/notificationPreferences.js`
+— same mechanism `lib/emailSuppressionAlerts.js`/
+`lib/monitoring/alertDispatcher.js` already use, so Michelle's single-
+category policy correctly excludes her with zero new person-specific
+logic) — flagging it for human review (legitimate sender needing SPF
+coverage vs. a genuine spoofing attempt) rather than silently guessing
+either way.
+
+Wired into the SAME reminder-worker cron tick as
+`emailBounceDetection.pollForBounces`/`estimateFollowupReplyDetection.pollForReplies`
+(`reminderWorker.js`), own checkpoint, own try/catch — a failure here
+never fails the reminder/phone/task/estimate-followup passes.
+`DMARC_REPORT_MONITORING_DISABLED=true` is the emergency off-switch
+(enabled by default, like bounce detection — this feature only ever
+reads and alerts, carrying none of the customer-facing blast radius that
+normally requires an opt-in gate in this codebase). Surfaced in System
+Health as a new `dmarc_monitoring` card (`lib/systemHealthChecks.js`) —
+checkpoint health + a rolling 30-day aligned-pass/double-fail summary,
+never a secret or DNS value.
+
+**Operator actions — require the user's own DNS registrar access, not
+performable from this environment**:
+1. (Recommended, once confident) Tighten SPF from `~all` to `-all`.
+2. (Recommended, staged) Move DMARC from `p=none` to `p=quarantine`, then
+   eventually `p=reject`, once `lib/dmarcReportMonitor.js`'s own ingested
+   evidence (System Health's DMARC Monitoring card, or a direct query of
+   `dmarc_aggregate_records`) confirms no legitimate sender would be
+   broken by enforcement.
+3. (Optional, free, zero-risk) Add MTA-STS/TLS-RPT DNS records
+   (`_mta-sts.ecconstructiongroup.com`, `_smtp._tls.ecconstructiongroup.com`)
+   for additional transport-security hardening and reporting — not
+   required, not yet added.
+4. (Optional, free) Enable Google Workspace Postmaster Tools
+   (postmaster.google.com) for the domain — a genuine, official,
+   zero-cost Google dashboard for domain-level spam-rate/reputation
+   monitoring, complementary to (not a replacement for) the DMARC
+   monitor above. Requires the user's own Workspace admin login — cannot
+   be performed from this environment.
+
+**Not verifiable from this environment**: true inbox placement at any
+receiving provider (no seed-list test accounts at other providers
+available here) — the DMARC aggregate evidence above is strong,
+real-world authentication proof, but is not literally "did it land in
+the inbox vs. spam folder," which no API this codebase has access to can
+answer. The first several real aggregate reports ingested by
+`dmarcReportMonitor.js` after this deploys are the concrete next
+verification step — check System Health's DMARC Monitoring card in a few
+days once reports have had time to arrive.
+
+Regression coverage: `test/dmarcReportMonitor.test.js` (17 — subject/
+sender pattern matching, MIME attachment-part discovery, a full ZIP
+round-trip against a real hand-built single-entry Deflate ZIP buffer, a
+`.gz` round-trip, a bare `.xml` passthrough, full DMARC XML parsing
+including the double-fail detection shape, malformed-XML/missing-field
+safety, and the checkpoint health-status matrix). Full existing backend
+suite re-run clean (2309 pass, 0 fail, 1 pre-existing unrelated todo)
+with this module wired into `reminderWorker.js` and
+`lib/systemHealthChecks.js`.

@@ -20,6 +20,7 @@ const taskEngine = require('./lib/taskReminderEngine');
 const estimateFollowupEngine = require('./lib/estimateFollowupEngine');
 const estimateFollowupReplyDetection = require('./lib/estimateFollowupReplyDetection');
 const emailBounceDetection = require('./lib/emailBounceDetection');
+const dmarcReportMonitor = require('./lib/dmarcReportMonitor');
 const postAppointmentEstimateSync = require('./lib/postAppointmentEstimateSync');
 
 (async () => {
@@ -63,6 +64,20 @@ const postAppointmentEstimateSync = require('./lib/postAppointmentEstimateSync')
     } catch (e) {
       console.error('[reminderWorker] email bounce-detection error:', e.message);
       bouncePoll = { ok: false, error: e.message };
+    }
+
+    // Company-wide DMARC aggregate-report ingestion — reads the (already
+    // configured, pre-existing) rua= reports every major receiving
+    // provider sends to this mailbox for ANY mail claiming our domain,
+    // from any sender (Workspace staff, this CRM, or a third party).
+    // Own checkpoint, own try/catch — never sends anything itself; only
+    // records evidence and, on a sustained pattern, alerts staff.
+    let dmarcPoll = null;
+    try {
+      dmarcPoll = await dmarcReportMonitor.pollForDmarcReports({ triggeredBy: 'cron' });
+    } catch (e) {
+      console.error('[reminderWorker] dmarc report-monitor error:', e.message);
+      dmarcPoll = { ok: false, error: e.message };
     }
 
     // Automatic post-appointment QuickBooks estimate sync — one schedule
@@ -116,7 +131,7 @@ const postAppointmentEstimateSync = require('./lib/postAppointmentEstimateSync')
       estimateFollowup = { ok: false, error: e.message };
     }
 
-    console.log('[reminderWorker] done:', JSON.stringify({ appointment: apt, phone, task, replyPoll, bouncePoll, postAppointmentSync, autoEnrollment, syncRevisionEnrollment, estimateFollowup }));
+    console.log('[reminderWorker] done:', JSON.stringify({ appointment: apt, phone, task, replyPoll, bouncePoll, dmarcPoll, postAppointmentSync, autoEnrollment, syncRevisionEnrollment, estimateFollowup }));
 
     // Railway-owned production watchdog — runs after reminders in the same
     // cron tick. ONE canonical execution path (artistic-determination */15).
