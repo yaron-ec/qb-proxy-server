@@ -71,6 +71,7 @@ test('resolveCandidates (source: crm): classifies queued, duplicate, invalid, an
         // bob@example.com is unsubscribed
         return { rows: [{ email: 'bob@example.com', reason: 'unsubscribe' }] };
       }
+      if (/FROM email_hard_bounces/.test(sql)) return { rows: [] };
       throw new Error('unexpected query: ' + sql);
     },
   });
@@ -104,7 +105,8 @@ test('resolveCandidates: a hard_bounce suppression reason is reported as hard_bo
       if (/FROM leads l/.test(sql)) {
         return { rows: [{ id: 'lead-x', email: 'bounced@example.com', first_name: 'X', zip: '90210', updated_at: '2026-01-01T00:00:00Z' }] };
       }
-      return { rows: [{ email: 'bounced@example.com', reason: 'hard_bounce' }] };
+      if (/FROM email_campaign_suppressions/.test(sql)) return { rows: [{ email: 'bounced@example.com', reason: 'hard_bounce' }] };
+      return { rows: [] };
     },
   });
   const restoreG = noGoogleContacts();
@@ -122,7 +124,8 @@ test('resolveCandidates: a manual suppression reason is reported generically as 
       if (/FROM leads l/.test(sql)) {
         return { rows: [{ id: 'lead-x', email: 'manual@example.com', first_name: 'X', zip: '90210', updated_at: '2026-01-01T00:00:00Z' }] };
       }
-      return { rows: [{ email: 'manual@example.com', reason: 'manual' }] };
+      if (/FROM email_campaign_suppressions/.test(sql)) return { rows: [{ email: 'manual@example.com', reason: 'manual' }] };
+      return { rows: [] };
     },
   });
   const restoreG = noGoogleContacts();
@@ -130,6 +133,29 @@ test('resolveCandidates: a manual suppression reason is reported generically as 
     const m = freshModule();
     const { results: out } = await m.resolveCandidates({ mode: 'filter', scope: 'all_leads', source: 'crm' });
     assert.strictEqual(out[0].skipReason, 'suppressed');
+  } finally { restoreDb(); restoreG(); }
+});
+
+test('resolveCandidates: an active email_hard_bounces row suppresses even with no email_campaign_suppressions row at all (the real production gap this fix closes)', async () => {
+  const restoreDb = stub('../db/client', {
+    query: async (sql) => {
+      if (/FROM leads l/.test(sql)) {
+        return { rows: [{ id: 'lead-y', email: 'placeholder@hubspot.local', first_name: 'Y', zip: '90210', updated_at: '2026-01-01T00:00:00Z' }] };
+      }
+      if (/FROM email_campaign_suppressions/.test(sql)) return { rows: [] };
+      if (/FROM email_hard_bounces/.test(sql)) {
+        assert.match(sql, /status = 'active'/);
+        return { rows: [{ email: 'placeholder@hubspot.local', reason: 'synthetic_placeholder_domain' }] };
+      }
+      return { rows: [] };
+    },
+  });
+  const restoreG = noGoogleContacts();
+  try {
+    const m = freshModule();
+    const { results: out } = await m.resolveCandidates({ mode: 'filter', scope: 'all_leads', source: 'crm' });
+    assert.strictEqual(out[0].status, 'skipped');
+    assert.strictEqual(out[0].skipReason, 'hard_bounce');
   } finally { restoreDb(); restoreG(); }
 });
 

@@ -225,6 +225,92 @@ test('recipient build: dedups by normalized email (keeping the most recently upd
   assert.strictEqual(counts.google_count, 0); // source defaults to 'both', but no Google mailbox is configured in this test env
 });
 
+test('a lead suppressed only via email_hard_bounces (never email_campaign_suppressions) is still correctly skipped at build time — the real gap this fix closes', { skip }, async () => {
+  const hardBounceEmail = `hardbounce.${RUN}@example.com`;
+  const leadId = await makeLead({ status: 'Sold', email: hardBounceEmail });
+  await db.query(
+    `INSERT INTO email_hard_bounces (email, status, reason) VALUES ($1, 'active', 'address_not_found')`,
+    [hardBounceEmail]
+  );
+  // Deliberately NOT inserting any row into email_campaign_suppressions —
+  // this lead's only suppression evidence is the universal hard-bounce
+  // table every real send already goes through (lib/emailService.js).
+
+  const createRes = await fetch(`${base}/api/v1/email-campaigns`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${yaronToken()}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: `Hard bounce gap test ${RUN}`, subject: 'Subj', bodyHtml: '<p>x</p>', bodyText: 'x', recipientFilter: { mode: 'individual', emails: [hardBounceEmail] } }),
+  });
+  const { campaign } = await createRes.json();
+
+  const recipientsRes = await fetch(`${base}/api/v1/email-campaigns/${campaign.id}/recipients`, { headers: { Authorization: `Bearer ${yaronToken()}` } });
+  const { recipients } = await recipientsRes.json();
+  assert.strictEqual(recipients.length, 1);
+  assert.strictEqual(recipients[0].status, 'skipped', 'an email_hard_bounces-only suppression must be caught at recipient-build time, not merely at the final send call');
+  assert.strictEqual(recipients[0].skip_reason, 'hard_bounce');
+});
+
+test('a resolved (no longer active) email_hard_bounces row never suppresses a future campaign', { skip }, async () => {
+  const resolvedEmail = `resolvedbounce.${RUN}@example.com`;
+  await makeLead({ status: 'Sold', email: resolvedEmail });
+  await db.query(
+    `INSERT INTO email_hard_bounces (email, status, reason, resolved_at, resolved_by) VALUES ($1, 'resolved', 'address_not_found', NOW(), 'admin@test')`,
+    [resolvedEmail]
+  );
+
+  const createRes = await fetch(`${base}/api/v1/email-campaigns`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${yaronToken()}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: `Resolved bounce test ${RUN}`, subject: 'Subj', bodyHtml: '<p>x</p>', bodyText: 'x', recipientFilter: { mode: 'individual', emails: [resolvedEmail] } }),
+  });
+  const { campaign } = await createRes.json();
+
+  const recipientsRes = await fetch(`${base}/api/v1/email-campaigns/${campaign.id}/recipients`, { headers: { Authorization: `Bearer ${yaronToken()}` } });
+  const { recipients } = await recipientsRes.json();
+  assert.strictEqual(recipients.length, 1);
+  assert.strictEqual(recipients[0].status, 'queued', 'a RESOLVED hard bounce must never suppress a future send');
+});
+
+test('drainCampaignQueue never marks a refused-but-not-thrown send as "sent" — a production bug fix', { skip }, async () => {
+  const suppressedEmail = `racesuppressed.${RUN}@example.com`;
+  await makeLead({ status: 'Sold', email: suppressedEmail });
+
+  const createRes = await fetch(`${base}/api/v1/email-campaigns`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${yaronToken()}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: `Refused-not-thrown test ${RUN}`, subject: 'Subj', bodyHtml: '<p>x</p>', bodyText: 'x', recipientFilter: { mode: 'individual', emails: [suppressedEmail] } }),
+  });
+  const { campaign } = await createRes.json();
+  await db.query(`UPDATE email_campaigns SET status='sending', sending_started_at=NOW() WHERE id=$1`, [campaign.id]);
+
+  // Simulate the real emailService.send() suppression-return shape (it
+  // returns { ok:false, suppressed:true }, it does NOT throw) to prove
+  // the drain loop no longer blindly marks this 'sent'.
+  const restoreSend = (() => {
+    const p = require.resolve(path.join(ROOT, 'lib/emailService'));
+    const prev = require.cache[p];
+    require.cache[p] = {
+      id: p, filename: p, loaded: true,
+      exports: {
+        send: async () => ({ ok: false, idempotent: false, suppressed: true, reason: 'hard_bounce', claimId: 'fake-claim' }),
+        defaultSender: () => 'yaron@ecconstructiongroup.com',
+      },
+    };
+    delete require.cache[require.resolve(path.join(ROOT, 'lib/emailCampaignEngine'))];
+    return () => { require.cache[p] = prev; delete require.cache[require.resolve(path.join(ROOT, 'lib/emailCampaignEngine'))]; };
+  })();
+  try {
+    const swappedEngine = require(path.join(ROOT, 'lib/emailCampaignEngine'));
+    await swappedEngine.drainCampaignQueue(campaign.id);
+  } finally { restoreSend(); }
+
+  const row = (await db.query(`SELECT * FROM email_campaign_recipients WHERE campaign_id = $1`, [campaign.id])).rows[0];
+  assert.notStrictEqual(row.status, 'sent', 'a refused send must never be recorded as sent');
+  assert.strictEqual(row.status, 'skipped');
+  assert.strictEqual(row.skip_reason, 'hard_bounce');
+  assert.strictEqual(row.gmail_message_id, null);
+});
+
 // ── 3. Full send lifecycle: confirm(send_now) -> atomic send -> activity log -> completion ──
 
 test('confirm(send_now) sends to every queued recipient, logs an activity row, completes the campaign, and emails the completion notice to Yaron and Michelle', { skip }, async () => {
