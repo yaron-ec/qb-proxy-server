@@ -618,105 +618,358 @@ test('processQueuedCampaigns: acquires the lock and reports zero promoted/draine
   } finally { restore(); }
 });
 
-// ── Bounce-rate circuit breaker (December 2026) ──────────────────────────
 
-test('checkBounceRateAndMaybeSuspend: never trips below the minimum sample size, even at a 100% failure rate', async () => {
-  let updateCalled = false;
-  const restore = stubAllDeps({
-    dbQuery: async (sql) => {
-      if (/COUNT\(\*\) FILTER \(WHERE status = 'sent'\)/.test(sql)) {
-        return { rows: [{ sent_n: '1', failed_n: '4' }] }; // 4/5 failed, but well under the default min sample of 20
-      }
-      if (/UPDATE email_campaigns SET status='failed'/.test(sql)) { updateCalled = true; return { rows: [{}] }; }
-      return { rows: [] };
-    },
-  });
+// ── Campaign health circuit breaker (December 2026, strengthened) ────────
+
+function statusQuery(status, overrides = {}) {
+  // checkBounceRateAndMaybeSuspend's own SQL has no space around `=`
+  // ("id=$1"), unlike getCampaign's ("id = $1") — matched precisely
+  // rather than loosely, so a regression in either call site's exact SQL
+  // shape is caught by this test instead of silently matching anyway.
+  return (sql) => (/SELECT \* FROM email_campaigns WHERE id=\$1/.test(sql) ? { rows: [campaignRow({ status, throttle_multiplier: 1, ...overrides })] } : null);
+}
+
+function outcomeCounts({ sentN = 0, asyncBounceN = 0, preemptiveHardBounceN = 0, transportFailedN = 0 } = {}) {
+  return (sql) => (/FILTER \(WHERE status = 'sent'\)/.test(sql)
+    ? { rows: [{ sent_n: String(sentN), async_bounce_n: String(asyncBounceN), preemptive_hard_bounce_n: String(preemptiveHardBounceN), transport_failed_n: String(transportFailedN) }] }
+    : null);
+}
+
+function breakerDbStub({ status = 'sending', campaignOverrides = {}, counts = {}, updateFailedCapture, updateThrottleCapture } = {}) {
+  return async (sql, params) => {
+    const s1 = statusQuery(status, campaignOverrides)(sql);
+    if (s1) return s1;
+    const s2 = outcomeCounts(counts)(sql);
+    if (s2) return s2;
+    if (/UPDATE email_campaigns SET status='failed', failure_reason=\$2 WHERE id=\$1 AND status='sending'/.test(sql)) {
+      if (updateFailedCapture) updateFailedCapture(params);
+      return { rows: [campaignRow({ status: 'failed', failure_reason: params[1] })] };
+    }
+    if (/UPDATE email_campaigns SET throttle_multiplier=\$2/.test(sql)) {
+      if (updateThrottleCapture) updateThrottleCapture(params);
+      return { rows: [campaignRow({ status: 'sending', throttle_multiplier: params[1] })] };
+    }
+    return { rows: [] };
+  };
+}
+
+test('checkBounceRateAndMaybeSuspend: a non-sending campaign (already cancelled/completed/suspended) is always a no-op', async () => {
+  const restore = stubAllDeps({ dbQuery: breakerDbStub({ status: 'completed' }) });
   try {
     const m = freshModule();
-    const suspended = await m.checkBounceRateAndMaybeSuspend('campaign-1');
-    assert.strictEqual(suspended, false);
-    assert.strictEqual(updateCalled, false);
+    const result = await m.checkBounceRateAndMaybeSuspend('c1');
+    assert.strictEqual(result.action, 'none');
   } finally { restore(); }
 });
 
-test('checkBounceRateAndMaybeSuspend: stays below threshold with a healthy failure rate at a large sample, never suspends', async () => {
-  let updateCalled = false;
-  const restore = stubAllDeps({
-    dbQuery: async (sql) => {
-      if (/COUNT\(\*\) FILTER \(WHERE status = 'sent'\)/.test(sql)) {
-        return { rows: [{ sent_n: '95', failed_n: '5' }] }; // 5% failure, well under the 30% default threshold
-      }
-      if (/UPDATE email_campaigns SET status='failed'/.test(sql)) { updateCalled = true; return { rows: [{}] }; }
-      return { rows: [] };
-    },
-  });
+test('checkBounceRateAndMaybeSuspend: hard-bounce rate below both the minimum sample and the absolute-count safeguards never trips, even at a high percentage', async () => {
+  const restore = stubAllDeps({ dbQuery: breakerDbStub({ counts: { sentN: 1, preemptiveHardBounceN: 2 } }) }); // 2/3 = 67%, but well under the min sample (50) and the absolute warn count (3)
   try {
     const m = freshModule();
-    const suspended = await m.checkBounceRateAndMaybeSuspend('campaign-1');
-    assert.strictEqual(suspended, false);
-    assert.strictEqual(updateCalled, false);
+    const result = await m.checkBounceRateAndMaybeSuspend('c1');
+    assert.strictEqual(result.action, 'none');
   } finally { restore(); }
 });
 
-test('checkBounceRateAndMaybeSuspend: trips once the failure rate crosses the threshold past the minimum sample, sets status=failed with a reason, and alerts the protected admins directly', async () => {
+test('checkBounceRateAndMaybeSuspend: the absolute hard-bounce WARN count (3) trips a throttle even far below the minimum sample size', async () => {
+  let throttleParams = null;
   const sentEmails = [];
-  let updateParams = null;
   const restore = stubAllDeps({
-    dbQuery: async (sql, params) => {
-      if (/COUNT\(\*\) FILTER \(WHERE status = 'sent'\)/.test(sql)) {
-        return { rows: [{ sent_n: '14', failed_n: '6' }] }; // 20 attempted, 30% failed — exactly at the default threshold
-      }
-      if (/UPDATE email_campaigns SET status='failed'/.test(sql)) {
-        updateParams = params;
-        return { rows: [{ id: 'campaign-1', name: 'Test Campaign' }] };
-      }
-      return { rows: [] };
-    },
-    emailServiceOverrides: {
-      send: async (args) => { sentEmails.push(args); return { ok: true, gmailMessageId: 'alert-1' }; },
-    },
+    dbQuery: breakerDbStub({ counts: { sentN: 7, preemptiveHardBounceN: 3 }, updateThrottleCapture: (p) => { throttleParams = p; } }),
+    emailServiceOverrides: { send: async (args) => { sentEmails.push(args); return { ok: true, gmailMessageId: 'm1' }; } },
   });
   try {
     const m = freshModule();
-    const suspended = await m.checkBounceRateAndMaybeSuspend('campaign-1');
-    assert.strictEqual(suspended, true);
-    assert.strictEqual(updateParams[0], 'campaign-1');
-    assert.match(updateParams[1], /auto_suspended_high_failure_rate/);
-    assert.match(updateParams[1], /6\/20/);
+    const result = await m.checkBounceRateAndMaybeSuspend('c1');
+    assert.strictEqual(result.action, 'warn');
+    assert.strictEqual(result.throttleMultiplier, 2);
+    assert.strictEqual(throttleParams[0], 'c1');
+    assert.strictEqual(throttleParams[1], 2);
     assert.strictEqual(sentEmails.length, 1);
-    assert.match(sentEmails[0].subject, /auto-suspended/i);
-    assert.deepStrictEqual([...sentEmails[0].to].sort(), ['michelle@ecconstructiongroup.com', 'yaron@ecconstructiongroup.com']);
+    assert.match(sentEmails[0].subject, /warning/i);
   } finally { restore(); }
 });
 
-test('checkBounceRateAndMaybeSuspend: a DB error in the breaker itself is swallowed, never thrown, never blocks the send loop', async () => {
+test('checkBounceRateAndMaybeSuspend: the absolute hard-bounce SUSPEND count (10) trips suspension even far below the minimum sample size', async () => {
+  let failedParams = null;
+  const restore = stubAllDeps({
+    dbQuery: breakerDbStub({ counts: { sentN: 5, preemptiveHardBounceN: 10 }, updateFailedCapture: (p) => { failedParams = p; } }),
+  });
+  try {
+    const m = freshModule();
+    const result = await m.checkBounceRateAndMaybeSuspend('c1');
+    assert.strictEqual(result.action, 'suspend');
+    assert.match(failedParams[1], /auto_suspended_hard_bounce_rate/);
+    assert.match(failedParams[1], /10\/15/);
+  } finally { restore(); }
+});
+
+test('checkBounceRateAndMaybeSuspend: a 2% confirmed hard-bounce rate at a real sample size trips a WARNING + throttle, never a suspension', async () => {
+  // 50 sent + 1 hard bounce (async) = 51 attempted, 1/51 ≈ 1.96%... use 2/100 for a clean 2%
+  const restore = stubAllDeps({ dbQuery: breakerDbStub({ counts: { sentN: 98, asyncBounceN: 2 } }) });
+  try {
+    const m = freshModule();
+    const result = await m.checkBounceRateAndMaybeSuspend('c1');
+    assert.strictEqual(result.action, 'warn');
+  } finally { restore(); }
+});
+
+test('checkBounceRateAndMaybeSuspend: a 5% confirmed hard-bounce rate at a real sample size trips SUSPENSION', async () => {
+  const restore = stubAllDeps({ dbQuery: breakerDbStub({ counts: { sentN: 95, asyncBounceN: 5 } }) });
+  try {
+    const m = freshModule();
+    const result = await m.checkBounceRateAndMaybeSuspend('c1');
+    assert.strictEqual(result.action, 'suspend');
+    assert.match(result.reason, /auto_suspended_hard_bounce_rate/);
+  } finally { restore(); }
+});
+
+test('checkBounceRateAndMaybeSuspend: a reconstructed 26% hard-bounce rate (the holiday campaign\'s own reference point) trips SUSPENSION well before reaching anywhere near that level', async () => {
+  const restore = stubAllDeps({ dbQuery: breakerDbStub({ counts: { sentN: 74, asyncBounceN: 26 } }) }); // 26/100 = 26%, far past the 5% suspend threshold
+  try {
+    const m = freshModule();
+    const result = await m.checkBounceRateAndMaybeSuspend('c1');
+    assert.strictEqual(result.action, 'suspend');
+  } finally { restore(); }
+});
+
+test('checkBounceRateAndMaybeSuspend: a healthy campaign with zero hard bounces at a large sample never trips', async () => {
+  const restore = stubAllDeps({ dbQuery: breakerDbStub({ counts: { sentN: 500 } }) });
+  try {
+    const m = freshModule();
+    const result = await m.checkBounceRateAndMaybeSuspend('c1');
+    assert.strictEqual(result.action, 'none');
+  } finally { restore(); }
+});
+
+test('checkBounceRateAndMaybeSuspend: a run of 5 consecutive transport failures trips suspension immediately as "abnormal provider rejection", independent of any hard-bounce count', async () => {
+  let failedParams = null;
+  const restore = stubAllDeps({ dbQuery: breakerDbStub({ counts: { sentN: 2 }, updateFailedCapture: (p) => { failedParams = p; } }) });
+  try {
+    const m = freshModule();
+    const result = await m.checkBounceRateAndMaybeSuspend('c1', { consecutiveFailures: 5 });
+    assert.strictEqual(result.action, 'suspend');
+    assert.match(failedParams[1], /auto_suspended_provider_rejection/);
+  } finally { restore(); }
+});
+
+test('checkBounceRateAndMaybeSuspend: 4 consecutive transport failures does not yet trip the provider-rejection check', async () => {
+  const restore = stubAllDeps({ dbQuery: breakerDbStub({ counts: { sentN: 2 } }) });
+  try {
+    const m = freshModule();
+    const result = await m.checkBounceRateAndMaybeSuspend('c1', { consecutiveFailures: 4 });
+    assert.strictEqual(result.action, 'none');
+  } finally { restore(); }
+});
+
+test('checkBounceRateAndMaybeSuspend: the generic 30% transport-failure-rate check (a distinct signal from hard bounces) still trips suspension at its own sample size', async () => {
+  const restore = stubAllDeps({ dbQuery: breakerDbStub({ counts: { sentN: 14, transportFailedN: 6 } }) }); // 20 attempted, 30% transport-failed
+  try {
+    const m = freshModule();
+    const result = await m.checkBounceRateAndMaybeSuspend('c1');
+    assert.strictEqual(result.action, 'suspend');
+    assert.match(result.reason, /auto_suspended_high_failure_rate/);
+  } finally { restore(); }
+});
+
+test('checkBounceRateAndMaybeSuspend: never bumps throttle past the configured maximum multiplier', async () => {
+  let throttleUpdateAttempted = false;
+  const restore = stubAllDeps({
+    dbQuery: breakerDbStub({ campaignOverrides: { throttle_multiplier: 8 }, counts: { sentN: 7, preemptiveHardBounceN: 3 }, updateThrottleCapture: () => { throttleUpdateAttempted = true; } }),
+  });
+  try {
+    const m = freshModule();
+    const result = await m.checkBounceRateAndMaybeSuspend('c1');
+    assert.strictEqual(result.action, 'none');
+    assert.strictEqual(throttleUpdateAttempted, false);
+  } finally { restore(); }
+});
+
+test('checkBounceRateAndMaybeSuspend: a DB error anywhere in the breaker is swallowed, never thrown, never blocks the send loop', async () => {
   const restore = stubAllDeps({ dbQuery: async () => { throw new Error('transient db hiccup'); } });
   try {
     const m = freshModule();
-    const suspended = await m.checkBounceRateAndMaybeSuspend('campaign-1');
-    assert.strictEqual(suspended, false);
+    const result = await m.checkBounceRateAndMaybeSuspend('c1');
+    assert.strictEqual(result.action, 'none');
   } finally { restore(); }
 });
 
-test('checkBounceRateAndMaybeSuspend: a skipped (suppressed/invalid/hard_bounce) outcome never counts toward the failure side of the ratio — only genuine send failures do', async () => {
-  // drainCampaignQueue itself never increments the 'failed' DB status for
-  // a pre-emptively skipped recipient (it uses status='skipped' instead) —
-  // this test locks in that the breaker's own query only ever counts rows
-  // genuinely marked 'failed', confirming skips can never trigger it.
-  let sawQuery = false;
+// ── Asynchronous (post-acceptance) bounce association ────────────────────
+
+test('recordAsyncBounceForCampaign: marks the most recent sent recipient row bounced and re-checks that campaign\'s health', async () => {
+  let updateParams = null;
+  let healthCheckedCampaignId = null;
+  const restore = stubAllDeps({
+    dbQuery: async (sql, params) => {
+      if (/UPDATE email_campaign_recipients r SET status = 'bounced'/.test(sql)) {
+        updateParams = params;
+        return { rows: [{ campaign_id: 'campaign-xyz' }] };
+      }
+      return statusQuery('completed')(sql) || outcomeCounts({})(sql) || { rows: [] };
+    },
+  });
+  try {
+    const m = freshModule();
+    const touched = await m.recordAsyncBounceForCampaign('Bounced@Example.com', { reason: 'address_not_found' });
+    assert.deepStrictEqual(touched, ['campaign-xyz']);
+    assert.strictEqual(updateParams[0], 'bounced@example.com');
+    assert.strictEqual(updateParams[1], 'address_not_found');
+  } finally { restore(); }
+});
+
+test('recordAsyncBounceForCampaign: a bounce matching no recent sent recipient row is a safe no-op', async () => {
+  const restore = stubAllDeps({ dbQuery: async () => ({ rows: [] }) });
+  try {
+    const m = freshModule();
+    const touched = await m.recordAsyncBounceForCampaign('nobody@nowhere.com');
+    assert.deepStrictEqual(touched, []);
+  } finally { restore(); }
+});
+
+test('recordAsyncBounceForCampaign: an empty/missing email never queries the database at all', async () => {
+  let queried = false;
+  const restore = stubAllDeps({ dbQuery: async () => { queried = true; return { rows: [] }; } });
+  try {
+    const m = freshModule();
+    await m.recordAsyncBounceForCampaign('');
+    await m.recordAsyncBounceForCampaign(null);
+    assert.strictEqual(queried, false);
+  } finally { restore(); }
+});
+
+test('recordAsyncBounceForCampaign: a DB error is swallowed, never thrown', async () => {
+  const restore = stubAllDeps({ dbQuery: async () => { throw new Error('boom'); } });
+  try {
+    const m = freshModule();
+    const touched = await m.recordAsyncBounceForCampaign('x@y.com');
+    assert.deepStrictEqual(touched, []);
+  } finally { restore(); }
+});
+
+// ── Inter-batch cooldown ("controlled batches with time to detect
+// emerging problems") ────────────────────────────────────────────────────
+
+test('drainCampaignQueue: a campaign\'s very first batch proceeds immediately (last_batch_sent_at is NULL)', async () => {
+  let claimAttempted = false;
   const restore = stubAllDeps({
     dbQuery: async (sql) => {
-      if (/COUNT\(\*\) FILTER \(WHERE status = 'sent'\)/.test(sql)) {
-        sawQuery = true;
-        assert.doesNotMatch(sql, /'skipped'/);
-        return { rows: [{ sent_n: '5', failed_n: '0' }] };
+      if (/SELECT \* FROM email_campaigns WHERE id = \$1/.test(sql)) return { rows: [campaignRow({ status: 'sending', throttle_multiplier: 1, last_batch_sent_at: null })] };
+      if (/SELECT id FROM email_campaign_recipients WHERE campaign_id = \$1 AND status = 'queued'/.test(sql)) { claimAttempted = true; return { rows: [] }; }
+      if (/COUNT\(\*\)::int AS n/.test(sql)) return { rows: [{ n: 0 }] };
+      return { rows: [] };
+    },
+  });
+  try {
+    const m = freshModule();
+    const result = await m.drainCampaignQueue('c1');
+    assert.strictEqual(result.waiting, undefined);
+    assert.strictEqual(claimAttempted, true);
+  } finally { restore(); }
+});
+
+test('drainCampaignQueue: a second batch within the cooldown window is held — no recipient is even looked up', async () => {
+  let claimAttempted = false;
+  const restore = stubAllDeps({
+    dbQuery: async (sql) => {
+      if (/SELECT \* FROM email_campaigns WHERE id = \$1/.test(sql)) return { rows: [campaignRow({ status: 'sending', throttle_multiplier: 1, last_batch_sent_at: new Date().toISOString() })] };
+      if (/SELECT id FROM email_campaign_recipients WHERE campaign_id = \$1 AND status = 'queued'/.test(sql)) { claimAttempted = true; return { rows: [] }; }
+      return { rows: [] };
+    },
+  });
+  try {
+    const m = freshModule();
+    const result = await m.drainCampaignQueue('c1');
+    assert.strictEqual(result.waiting, true);
+    assert.ok(result.nextBatchAllowedAt);
+    assert.strictEqual(claimAttempted, false);
+  } finally { restore(); }
+});
+
+test('drainCampaignQueue: a batch well past the cooldown window (and a higher throttle multiplier) proceeds', async () => {
+  let claimAttempted = false;
+  const longAgo = new Date(Date.now() - 20 * 60 * 1000).toISOString(); // 20 min ago, past the default 15-min cooldown at multiplier 1
+  const restore = stubAllDeps({
+    dbQuery: async (sql) => {
+      if (/SELECT \* FROM email_campaigns WHERE id = \$1/.test(sql)) return { rows: [campaignRow({ status: 'sending', throttle_multiplier: 1, last_batch_sent_at: longAgo })] };
+      if (/SELECT id FROM email_campaign_recipients WHERE campaign_id = \$1 AND status = 'queued'/.test(sql)) { claimAttempted = true; return { rows: [] }; }
+      if (/COUNT\(\*\)::int AS n/.test(sql)) return { rows: [{ n: 0 }] };
+      return { rows: [] };
+    },
+  });
+  try {
+    const m = freshModule();
+    const result = await m.drainCampaignQueue('c1');
+    assert.strictEqual(result.waiting, undefined);
+    assert.strictEqual(claimAttempted, true);
+  } finally { restore(); }
+});
+
+test('drainCampaignQueue: the SAME 20-minutes-ago timestamp is held when throttle_multiplier is 2 (cooldown scales with throttling)', async () => {
+  let claimAttempted = false;
+  const twentyMinAgo = new Date(Date.now() - 20 * 60 * 1000).toISOString(); // past 15min*1 but not past 15min*2=30min
+  const restore = stubAllDeps({
+    dbQuery: async (sql) => {
+      if (/SELECT \* FROM email_campaigns WHERE id = \$1/.test(sql)) return { rows: [campaignRow({ status: 'sending', throttle_multiplier: 2, last_batch_sent_at: twentyMinAgo })] };
+      if (/SELECT id FROM email_campaign_recipients WHERE campaign_id = \$1 AND status = 'queued'/.test(sql)) { claimAttempted = true; return { rows: [] }; }
+      return { rows: [] };
+    },
+  });
+  try {
+    const m = freshModule();
+    const result = await m.drainCampaignQueue('c1');
+    assert.strictEqual(result.waiting, true);
+    assert.strictEqual(claimAttempted, false);
+  } finally { restore(); }
+});
+
+// ── Human-reviewed resume ─────────────────────────────────────────────────
+
+test('resumeSuspendedCampaign: requires a non-empty review note', async () => {
+  const restore = stubAllDeps({});
+  try {
+    const m = freshModule();
+    await assert.rejects(() => m.resumeSuspendedCampaign('c1', { resumedBy: 'yaron@ecconstructiongroup.com', reviewNote: '' }), (e) => e.code === 'MISSING_REVIEW_NOTE');
+    await assert.rejects(() => m.resumeSuspendedCampaign('c1', { resumedBy: 'yaron@ecconstructiongroup.com' }), (e) => e.code === 'MISSING_REVIEW_NOTE');
+  } finally { restore(); }
+});
+
+test('resumeSuspendedCampaign: requires resumedBy', async () => {
+  const restore = stubAllDeps({});
+  try {
+    const m = freshModule();
+    await assert.rejects(() => m.resumeSuspendedCampaign('c1', { reviewNote: 'checked the list, fixed it' }), (e) => e.code === 'MISSING_RESUMED_BY');
+  } finally { restore(); }
+});
+
+test('resumeSuspendedCampaign: refuses to resume a campaign that was never suspended', async () => {
+  const restore = stubAllDeps({ dbQuery: async (sql) => (/SELECT \* FROM email_campaigns WHERE id/.test(sql) ? { rows: [campaignRow({ status: 'draft' })] } : { rows: [] }) });
+  try {
+    const m = freshModule();
+    await assert.rejects(
+      () => m.resumeSuspendedCampaign('c1', { resumedBy: 'yaron@ecconstructiongroup.com', reviewNote: 'looks fine' }),
+      (e) => e.code === 'CAMPAIGN_NOT_SUSPENDED'
+    );
+  } finally { restore(); }
+});
+
+test('resumeSuspendedCampaign: resets status to sending and throttle to 1, records who/when/why, and kicks off a drain', async () => {
+  let updateParams = null;
+  const restore = stubAllDeps({
+    dbQuery: async (sql, params) => {
+      if (/SELECT \* FROM email_campaigns WHERE id/.test(sql) && !/SET/.test(sql)) return { rows: [campaignRow({ status: 'failed', failure_reason: 'auto_suspended_hard_bounce_rate: 5/80 (6%)', throttle_multiplier: 4 })] };
+      if (/UPDATE email_campaigns SET status='sending', throttle_multiplier=1/.test(sql)) {
+        updateParams = params;
+        return { rows: [campaignRow({ status: 'sending', throttle_multiplier: 1 })] };
       }
       return { rows: [] };
     },
   });
   try {
     const m = freshModule();
-    await m.checkBounceRateAndMaybeSuspend('campaign-1');
-    assert.strictEqual(sawQuery, true);
+    const result = await m.resumeSuspendedCampaign('c1', { resumedBy: 'michelle@ecconstructiongroup.com', reviewNote: 'Confirmed the list was cleaned up; safe to continue.' });
+    assert.strictEqual(result.status, 'sending');
+    assert.strictEqual(updateParams[0], 'c1');
+    assert.strictEqual(updateParams[1], 'michelle@ecconstructiongroup.com');
+    assert.strictEqual(updateParams[2], 'Confirmed the list was cleaned up; safe to continue.');
   } finally { restore(); }
 });

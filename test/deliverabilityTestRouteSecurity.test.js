@@ -50,11 +50,6 @@ test('the default allowlist entry is the well-known port25 checker, never a wild
   assert.doesNotMatch(SOURCE, /allowlist\.includes\(to\)\s*\|\|\s*true/, 'the allowlist check must never be short-circuited to always pass');
 });
 
-test('backfill-dmarc-reports route is also registered after router.use(requireWorkerSecret), and defaults to dry-run', () => {
-  const gateIdx = SOURCE.indexOf('router.use(requireWorkerSecret)');
-  const routeIdx = SOURCE.indexOf("router.post('/diagnostics/backfill-dmarc-reports'");
-  assert.ok(routeIdx !== -1, 'expected the backfill-dmarc-reports route to exist');
-  assert.ok(routeIdx > gateIdx, 'the route must be registered after the worker-secret gate, not before it');
-  const block = SOURCE.slice(routeIdx, routeIdx + 800);
-  assert.match(block, /dryRun\s*&&\s*req\.body\.dryRun\s*===\s*false\s*\?\s*false\s*:\s*true|req\.body\.dryRun === false \? false : true/, 'expected dryRun to default to true unless explicitly set false');
+test('the temporary backfill-dmarc-reports diagnostic route has been removed now that lib/dmarcReportMonitor.js self-schedules the backfill automatically (December 2026)', () => {
+  assert.doesNotMatch(SOURCE, /backfill-dmarc-reports/, 'the manual, worker-secret-gated trigger is no longer needed -- see maybeRunScheduledBackfill');
 });

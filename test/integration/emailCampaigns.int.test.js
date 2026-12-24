@@ -77,7 +77,7 @@ async function makeLead({ status = 'New', email, zip = '90210', firstName = 'Jan
 const YARON_TOKEN_CACHE = {};
 function yaronToken() { return YARON_TOKEN_CACHE.t || (YARON_TOKEN_CACHE.t = token('admin', 'yaron@ecconstructiongroup.com')); }
 function michelleToken() { return token('admin', 'michelle@ecconstructiongroup.com'); }
-function otherAdminToken() { return token('admin', `${RUN}.someotheradmin@example.com`); }
+function otherAdminToken() { return token('admin', `${RUN}.someotheradmin@crmtest.io`); }
 
 test.before(async () => {
   if (skip) return;
@@ -123,8 +123,8 @@ test.before(async () => {
   }
   require(path.join(ROOT, 'lib/companyConfig')).invalidate();
 
-  await db.query(`INSERT INTO owners (email, display_name, is_active) VALUES ($1, 'Owner A', true) ON CONFLICT DO NOTHING`, [`${RUN}.ownerA@example.com`]);
-  ownerA = (await db.query(`SELECT id FROM owners WHERE email = $1`, [`${RUN}.ownerA@example.com`])).rows[0].id;
+  await db.query(`INSERT INTO owners (email, display_name, is_active) VALUES ($1, 'Owner A', true) ON CONFLICT DO NOTHING`, [`${RUN}.ownerA@crmtest.io`]);
+  ownerA = (await db.query(`SELECT id FROM owners WHERE email = $1`, [`${RUN}.ownerA@crmtest.io`])).rows[0].id;
   await db.query(`INSERT INTO owners (email, display_name, is_active) VALUES ($1, 'Yaron Drilevich', true) ON CONFLICT (email) DO UPDATE SET display_name = 'Yaron Drilevich'`, ['yaron@ecconstructiongroup.com']);
 
   const express = require('express');
@@ -177,13 +177,13 @@ test('an unauthenticated request is rejected before ever reaching the campaign-m
 // ── 2. Recipient building: dedup, invalid email, suppression — real rows ──
 
 test('recipient build: dedups by normalized email (keeping the most recently updated), excludes an invalid email, and honors real suppression rows', { skip }, async () => {
-  const older = await makeLead({ status: 'Sold', email: `Alice.${RUN}@Example.com`, updatedAt: '2026-01-01T00:00:00Z' });
-  const newer = await makeLead({ status: 'Sold', email: `alice.${RUN}@example.com`, updatedAt: '2026-06-01T00:00:00Z' });
-  const bounced = await makeLead({ status: 'Sold', email: `bounced.${RUN}@example.com` });
+  const older = await makeLead({ status: 'Sold', email: `Alice.${RUN}@Crmtest.io`, updatedAt: '2026-01-01T00:00:00Z' });
+  const newer = await makeLead({ status: 'Sold', email: `alice.${RUN}@crmtest.io`, updatedAt: '2026-06-01T00:00:00Z' });
+  const bounced = await makeLead({ status: 'Sold', email: `bounced.${RUN}@crmtest.io` });
   const invalid = await makeLead({ status: 'Sold', email: 'not-an-email' });
-  const notSold = await makeLead({ status: 'New', email: `notsold.${RUN}@example.com` });
+  const notSold = await makeLead({ status: 'New', email: `notsold.${RUN}@crmtest.io` });
 
-  await db.query(`INSERT INTO email_campaign_suppressions (email, reason) VALUES ($1, 'hard_bounce')`, [`bounced.${RUN}@example.com`]);
+  await db.query(`INSERT INTO email_campaign_suppressions (email, reason) VALUES ($1, 'hard_bounce')`, [`bounced.${RUN}@crmtest.io`]);
 
   const createRes = await fetch(`${base}/api/v1/email-campaigns`, {
     method: 'POST',
@@ -226,7 +226,7 @@ test('recipient build: dedups by normalized email (keeping the most recently upd
 });
 
 test('a lead suppressed only via email_hard_bounces (never email_campaign_suppressions) is still correctly skipped at build time — the real gap this fix closes', { skip }, async () => {
-  const hardBounceEmail = `hardbounce.${RUN}@example.com`;
+  const hardBounceEmail = `hardbounce.${RUN}@crmtest.io`;
   const leadId = await makeLead({ status: 'Sold', email: hardBounceEmail });
   await db.query(
     `INSERT INTO email_hard_bounces (email, status, reason) VALUES ($1, 'active', 'address_not_found')`,
@@ -251,7 +251,7 @@ test('a lead suppressed only via email_hard_bounces (never email_campaign_suppre
 });
 
 test('a resolved (no longer active) email_hard_bounces row never suppresses a future campaign', { skip }, async () => {
-  const resolvedEmail = `resolvedbounce.${RUN}@example.com`;
+  const resolvedEmail = `resolvedbounce.${RUN}@crmtest.io`;
   await makeLead({ status: 'Sold', email: resolvedEmail });
   await db.query(
     `INSERT INTO email_hard_bounces (email, status, reason, resolved_at, resolved_by) VALUES ($1, 'resolved', 'address_not_found', NOW(), 'admin@test')`,
@@ -272,7 +272,7 @@ test('a resolved (no longer active) email_hard_bounces row never suppresses a fu
 });
 
 test('drainCampaignQueue never marks a refused-but-not-thrown send as "sent" — a production bug fix', { skip }, async () => {
-  const suppressedEmail = `racesuppressed.${RUN}@example.com`;
+  const suppressedEmail = `racesuppressed.${RUN}@crmtest.io`;
   await makeLead({ status: 'Sold', email: suppressedEmail });
 
   const createRes = await fetch(`${base}/api/v1/email-campaigns`, {
@@ -314,12 +314,12 @@ test('drainCampaignQueue never marks a refused-but-not-thrown send as "sent" —
 // ── 3. Full send lifecycle: confirm(send_now) -> atomic send -> activity log -> completion ──
 
 test('confirm(send_now) sends to every queued recipient, logs an activity row, completes the campaign, and emails the completion notice to Yaron and Michelle', { skip }, async () => {
-  const leadId = await makeLead({ status: 'Sold', email: `sendnow.${RUN}@example.com`, firstName: 'Sendy' });
+  const leadId = await makeLead({ status: 'Sold', email: `sendnow.${RUN}@crmtest.io`, firstName: 'Sendy' });
 
   const createRes = await fetch(`${base}/api/v1/email-campaigns`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${yaronToken()}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name: `Send now test ${RUN}`, subject: 'Happy Holidays {{first_name}}', bodyHtml: '<p>Hi {{first_name}}</p>', bodyText: 'Hi {{first_name}}', recipientFilter: { mode: 'individual', emails: [`sendnow.${RUN}@example.com`] } }),
+    body: JSON.stringify({ name: `Send now test ${RUN}`, subject: 'Happy Holidays {{first_name}}', bodyHtml: '<p>Hi {{first_name}}</p>', bodyText: 'Hi {{first_name}}', recipientFilter: { mode: 'individual', emails: [`sendnow.${RUN}@crmtest.io`] } }),
   });
   const { campaign } = await createRes.json();
 
@@ -344,7 +344,7 @@ test('confirm(send_now) sends to every queued recipient, logs an activity row, c
   assert.ok(recipientsAfter.rows[0].sent_at);
   assert.ok(recipientsAfter.rows[0].gmail_message_id);
 
-  const sentEmail = sentEmails.find((m) => m.to === `sendnow.${RUN}@example.com`);
+  const sentEmail = sentEmails.find((m) => m.to === `sendnow.${RUN}@crmtest.io`);
   assert.ok(sentEmail, 'the email must actually have been handed to the (faked) send transport');
   assert.strictEqual(sentEmail.subject, 'Happy Holidays Sendy');
   assert.ok(sentEmail.htmlBody.includes('Hi Sendy'));
@@ -370,11 +370,11 @@ test('confirm(send_now) sends to every queued recipient, logs an activity row, c
 });
 
 test('confirm(send_now) marks a recipient failed (never retried within the same drain) when the send transport throws', { skip }, async () => {
-  await makeLead({ status: 'Sold', email: `failcase.${RUN}@example.com` });
+  await makeLead({ status: 'Sold', email: `failcase.${RUN}@crmtest.io` });
   const createRes = await fetch(`${base}/api/v1/email-campaigns`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${yaronToken()}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name: `Fail test ${RUN}`, subject: 'Subj', bodyHtml: '<p>x</p>', bodyText: 'x', recipientFilter: { mode: 'individual', emails: [`failcase.${RUN}@example.com`] } }),
+    body: JSON.stringify({ name: `Fail test ${RUN}`, subject: 'Subj', bodyHtml: '<p>x</p>', bodyText: 'x', recipientFilter: { mode: 'individual', emails: [`failcase.${RUN}@crmtest.io`] } }),
   });
   const { campaign } = await createRes.json();
 
@@ -411,11 +411,11 @@ test('confirm(send_now) marks a recipient failed (never retried within the same 
 // ── 4. test-send never touches recipient rows or campaign status ─────────
 
 test('test-send delivers to the given addresses but never mutates recipient rows or campaign status', { skip }, async () => {
-  await makeLead({ status: 'Sold', email: `testsend-lead.${RUN}@example.com` });
+  await makeLead({ status: 'Sold', email: `testsend-lead.${RUN}@crmtest.io` });
   const createRes = await fetch(`${base}/api/v1/email-campaigns`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${yaronToken()}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name: `Test-send ${RUN}`, subject: 'Subj', bodyHtml: '<p>Hi {{first_name}}</p>', bodyText: 'x', recipientFilter: { mode: 'individual', emails: [`testsend-lead.${RUN}@example.com`] } }),
+    body: JSON.stringify({ name: `Test-send ${RUN}`, subject: 'Subj', bodyHtml: '<p>Hi {{first_name}}</p>', bodyText: 'x', recipientFilter: { mode: 'individual', emails: [`testsend-lead.${RUN}@crmtest.io`] } }),
   });
   const { campaign } = await createRes.json();
   const before = await db.query(`SELECT status FROM email_campaign_recipients WHERE campaign_id = $1`, [campaign.id]);
@@ -442,11 +442,11 @@ test('test-send delivers to the given addresses but never mutates recipient rows
 // ── 5. Approval invalidation: editing content or excluding a recipient after scheduling demotes to draft ──
 
 test('editing campaign content after scheduling demotes it back to draft and clears approval', { skip }, async () => {
-  await makeLead({ status: 'Sold', email: `editafterapprove.${RUN}@example.com` });
+  await makeLead({ status: 'Sold', email: `editafterapprove.${RUN}@crmtest.io` });
   const createRes = await fetch(`${base}/api/v1/email-campaigns`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${yaronToken()}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name: `Edit-after-approve ${RUN}`, subject: 'Subj', bodyHtml: '<p>x</p>', bodyText: 'x', recipientFilter: { mode: 'individual', emails: [`editafterapprove.${RUN}@example.com`] } }),
+    body: JSON.stringify({ name: `Edit-after-approve ${RUN}`, subject: 'Subj', bodyHtml: '<p>x</p>', bodyText: 'x', recipientFilter: { mode: 'individual', emails: [`editafterapprove.${RUN}@crmtest.io`] } }),
   });
   const { campaign } = await createRes.json();
 
@@ -473,11 +473,11 @@ test('editing campaign content after scheduling demotes it back to draft and cle
 });
 
 test('excluding a recipient after scheduling also demotes the campaign back to draft', { skip }, async () => {
-  const leadId = await makeLead({ status: 'Sold', email: `excludeafterapprove.${RUN}@example.com` });
+  const leadId = await makeLead({ status: 'Sold', email: `excludeafterapprove.${RUN}@crmtest.io` });
   const createRes = await fetch(`${base}/api/v1/email-campaigns`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${yaronToken()}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name: `Exclude-after-approve ${RUN}`, subject: 'Subj', bodyHtml: '<p>x</p>', bodyText: 'x', recipientFilter: { mode: 'individual', emails: [`excludeafterapprove.${RUN}@example.com`] } }),
+    body: JSON.stringify({ name: `Exclude-after-approve ${RUN}`, subject: 'Subj', bodyHtml: '<p>x</p>', bodyText: 'x', recipientFilter: { mode: 'individual', emails: [`excludeafterapprove.${RUN}@crmtest.io`] } }),
   });
   const { campaign } = await createRes.json();
   const recipientRow = (await db.query(`SELECT id FROM email_campaign_recipients WHERE campaign_id = $1 AND lead_id = $2`, [campaign.id, leadId])).rows[0];
@@ -502,11 +502,11 @@ test('excluding a recipient after scheduling also demotes the campaign back to d
 // ── 6. Cancel ──────────────────────────────────────────────────────────────
 
 test('cancel marks every unclaimed recipient skipped and refuses to cancel a draft', { skip }, async () => {
-  await makeLead({ status: 'Sold', email: `cancelme.${RUN}@example.com` });
+  await makeLead({ status: 'Sold', email: `cancelme.${RUN}@crmtest.io` });
   const createRes = await fetch(`${base}/api/v1/email-campaigns`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${yaronToken()}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name: `Cancel test ${RUN}`, subject: 'Subj', bodyHtml: '<p>x</p>', bodyText: 'x', recipientFilter: { mode: 'individual', emails: [`cancelme.${RUN}@example.com`] } }),
+    body: JSON.stringify({ name: `Cancel test ${RUN}`, subject: 'Subj', bodyHtml: '<p>x</p>', bodyText: 'x', recipientFilter: { mode: 'individual', emails: [`cancelme.${RUN}@crmtest.io`] } }),
   });
   const { campaign } = await createRes.json();
 
@@ -534,11 +534,11 @@ test('cancel marks every unclaimed recipient skipped and refuses to cancel a dra
 // ── 7. Cron: scheduled -> sending promotion ───────────────────────────────
 
 test('processQueuedCampaigns promotes a due scheduled campaign to sending and drains it', { skip }, async () => {
-  await makeLead({ status: 'Sold', email: `crondue.${RUN}@example.com` });
+  await makeLead({ status: 'Sold', email: `crondue.${RUN}@crmtest.io` });
   const createRes = await fetch(`${base}/api/v1/email-campaigns`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${yaronToken()}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name: `Cron due test ${RUN}`, subject: 'Subj', bodyHtml: '<p>x</p>', bodyText: 'x', recipientFilter: { mode: 'individual', emails: [`crondue.${RUN}@example.com`] } }),
+    body: JSON.stringify({ name: `Cron due test ${RUN}`, subject: 'Subj', bodyHtml: '<p>x</p>', bodyText: 'x', recipientFilter: { mode: 'individual', emails: [`crondue.${RUN}@crmtest.io`] } }),
   });
   const { campaign } = await createRes.json();
 
@@ -568,7 +568,7 @@ test('processQueuedCampaigns promotes a due scheduled campaign to sending and dr
 // ── 8. Public unsubscribe link ────────────────────────────────────────────
 
 test('the public unsubscribe link suppresses the email, marks the recipient unsubscribed, and a later campaign build excludes it', { skip }, async () => {
-  const email = `unsubme.${RUN}@example.com`;
+  const email = `unsubme.${RUN}@crmtest.io`;
   await makeLead({ status: 'Sold', email });
   const createRes = await fetch(`${base}/api/v1/email-campaigns`, {
     method: 'POST',
@@ -611,14 +611,14 @@ test('the public unsubscribe link suppresses the email, marks the recipient unsu
 //
 // getConfiguredMailboxes() always normalizes (lowercases) an owner's email
 // before using it as the Google "sub" to impersonate — ownerA's real DB
-// email ("...ownerA@example.com") has a capital A, so every assertion
+// email ("...ownerA@crmtest.io") has a capital A, so every assertion
 // below must compare against its lowercased form.
-const OWNER_A_MAILBOX = `${RUN}.ownerA@example.com`.toLowerCase();
+const OWNER_A_MAILBOX = `${RUN}.ownerA@crmtest.io`.toLowerCase();
 
 test('recipient build (source: google): draws only from Google Contacts, persists a nullable-lead_id row, and reports it in the build summary', { skip }, async () => {
   googleContactsHandler = async (sub) => {
     if (sub === OWNER_A_MAILBOX) {
-      return { contacts: [{ email: `gcontact.${RUN}@example.com`, name: 'Gina', resourceName: 'people/g1' }], truncated: false };
+      return { contacts: [{ email: `gcontact.${RUN}@crmtest.io`, name: 'Gina', resourceName: 'people/g1' }], truncated: false };
     }
     return { contacts: [], truncated: false };
   };
@@ -632,7 +632,7 @@ test('recipient build (source: google): draws only from Google Contacts, persist
 
     const row = (await db.query(`SELECT * FROM email_campaign_recipients WHERE campaign_id = $1`, [campaign.id])).rows[0];
     assert.ok(row, 'a Google-only contact must still be persisted as a recipient row');
-    assert.strictEqual(row.email, `gcontact.${RUN}@example.com`);
+    assert.strictEqual(row.email, `gcontact.${RUN}@crmtest.io`);
     assert.strictEqual(row.lead_id, null, 'a Google-only contact has no CRM lead to reference');
     assert.strictEqual(row.source, 'google');
     assert.strictEqual(row.google_resource_name, 'people/g1');
@@ -647,14 +647,14 @@ test('recipient build (source: google): draws only from Google Contacts, persist
 });
 
 test('recipient build (source: both): a CRM lead and a Google contact sharing one email are combined into a single CRM-sourced row, counted as a duplicate', { skip }, async () => {
-  const sharedEmail = `shared.${RUN}@example.com`;
+  const sharedEmail = `shared.${RUN}@crmtest.io`;
   const leadId = await makeLead({ status: 'Sold', email: sharedEmail, firstName: 'SharedPerson' });
 
   googleContactsHandler = async (sub) => {
     if (sub === OWNER_A_MAILBOX) {
       return { contacts: [
         { email: sharedEmail, name: 'Shared (Google copy)', resourceName: 'people/s1' },
-        { email: `onlygoogle.${RUN}@example.com`, name: 'OnlyGoogle', resourceName: 'people/s2' },
+        { email: `onlygoogle.${RUN}@crmtest.io`, name: 'OnlyGoogle', resourceName: 'people/s2' },
       ], truncated: false };
     }
     return { contacts: [], truncated: false };
@@ -672,7 +672,7 @@ test('recipient build (source: both): a CRM lead and a Google contact sharing on
     assert.strictEqual(sharedRow.source, 'crm', 'the CRM lead wins the overlap, not the Google copy');
     assert.strictEqual(sharedRow.lead_id, leadId);
 
-    const onlyGoogleRow = (await db.query(`SELECT * FROM email_campaign_recipients WHERE campaign_id = $1 AND lower(email) = lower($2)`, [campaign.id, `onlygoogle.${RUN}@example.com`])).rows[0];
+    const onlyGoogleRow = (await db.query(`SELECT * FROM email_campaign_recipients WHERE campaign_id = $1 AND lower(email) = lower($2)`, [campaign.id, `onlygoogle.${RUN}@crmtest.io`])).rows[0];
     assert.ok(onlyGoogleRow);
     assert.strictEqual(onlyGoogleRow.source, 'google');
 
@@ -685,7 +685,7 @@ test('recipient build (source: both): a CRM lead and a Google contact sharing on
 
 test('GET /email-campaigns/google-contacts-status reports each configured mailbox individually, admin-only', { skip }, async () => {
   googleContactsHandler = async (sub) => {
-    if (sub === OWNER_A_MAILBOX) return { contacts: [{ email: 'x@example.com' }, { email: 'y@example.com' }], truncated: false };
+    if (sub === OWNER_A_MAILBOX) return { contacts: [{ email: 'x@crmtest.io' }, { email: 'y@crmtest.io' }], truncated: false };
     const e = new Error('contacts_scope_not_configured');
     e.code = 'CONTACTS_SCOPE_NOT_CONFIGURED';
     throw e;

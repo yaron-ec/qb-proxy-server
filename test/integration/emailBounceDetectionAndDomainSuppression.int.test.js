@@ -163,6 +163,63 @@ test('a genuine permanent bounce is extracted, classified, and suppresses the re
   assert.ok(activityRows[0].content.includes('Invalid / Hard Bounce'));
 });
 
+// ── 2b. An async bounce is associated back to its originating campaign,
+// which gets its health re-evaluated immediately (December 2026) ────────
+test('a real bounce for an address Gmail already accepted for a campaign is matched back to that campaign — marks the recipient bounced and re-suspends a still-sending campaign crossing the hard-bounce threshold', { skip }, async () => {
+  const campaignEngine = require(path.join(ROOT, 'lib/emailCampaignEngine'));
+  const leadEmail = `${RUN}.asyncbounce1@crmtest.io`;
+  const leadId = await makeLead({ email: leadEmail });
+
+  const { rows: campaignRows } = await db.query(
+    `INSERT INTO email_campaigns (name, subject, body_html, body_text, created_by, status, sending_started_at, throttle_multiplier)
+     VALUES ($1, 'Subj', '<p>x</p>', 'x', $2, 'sending', NOW(), 1) RETURNING id`,
+    [`${RUN} async-bounce campaign`, `${RUN}.manager@crmtest.io`]
+  );
+  const campaignId = campaignRows[0].id;
+
+  // Already at 9/10 hard bounces (absolute suspend count is 10) so this
+  // ONE additional async bounce is exactly what should push it over.
+  for (let i = 0; i < 9; i++) {
+    const otherLeadId = await makeLead({ email: `${RUN}.preexisting${i}@crmtest.io` });
+    await db.query(
+      `INSERT INTO email_campaign_recipients (campaign_id, lead_id, email, status, skip_reason)
+       VALUES ($1, $2, $3, 'skipped', 'hard_bounce')`,
+      [campaignId, otherLeadId, `${RUN}.preexisting${i}@crmtest.io`]
+    );
+  }
+  await db.query(
+    `INSERT INTO email_campaign_recipients (campaign_id, lead_id, email, status, sent_at)
+     VALUES ($1, $2, $3, 'sent', NOW())`,
+    [campaignId, leadId, leadEmail]
+  );
+
+  resetFakeGmail({
+    profileHistoryId: '710',
+    historyPages: [historyPage(['bmsg-async1'], '711')],
+    messages: {
+      'bmsg-async1': bounceMessage({
+        id: 'bmsg-async1', threadId: 'bthread-async1',
+        snippet: `Address not found Your message wasn't delivered to ${leadEmail} because the address couldn't be found, or is unable to receive mail.`,
+      }),
+    },
+  });
+
+  const result = await bounceDetection.pollForBounces({ triggeredBy: 'test' });
+  assert.strictEqual(result.processed, 1);
+
+  const { rows: recipientRows } = await db.query(`SELECT status, bounce_detected_at, skip_reason FROM email_campaign_recipients WHERE campaign_id = $1 AND email = $2`, [campaignId, leadEmail]);
+  assert.strictEqual(recipientRows[0].status, 'bounced');
+  assert.ok(recipientRows[0].bounce_detected_at);
+
+  const { rows: campaignAfter } = await db.query(`SELECT status, failure_reason FROM email_campaigns WHERE id = $1`, [campaignId]);
+  assert.strictEqual(campaignAfter[0].status, 'failed');
+  assert.match(campaignAfter[0].failure_reason, /auto_suspended_hard_bounce_rate/);
+  assert.match(campaignAfter[0].failure_reason, /10\//);
+
+  await db.query('DELETE FROM email_campaign_recipients WHERE campaign_id = $1', [campaignId]);
+  await db.query('DELETE FROM email_campaigns WHERE id = $1', [campaignId]);
+});
+
 // ── 3. A temporary bounce is NEVER suppressed ───────────────────────────
 test('a temporary (inbox-full) bounce is counted but never suppresses the address', { skip }, async () => {
   const leadEmail = `${RUN}.temporary1@example.com`;
@@ -281,7 +338,12 @@ test('a @hubspot.local address is suppressed instantly with zero bounce evidence
 });
 
 test('isSuppressed never touches the database for an ordinary, un-suppressed real address beyond the one expected lookup', { skip }, async () => {
-  const leadEmail = `${RUN}.neversuppressed@example.com`;
+  // Deliberately NOT @example.com -- that domain is itself a reserved
+  // RFC 2606 placeholder, and lib/emailSuppression.js's own December 2026
+  // structural-invalid check (correctly) treats it as never-deliverable,
+  // which would make isSuppressed() return true here for a reason that
+  // has nothing to do with what this test is actually checking.
+  const leadEmail = `${RUN}.neversuppressed@crmtest.io`;
   await makeLead({ email: leadEmail });
   assert.strictEqual(await emailSuppression.isSuppressed(leadEmail), false);
 });
