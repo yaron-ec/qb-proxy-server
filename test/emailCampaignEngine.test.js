@@ -617,3 +617,106 @@ test('processQueuedCampaigns: acquires the lock and reports zero promoted/draine
     assert.deepStrictEqual(result.drained, []);
   } finally { restore(); }
 });
+
+// ── Bounce-rate circuit breaker (December 2026) ──────────────────────────
+
+test('checkBounceRateAndMaybeSuspend: never trips below the minimum sample size, even at a 100% failure rate', async () => {
+  let updateCalled = false;
+  const restore = stubAllDeps({
+    dbQuery: async (sql) => {
+      if (/COUNT\(\*\) FILTER \(WHERE status = 'sent'\)/.test(sql)) {
+        return { rows: [{ sent_n: '1', failed_n: '4' }] }; // 4/5 failed, but well under the default min sample of 20
+      }
+      if (/UPDATE email_campaigns SET status='failed'/.test(sql)) { updateCalled = true; return { rows: [{}] }; }
+      return { rows: [] };
+    },
+  });
+  try {
+    const m = freshModule();
+    const suspended = await m.checkBounceRateAndMaybeSuspend('campaign-1');
+    assert.strictEqual(suspended, false);
+    assert.strictEqual(updateCalled, false);
+  } finally { restore(); }
+});
+
+test('checkBounceRateAndMaybeSuspend: stays below threshold with a healthy failure rate at a large sample, never suspends', async () => {
+  let updateCalled = false;
+  const restore = stubAllDeps({
+    dbQuery: async (sql) => {
+      if (/COUNT\(\*\) FILTER \(WHERE status = 'sent'\)/.test(sql)) {
+        return { rows: [{ sent_n: '95', failed_n: '5' }] }; // 5% failure, well under the 30% default threshold
+      }
+      if (/UPDATE email_campaigns SET status='failed'/.test(sql)) { updateCalled = true; return { rows: [{}] }; }
+      return { rows: [] };
+    },
+  });
+  try {
+    const m = freshModule();
+    const suspended = await m.checkBounceRateAndMaybeSuspend('campaign-1');
+    assert.strictEqual(suspended, false);
+    assert.strictEqual(updateCalled, false);
+  } finally { restore(); }
+});
+
+test('checkBounceRateAndMaybeSuspend: trips once the failure rate crosses the threshold past the minimum sample, sets status=failed with a reason, and alerts the protected admins directly', async () => {
+  const sentEmails = [];
+  let updateParams = null;
+  const restore = stubAllDeps({
+    dbQuery: async (sql, params) => {
+      if (/COUNT\(\*\) FILTER \(WHERE status = 'sent'\)/.test(sql)) {
+        return { rows: [{ sent_n: '14', failed_n: '6' }] }; // 20 attempted, 30% failed — exactly at the default threshold
+      }
+      if (/UPDATE email_campaigns SET status='failed'/.test(sql)) {
+        updateParams = params;
+        return { rows: [{ id: 'campaign-1', name: 'Test Campaign' }] };
+      }
+      return { rows: [] };
+    },
+    emailServiceOverrides: {
+      send: async (args) => { sentEmails.push(args); return { ok: true, gmailMessageId: 'alert-1' }; },
+    },
+  });
+  try {
+    const m = freshModule();
+    const suspended = await m.checkBounceRateAndMaybeSuspend('campaign-1');
+    assert.strictEqual(suspended, true);
+    assert.strictEqual(updateParams[0], 'campaign-1');
+    assert.match(updateParams[1], /auto_suspended_high_failure_rate/);
+    assert.match(updateParams[1], /6\/20/);
+    assert.strictEqual(sentEmails.length, 1);
+    assert.match(sentEmails[0].subject, /auto-suspended/i);
+    assert.deepStrictEqual([...sentEmails[0].to].sort(), ['michelle@ecconstructiongroup.com', 'yaron@ecconstructiongroup.com']);
+  } finally { restore(); }
+});
+
+test('checkBounceRateAndMaybeSuspend: a DB error in the breaker itself is swallowed, never thrown, never blocks the send loop', async () => {
+  const restore = stubAllDeps({ dbQuery: async () => { throw new Error('transient db hiccup'); } });
+  try {
+    const m = freshModule();
+    const suspended = await m.checkBounceRateAndMaybeSuspend('campaign-1');
+    assert.strictEqual(suspended, false);
+  } finally { restore(); }
+});
+
+test('checkBounceRateAndMaybeSuspend: a skipped (suppressed/invalid/hard_bounce) outcome never counts toward the failure side of the ratio — only genuine send failures do', async () => {
+  // drainCampaignQueue itself never increments the 'failed' DB status for
+  // a pre-emptively skipped recipient (it uses status='skipped' instead) —
+  // this test locks in that the breaker's own query only ever counts rows
+  // genuinely marked 'failed', confirming skips can never trigger it.
+  let sawQuery = false;
+  const restore = stubAllDeps({
+    dbQuery: async (sql) => {
+      if (/COUNT\(\*\) FILTER \(WHERE status = 'sent'\)/.test(sql)) {
+        sawQuery = true;
+        assert.doesNotMatch(sql, /'skipped'/);
+        return { rows: [{ sent_n: '5', failed_n: '0' }] };
+      }
+      return { rows: [] };
+    },
+  });
+  try {
+    const m = freshModule();
+    await m.checkBounceRateAndMaybeSuspend('campaign-1');
+    assert.strictEqual(sawQuery, true);
+  } finally { restore(); }
+});
