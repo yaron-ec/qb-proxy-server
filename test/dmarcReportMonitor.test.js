@@ -469,3 +469,86 @@ test('backfillHistoricalReports: a real (non-dry-run) run writes through the sam
     dbStub.query = async () => ({ rows: [] });
   }
 });
+
+// ── Self-scheduling historical backfill (December 2026) ─────────────────
+
+test('backfillBackoffMs: follows the 1/2/4/8/16/24h schedule and caps at 24h for any attempt count beyond the table', () => {
+  assert.strictEqual(dmarc.backfillBackoffMs(0), 1 * 60 * 60 * 1000);
+  assert.strictEqual(dmarc.backfillBackoffMs(1), 2 * 60 * 60 * 1000);
+  assert.strictEqual(dmarc.backfillBackoffMs(5), 24 * 60 * 60 * 1000);
+  assert.strictEqual(dmarc.backfillBackoffMs(50), 24 * 60 * 60 * 1000);
+  assert.strictEqual(dmarc.backfillBackoffMs(-3), 1 * 60 * 60 * 1000);
+});
+
+test('shouldAttemptScheduledBackfill: false once backfill_complete is true, regardless of elapsed time', () => {
+  assert.strictEqual(dmarc.shouldAttemptScheduledBackfill({ backfill_complete: true, backfill_last_attempted_at: null }), false);
+});
+
+test('shouldAttemptScheduledBackfill: true on the very first attempt (no prior attempt recorded)', () => {
+  assert.strictEqual(dmarc.shouldAttemptScheduledBackfill({ backfill_complete: false, backfill_last_attempted_at: null, backfill_attempt_count: 0 }), true);
+});
+
+test('shouldAttemptScheduledBackfill: false while still within the backoff window for the current attempt count', () => {
+  const thirtyMinAgo = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+  assert.strictEqual(dmarc.shouldAttemptScheduledBackfill({ backfill_complete: false, backfill_last_attempted_at: thirtyMinAgo, backfill_attempt_count: 0 }), false);
+});
+
+test('shouldAttemptScheduledBackfill: true once the backoff window for the current attempt count has elapsed', () => {
+  const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+  assert.strictEqual(dmarc.shouldAttemptScheduledBackfill({ backfill_complete: false, backfill_last_attempted_at: twoHoursAgo, backfill_attempt_count: 0 }), true);
+});
+
+test('shouldAttemptScheduledBackfill: a missing row entirely is false (never attempts before the checkpoint row even exists)', () => {
+  assert.strictEqual(dmarc.shouldAttemptScheduledBackfill(null), false);
+  assert.strictEqual(dmarc.shouldAttemptScheduledBackfill(undefined), false);
+});
+
+test('maybeRunScheduledBackfill: skips with reason disabled when the feature flag is off', async () => {
+  const prev = process.env.DMARC_REPORT_MONITORING_DISABLED;
+  process.env.DMARC_REPORT_MONITORING_DISABLED = 'true';
+  try {
+    const result = await dmarc.maybeRunScheduledBackfill();
+    assert.strictEqual(result.skipped, true);
+    assert.strictEqual(result.reason, 'disabled');
+  } finally {
+    if (prev === undefined) delete process.env.DMARC_REPORT_MONITORING_DISABLED;
+    else process.env.DMARC_REPORT_MONITORING_DISABLED = prev;
+  }
+});
+
+test('maybeRunScheduledBackfill: skips with reason cooling_down when the backoff window has not yet elapsed', async () => {
+  const recentAttempt = new Date().toISOString();
+  dbStub.query = async (sql) => {
+    if (/SELECT \* FROM dmarc_report_gmail_checkpoint/.test(sql)) {
+      return { rows: [{ mailbox: 'yaron@ecconstructiongroup.com', backfill_complete: false, backfill_last_attempted_at: recentAttempt, backfill_attempt_count: 0 }] };
+    }
+    return { rows: [] };
+  };
+  try {
+    const result = await dmarc.maybeRunScheduledBackfill();
+    assert.strictEqual(result.skipped, true);
+    assert.strictEqual(result.reason, 'cooling_down');
+  } finally { dbStub.query = async () => ({ rows: [] }); }
+});
+
+test('maybeRunScheduledBackfill: skips with reason already_complete once the backfill is marked done', async () => {
+  dbStub.query = async (sql) => {
+    if (/SELECT \* FROM dmarc_report_gmail_checkpoint/.test(sql)) {
+      return { rows: [{ mailbox: 'yaron@ecconstructiongroup.com', backfill_complete: true }] };
+    }
+    return { rows: [] };
+  };
+  try {
+    const result = await dmarc.maybeRunScheduledBackfill();
+    assert.strictEqual(result.skipped, true);
+    assert.strictEqual(result.reason, 'already_complete');
+  } finally { dbStub.query = async () => ({ rows: [] }); }
+});
+
+test('maybeRunScheduledBackfill: a DB error is swallowed, never thrown', async () => {
+  dbStub.query = async () => { throw new Error('boom'); };
+  try {
+    const result = await dmarc.maybeRunScheduledBackfill();
+    assert.strictEqual(result.ok, false);
+  } finally { dbStub.query = async () => ({ rows: [] }); }
+});

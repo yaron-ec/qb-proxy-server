@@ -80,6 +80,23 @@ const postAppointmentEstimateSync = require('./lib/postAppointmentEstimateSync')
       dmarcPoll = { ok: false, error: e.message };
     }
 
+    // Self-scheduling historical DMARC backfill (December 2026) — closes
+    // "requires my intervention": the one-time manual backfill hit
+    // Gmail's own per-user API quota and couldn't finish in a single
+    // pass. This retries automatically on its own backoff schedule
+    // (1h/2h/4h/8h/16h/24h between attempts) until a real pass finds
+    // nothing left to make progress on, then stops. Always runs AFTER
+    // the poll above, which is what bootstraps the checkpoint row this
+    // depends on. Entirely independent of the live poll's own health —
+    // a failure here never affects it.
+    let dmarcBackfill = null;
+    try {
+      dmarcBackfill = await dmarcReportMonitor.maybeRunScheduledBackfill();
+    } catch (e) {
+      console.error('[reminderWorker] dmarc scheduled-backfill error:', e.message);
+      dmarcBackfill = { ok: false, error: e.message };
+    }
+
     // Automatic post-appointment QuickBooks estimate sync — one schedule
     // row per eligible real appointment, 3h after it ends then 24h/48h/72h
     // then daily through day 7 (see lib/postAppointmentEstimateSync.js's
@@ -131,7 +148,7 @@ const postAppointmentEstimateSync = require('./lib/postAppointmentEstimateSync')
       estimateFollowup = { ok: false, error: e.message };
     }
 
-    console.log('[reminderWorker] done:', JSON.stringify({ appointment: apt, phone, task, replyPoll, bouncePoll, dmarcPoll, postAppointmentSync, autoEnrollment, syncRevisionEnrollment, estimateFollowup }));
+    console.log('[reminderWorker] done:', JSON.stringify({ appointment: apt, phone, task, replyPoll, bouncePoll, dmarcPoll, dmarcBackfill, postAppointmentSync, autoEnrollment, syncRevisionEnrollment, estimateFollowup }));
 
     // Railway-owned production watchdog — runs after reminders in the same
     // cron tick. ONE canonical execution path (artistic-determination */15).

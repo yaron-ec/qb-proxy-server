@@ -60,6 +60,9 @@ function respondEngineError(e, res, context) {
     INVALID_SCHEDULE_TIME: 400,
     INVALID_ACTION: 400,
     NO_TEST_RECIPIENTS: 400,
+    CAMPAIGN_NOT_SUSPENDED: 409,
+    MISSING_REVIEW_NOTE: 400,
+    MISSING_RESUMED_BY: 400,
   };
   if (e.code && KNOWN_CODES[e.code]) {
     return res.status(KNOWN_CODES[e.code]).json({ error: e.code, message: e.message });
@@ -256,6 +259,18 @@ router.post('/email-campaigns/:id/cancel', requireCampaignManager, async (req, r
     if (!cancelled) return res.status(404).json({ error: 'not_found' });
     res.json({ campaign: cancelled });
   } catch (e) { respondEngineError(e, res, 'cancel campaign'); }
+});
+
+// Explicit, human-reviewed resume of an auto-suspended campaign —
+// "Require a review before resuming a suspended campaign." A non-empty
+// reviewNote is mandatory (enforced in the engine, not just here) as
+// evidence a person actually looked at why it was suspended.
+router.post('/email-campaigns/:id/resume', requireCampaignManager, async (req, res) => {
+  try {
+    const { reviewNote } = req.body || {};
+    const campaign = await engine.resumeSuspendedCampaign(req.params.id, { resumedBy: req.user.email, reviewNote });
+    res.json({ campaign });
+  } catch (e) { respondEngineError(e, res, 'resume campaign'); }
 });
 
 // ── Reusable template library ──────────────────────────────────────────────
