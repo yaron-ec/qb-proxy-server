@@ -37,7 +37,7 @@ test('normalizeEmail: trims and lowercases, tolerates null/undefined', () => {
   const restoreG = noGoogleContacts();
   try {
     const m = freshModule();
-    assert.strictEqual(m.normalizeEmail('  Alice@Example.COM '), 'alice@example.com');
+    assert.strictEqual(m.normalizeEmail('  Alice@CRMTEST.IO '), 'alice@crmtest.io');
     assert.strictEqual(m.normalizeEmail(null), '');
     assert.strictEqual(m.normalizeEmail(undefined), '');
   } finally { restoreDb(); restoreG(); }
@@ -58,9 +58,9 @@ test('resolveCandidates: "individual" mode with an empty email list resolves wit
 
 test('resolveCandidates (source: crm): classifies queued, duplicate, invalid, and suppressed candidates correctly', async () => {
   const leadsRows = [
-    { id: 'lead-alice', email: 'alice@example.com', first_name: 'Alice', zip: '90210', updated_at: '2026-01-01T00:00:00Z' },
-    { id: 'lead-alice-dup', email: 'Alice@Example.com', first_name: 'Alice', zip: '90210', updated_at: '2026-06-01T00:00:00Z' },
-    { id: 'lead-bob', email: 'bob@example.com', first_name: 'Bob', zip: '94105', updated_at: '2026-01-01T00:00:00Z' },
+    { id: 'lead-alice', email: 'alice@crmtest.io', first_name: 'Alice', zip: '90210', updated_at: '2026-01-01T00:00:00Z' },
+    { id: 'lead-alice-dup', email: 'Alice@CRMTEST.io', first_name: 'Alice', zip: '90210', updated_at: '2026-06-01T00:00:00Z' },
+    { id: 'lead-bob', email: 'bob@crmtest.io', first_name: 'Bob', zip: '94105', updated_at: '2026-01-01T00:00:00Z' },
     { id: 'lead-dana', email: 'not-an-email', first_name: 'Dana', zip: '90210', updated_at: '2026-01-01T00:00:00Z' },
   ];
   let sentSql = null;
@@ -68,8 +68,8 @@ test('resolveCandidates (source: crm): classifies queued, duplicate, invalid, an
     query: async (sql, params) => {
       if (/FROM leads l/.test(sql)) { sentSql = sql; return { rows: leadsRows }; }
       if (/FROM email_campaign_suppressions/.test(sql)) {
-        // bob@example.com is unsubscribed
-        return { rows: [{ email: 'bob@example.com', reason: 'unsubscribe' }] };
+        // bob@crmtest.io is unsubscribed
+        return { rows: [{ email: 'bob@crmtest.io', reason: 'unsubscribe' }] };
       }
       if (/FROM email_hard_bounces/.test(sql)) return { rows: [] };
       throw new Error('unexpected query: ' + sql);
@@ -103,9 +103,9 @@ test('resolveCandidates: a hard_bounce suppression reason is reported as hard_bo
   const restoreDb = stub('../db/client', {
     query: async (sql) => {
       if (/FROM leads l/.test(sql)) {
-        return { rows: [{ id: 'lead-x', email: 'bounced@example.com', first_name: 'X', zip: '90210', updated_at: '2026-01-01T00:00:00Z' }] };
+        return { rows: [{ id: 'lead-x', email: 'bounced@crmtest.io', first_name: 'X', zip: '90210', updated_at: '2026-01-01T00:00:00Z' }] };
       }
-      if (/FROM email_campaign_suppressions/.test(sql)) return { rows: [{ email: 'bounced@example.com', reason: 'hard_bounce' }] };
+      if (/FROM email_campaign_suppressions/.test(sql)) return { rows: [{ email: 'bounced@crmtest.io', reason: 'hard_bounce' }] };
       return { rows: [] };
     },
   });
@@ -122,9 +122,9 @@ test('resolveCandidates: a manual suppression reason is reported generically as 
   const restoreDb = stub('../db/client', {
     query: async (sql) => {
       if (/FROM leads l/.test(sql)) {
-        return { rows: [{ id: 'lead-x', email: 'manual@example.com', first_name: 'X', zip: '90210', updated_at: '2026-01-01T00:00:00Z' }] };
+        return { rows: [{ id: 'lead-x', email: 'manual@crmtest.io', first_name: 'X', zip: '90210', updated_at: '2026-01-01T00:00:00Z' }] };
       }
-      if (/FROM email_campaign_suppressions/.test(sql)) return { rows: [{ email: 'manual@example.com', reason: 'manual' }] };
+      if (/FROM email_campaign_suppressions/.test(sql)) return { rows: [{ email: 'manual@crmtest.io', reason: 'manual' }] };
       return { rows: [] };
     },
   });
@@ -140,12 +140,17 @@ test('resolveCandidates: an active email_hard_bounces row suppresses even with n
   const restoreDb = stub('../db/client', {
     query: async (sql) => {
       if (/FROM leads l/.test(sql)) {
-        return { rows: [{ id: 'lead-y', email: 'placeholder@hubspot.local', first_name: 'Y', zip: '90210', updated_at: '2026-01-01T00:00:00Z' }] };
+        // A real-looking, structurally-VALID address, so this test
+        // exercises only the email_hard_bounces lookup path — not the
+        // separate, dedicated structural-placeholder check (which has
+        // its own test, below), which would otherwise short-circuit
+        // before this table is ever consulted.
+        return { rows: [{ id: 'lead-y', email: 'former-customer@gmail.com', first_name: 'Y', zip: '90210', updated_at: '2026-01-01T00:00:00Z' }] };
       }
       if (/FROM email_campaign_suppressions/.test(sql)) return { rows: [] };
       if (/FROM email_hard_bounces/.test(sql)) {
         assert.match(sql, /status = 'active'/);
-        return { rows: [{ email: 'placeholder@hubspot.local', reason: 'synthetic_placeholder_domain' }] };
+        return { rows: [{ email: 'former-customer@gmail.com', reason: 'address_not_found' }] };
       }
       return { rows: [] };
     },
@@ -159,14 +164,36 @@ test('resolveCandidates: an active email_hard_bounces row suppresses even with n
   } finally { restoreDb(); restoreG(); }
 });
 
+test('resolveCandidates: a synthetic @hubspot.local placeholder is skipped at build time, before ever reaching the suppression-table lookups — December 2026 fix (closes "placeholder entering the queue" gap)', async () => {
+  const restoreDb = stub('../db/client', {
+    query: async (sql) => {
+      if (/FROM leads l/.test(sql)) {
+        return { rows: [{ id: 'lead-z', email: 'noemail_4821@hubspot.local', first_name: 'Z', zip: '90210', updated_at: '2026-01-01T00:00:00Z' }] };
+      }
+      // Neither suppression table should even be queried for an address
+      // this test asserts is already excluded on structural grounds —
+      // but return clean rows regardless so a future change to call
+      // order doesn't make this test brittle for the wrong reason.
+      return { rows: [] };
+    },
+  });
+  const restoreG = noGoogleContacts();
+  try {
+    const m = freshModule();
+    const { results: out } = await m.resolveCandidates({ mode: 'filter', scope: 'all_leads', source: 'crm' });
+    assert.strictEqual(out[0].status, 'skipped');
+    assert.strictEqual(out[0].skipReason, 'synthetic_placeholder_domain');
+  } finally { restoreDb(); restoreG(); }
+});
+
 test('resolveCandidates: region filter restricts to the requested region(s), computed in JS from ZIP, CRM source only', async () => {
   const restoreDb = stub('../db/client', {
     query: async (sql) => {
       if (/FROM leads l/.test(sql)) {
         return {
           rows: [
-            { id: 'lead-socal', email: 'socal@example.com', first_name: 'S', zip: '90210', updated_at: '2026-01-01T00:00:00Z' },
-            { id: 'lead-norcal', email: 'norcal@example.com', first_name: 'N', zip: '94105', updated_at: '2026-01-01T00:00:00Z' },
+            { id: 'lead-socal', email: 'socal@crmtest.io', first_name: 'S', zip: '90210', updated_at: '2026-01-01T00:00:00Z' },
+            { id: 'lead-norcal', email: 'norcal@crmtest.io', first_name: 'N', zip: '94105', updated_at: '2026-01-01T00:00:00Z' },
           ],
         };
       }
@@ -228,9 +255,9 @@ test('resolveCandidates: "individual" mode selects by normalized email, never by
   const restoreG = noGoogleContacts();
   try {
     const m = freshModule();
-    await m.resolveCandidates({ mode: 'individual', emails: [' Alice@Example.com ', 'bob@example.com', ''] });
+    await m.resolveCandidates({ mode: 'individual', emails: [' Alice@CRMTEST.io ', 'bob@crmtest.io', ''] });
     assert.ok(/lower\(l\.email\) = ANY\(\$1::text\[\]\)/.test(sentSql));
-    assert.deepStrictEqual(sentParams, [['alice@example.com', 'bob@example.com']]);
+    assert.deepStrictEqual(sentParams, [['alice@crmtest.io', 'bob@crmtest.io']]);
   } finally { restoreDb(); restoreG(); }
 });
 
@@ -244,7 +271,7 @@ test('resolveCandidates (source: google): draws only from Google Contacts, CRM q
   });
   const restoreG = stub('../lib/emailCampaignGoogleContacts', {
     fetchAllGoogleContacts: async () => ({
-      contacts: [{ email: 'carol@example.com', name: 'Carol', resourceName: 'people/c1', sourceMailbox: 'rep@ecconstructiongroup.com' }],
+      contacts: [{ email: 'carol@crmtest.io', name: 'Carol', resourceName: 'people/c1', sourceMailbox: 'rep@ecconstructiongroup.com' }],
       mailboxStatus: [{ email: 'rep@ecconstructiongroup.com', ok: true, contactCount: 1 }],
     }),
   });
@@ -253,7 +280,7 @@ test('resolveCandidates (source: google): draws only from Google Contacts, CRM q
     const { results, summary } = await m.resolveCandidates({ mode: 'filter', scope: 'all_leads', source: 'google' });
     assert.strictEqual(crmQueried, false);
     assert.strictEqual(results.length, 1);
-    assert.strictEqual(results[0].email, 'carol@example.com');
+    assert.strictEqual(results[0].email, 'carol@crmtest.io');
     assert.strictEqual(results[0].source, 'google');
     assert.strictEqual(results[0].googleResourceName, 'people/c1');
     assert.strictEqual(results[0].googleSourceMailbox, 'rep@ecconstructiongroup.com');
@@ -267,7 +294,7 @@ test('resolveCandidates (source: both, default): combines CRM + Google, CRM wins
   const restoreDb = stub('../db/client', {
     query: async (sql) => {
       if (/FROM leads l/.test(sql)) {
-        return { rows: [{ id: 'lead-dana', email: 'dana@example.com', first_name: 'Dana', zip: '94105', updated_at: '2026-01-01T00:00:00Z' }] };
+        return { rows: [{ id: 'lead-dana', email: 'dana@crmtest.io', first_name: 'Dana', zip: '94105', updated_at: '2026-01-01T00:00:00Z' }] };
       }
       return { rows: [] }; // suppressions
     },
@@ -275,8 +302,8 @@ test('resolveCandidates (source: both, default): combines CRM + Google, CRM wins
   const restoreG = stub('../lib/emailCampaignGoogleContacts', {
     fetchAllGoogleContacts: async () => ({
       contacts: [
-        { email: 'dana@example.com', name: 'Dana (personal copy)', resourceName: 'people/d1', sourceMailbox: 'rep@ecconstructiongroup.com' },
-        { email: 'erin@example.com', name: 'Erin', resourceName: 'people/e1', sourceMailbox: 'rep@ecconstructiongroup.com' },
+        { email: 'dana@crmtest.io', name: 'Dana (personal copy)', resourceName: 'people/d1', sourceMailbox: 'rep@ecconstructiongroup.com' },
+        { email: 'erin@crmtest.io', name: 'Erin', resourceName: 'people/e1', sourceMailbox: 'rep@ecconstructiongroup.com' },
       ],
       mailboxStatus: [],
     }),
@@ -288,8 +315,8 @@ test('resolveCandidates (source: both, default): combines CRM + Google, CRM wins
     assert.strictEqual(summary.googleRawCount, 2);
     assert.strictEqual(summary.duplicateCount, 1); // dana's Google copy lost to her CRM lead
     assert.strictEqual(results.length, 2); // dana (CRM) + erin (Google)
-    const dana = results.find((r) => r.email === 'dana@example.com');
-    const erin = results.find((r) => r.email === 'erin@example.com');
+    const dana = results.find((r) => r.email === 'dana@crmtest.io');
+    const erin = results.find((r) => r.email === 'erin@crmtest.io');
     assert.strictEqual(dana.source, 'crm');
     assert.strictEqual(dana.leadId, 'lead-dana');
     assert.strictEqual(erin.source, 'google');
@@ -303,7 +330,7 @@ test('buildRecipientSnapshot: deletes existing rows, inserts the fresh candidate
     query: async (sql, params) => {
       calls.push({ sql, params });
       if (/FROM leads l/.test(sql)) {
-        return { rows: [{ id: 'lead-1', email: 'a@example.com', first_name: 'A', zip: '90210', updated_at: '2026-01-01T00:00:00Z' }] };
+        return { rows: [{ id: 'lead-1', email: 'a@crmtest.io', first_name: 'A', zip: '90210', updated_at: '2026-01-01T00:00:00Z' }] };
       }
       if (/FROM email_campaign_suppressions/.test(sql)) return { rows: [] };
       return { rows: [] };
@@ -320,7 +347,7 @@ test('buildRecipientSnapshot: deletes existing rows, inserts the fresh candidate
     const insertCall = calls.find((c) => /INSERT INTO email_campaign_recipients/.test(c.sql));
     assert.ok(insertCall);
     assert.ok(/ON CONFLICT \(campaign_id, lower\(email\)\) DO NOTHING/.test(insertCall.sql));
-    assert.deepStrictEqual(insertCall.params, ['campaign-1', 'lead-1', 'a@example.com', 'A', 'queued', null, 'crm', null, null]);
+    assert.deepStrictEqual(insertCall.params, ['campaign-1', 'lead-1', 'a@crmtest.io', 'A', 'queued', null, 'crm', null, null]);
     const summaryCall = calls.find((c) => /UPDATE email_campaigns SET recipient_build_summary/.test(c.sql));
     assert.ok(summaryCall);
     assert.strictEqual(summaryCall.params[0], 'campaign-1');
