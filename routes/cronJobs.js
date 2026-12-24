@@ -47,21 +47,24 @@ router.use(requireWorkerSecret);
 // email-deliverability audit — sends ONE real email, through the exact SAME
 // production path every real CRM email uses (lib/emailService.js ->
 // lib/gmailSender.js, the same yaron@ecconstructiongroup.com sending
-// identity/SPF/DKIM), to port25.com's well-known, free, no-signup
-// authentication-results checker. No request body/params are read — the
-// recipient is hardcoded to eliminate any arbitrary-send risk from this
-// X-Worker-Secret-gated route. Remove this route once the audit is done.
+// identity/SPF/DKIM). Defaults to port25.com's well-known, free, no-signup
+// authentication-results checker; an optional `to` in the request body lets
+// this same already-reviewed path send to a specific external test mailbox
+// (e.g. a real Gmail/Outlook/Yahoo address) to check actual inbox placement
+// — still only reachable with X-Worker-Secret (internal/operator use only,
+// never public). Remove this route once the audit is done.
 router.post('/diagnostics/send-deliverability-test', async (req, res) => {
   try {
+    const to = (req.body && req.body.to) || 'check-auth@verifier.port25.com';
     const idempotencyKey = `deliverability-test:${Date.now()}`;
     const result = await emailService.send({
-      to: 'check-auth@verifier.port25.com',
+      to,
       subject: 'EC Construction Group — Automated Deliverability Test',
       htmlBody: '<p>This is an automated authentication/deliverability test from EC Construction Group\'s CRM, sent through its real production email-sending path.</p>',
       textBody: 'This is an automated authentication/deliverability test from EC Construction Group\'s CRM, sent through its real production email-sending path.',
       idempotencyKey,
     });
-    res.json({ ok: !!result.ok, idempotencyKey, result });
+    res.json({ ok: !!result.ok, idempotencyKey, to, result });
   } catch (e) {
     console.error('[cron] send-deliverability-test error:', e.message);
     res.status(500).json({ error: e.message });
