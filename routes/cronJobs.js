@@ -97,6 +97,23 @@ router.post('/diagnostics/send-deliverability-test', async (req, res) => {
   }
 });
 
+// ── POST /diagnostics/backfill-dmarc-reports ─────────────────────────────────
+// TEMPORARY, narrowly-scoped diagnostic for the December 2026 DMARC-monitor
+// backfill — worker-secret gated, same pattern as the route above. Remove
+// once the backfill is confirmed complete. Body: { dryRun?: boolean (default
+// true), maxResults?: number }.
+router.post('/diagnostics/backfill-dmarc-reports', async (req, res) => {
+  try {
+    const dryRun = req.body && req.body.dryRun === false ? false : true;
+    const maxResults = (req.body && Number(req.body.maxResults)) || 250;
+    const result = await require('../lib/dmarcReportMonitor').backfillHistoricalReports({ dryRun, maxResults });
+    res.json(result);
+  } catch (e) {
+    console.error('[cron] backfill-dmarc-reports error:', e.message);
+    res.status(500).json({ error: e.message });
+  }
+});
+
 // ── POST /daily-title-case-cleanup ──────────────────────────────────────────
 // Replaces Base44 automation: dailyLeadTitleCaseCleanup
 // Normalizes lead first_name/last_name to Title Case (e.g. "JOHN" → "John")
