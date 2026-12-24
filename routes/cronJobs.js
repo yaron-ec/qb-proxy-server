@@ -48,14 +48,40 @@ router.use(requireWorkerSecret);
 // production path every real CRM email uses (lib/emailService.js ->
 // lib/gmailSender.js, the same yaron@ecconstructiongroup.com sending
 // identity/SPF/DKIM). Defaults to port25.com's well-known, free, no-signup
-// authentication-results checker; an optional `to` in the request body lets
-// this same already-reviewed path send to a specific external test mailbox
-// (e.g. a real Gmail/Outlook/Yahoo address) to check actual inbox placement
-// — still only reachable with X-Worker-Secret (internal/operator use only,
-// never public). Remove this route once the audit is done.
+// authentication-results checker.
+//
+// SECURITY (hardened after review): this route is gated by X-Worker-Secret
+// (the SAME shared-secret model every other route in this file already
+// uses), but that alone would let anyone holding the secret use it as an
+// open relay to an arbitrary address — unacceptable even for a temporary
+// diagnostic. Two additional, independent controls:
+//   1. Allowlist — `to` must exactly match an entry in the comma-separated
+//      DELIVERABILITY_TEST_ALLOWLIST env var (unset/empty = allowlist is
+//      just the port25 checker; no operator-supplied address is ever
+//      accepted until explicitly added there). A non-allowlisted `to` is
+//      refused with 403, never silently sent.
+//   2. Rate limit — at most one send per 30 seconds, process-wide
+//      (in-memory; acceptable for a temporary, single-instance diagnostic
+//      tool, never a substitute for lib/emailDailySendTracker.js's own
+//      durable, account-wide daily cap, which still applies underneath).
+// Remove this route once the audit is done.
+let lastDeliverabilityTestAt = 0;
+const DELIVERABILITY_TEST_MIN_INTERVAL_MS = 30000;
+
 router.post('/diagnostics/send-deliverability-test', async (req, res) => {
   try {
     const to = (req.body && req.body.to) || 'check-auth@verifier.port25.com';
+    const allowlist = ['check-auth@verifier.port25.com']
+      .concat((process.env.DELIVERABILITY_TEST_ALLOWLIST || '').split(',').map((s) => s.trim()).filter(Boolean));
+    if (!allowlist.includes(to)) {
+      return res.status(403).json({ error: 'recipient_not_allowlisted', message: 'This address is not in DELIVERABILITY_TEST_ALLOWLIST.' });
+    }
+    const now = Date.now();
+    if (now - lastDeliverabilityTestAt < DELIVERABILITY_TEST_MIN_INTERVAL_MS) {
+      return res.status(429).json({ error: 'rate_limited', message: 'At most one deliverability test send per 30 seconds.' });
+    }
+    lastDeliverabilityTestAt = now;
+
     const idempotencyKey = `deliverability-test:${Date.now()}`;
     const result = await emailService.send({
       to,
