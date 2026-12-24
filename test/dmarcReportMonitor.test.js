@@ -16,12 +16,22 @@ function stubModule(relPath, exportsObj) {
   require.cache[p] = { id: p, filename: p, loaded: true, exports: exportsObj };
 }
 
-stubModule('db/client', { query: async () => ({ rows: [] }) });
+const dbStub = { query: async () => ({ rows: [] }) };
+stubModule('db/client', dbStub);
 stubModule('lib/gmailSender', {
   refreshAccessToken: async () => 'fake-token',
   GmailCredentialsError: class GmailCredentialsError extends Error {},
 });
 stubModule('lib/estimateFollowupReplyDetection', { MAILBOX: 'yaron@ecconstructiongroup.com' });
+stubModule('lib/notificationRecipients', { getAllStaffRecipients: async () => ['staff@ecconstructiongroup.com'] });
+stubModule('lib/notificationPreferences', {
+  CATEGORIES: { SYSTEM_FAILURE: 'system_failure' },
+  filterRecipientsForCategory: async (recipients) => recipients,
+});
+const sentEmails = [];
+stubModule('lib/emailService', {
+  send: async (opts) => { sentEmails.push(opts); return { ok: true }; },
+});
 
 const dmarc = require('../lib/dmarcReportMonitor');
 
@@ -232,4 +242,230 @@ test('checkAndAlertDoubleFailures: never throws when the DB query itself fails',
   const result = await dmarc.checkAndAlertDoubleFailures();
   // the stubbed db.query above always returns { rows: [] } -> no qualifying rows
   assert.strictEqual(result.alerted, 0);
+});
+
+// ── computeProcessingStatus: distinguishes "a report has actually been
+// ingested recently" from computeStatus's "the poll itself is working" ──
+
+test('computeProcessingStatus: unknown with no row', () => {
+  assert.strictEqual(dmarc.computeProcessingStatus(null), 'unknown');
+});
+
+test('computeProcessingStatus: unknown (never conflated with stale) when no report has ever been received', () => {
+  assert.strictEqual(dmarc.computeProcessingStatus({ last_report_received_at: null }), 'unknown');
+});
+
+test('computeProcessingStatus: healthy when a report was received recently', () => {
+  assert.strictEqual(
+    dmarc.computeProcessingStatus({ last_report_received_at: new Date().toISOString() }),
+    'healthy'
+  );
+});
+
+test('computeProcessingStatus: stale once the last received report is older than 3 days', () => {
+  const old = new Date(Date.now() - 4 * 24 * 60 * 60 * 1000).toISOString();
+  assert.strictEqual(dmarc.computeProcessingStatus({ last_report_received_at: old }), 'stale');
+});
+
+test('computeProcessingStatus: a monitor that is polling fine but finding nothing is distinguishable from one that cannot poll at all', () => {
+  const stuckRow = { last_success_at: new Date().toISOString(), consecutive_failures: 0, last_report_received_at: null };
+  assert.strictEqual(dmarc.computeStatus(stuckRow), 'healthy');
+  assert.strictEqual(dmarc.computeProcessingStatus(stuckRow), 'unknown');
+  const brokenRow = { last_success_at: null, consecutive_failures: 5, last_report_received_at: null };
+  assert.strictEqual(dmarc.computeStatus(brokenRow), 'unhealthy');
+});
+
+// ── alertIfPollingFailing / alertIfReportsStale: decision logic, never a
+// real send attempted here (sentEmails records any that would have) ──
+
+test('alertIfPollingFailing: does not alert below the degraded threshold', async () => {
+  sentEmails.length = 0;
+  const result = await dmarc.alertIfPollingFailing({ consecutive_failures: 1, poll_failure_alerted_at: null });
+  assert.strictEqual(result.alerted, false);
+  assert.strictEqual(sentEmails.length, 0);
+});
+
+test('alertIfPollingFailing: alerts once at/above the degraded threshold, then skips while already alerted', async () => {
+  sentEmails.length = 0;
+  dbStub.query = async (sql) => {
+    if (/UPDATE dmarc_report_gmail_checkpoint SET poll_failure_alerted_at = NOW/.test(sql)) return { rows: [] };
+    return { rows: [] };
+  };
+  try {
+    const first = await dmarc.alertIfPollingFailing({ consecutive_failures: 2, poll_failure_alerted_at: null, last_error: 'boom' });
+    assert.strictEqual(first.alerted, true);
+    assert.strictEqual(sentEmails.length, 1);
+    assert.match(sentEmails[0].subject, /polling is failing/);
+
+    const second = await dmarc.alertIfPollingFailing({ consecutive_failures: 3, poll_failure_alerted_at: new Date().toISOString() });
+    assert.strictEqual(second.alerted, false);
+    assert.strictEqual(second.reason, 'already_alerted');
+    assert.strictEqual(sentEmails.length, 1); // no second email
+  } finally {
+    dbStub.query = async () => ({ rows: [] });
+  }
+});
+
+test('alertIfReportsStale: never fires while polling itself is unhealthy (the two alerts are mutually exclusive)', async () => {
+  sentEmails.length = 0;
+  const unhealthyRow = { last_success_at: null, consecutive_failures: 0, last_report_received_at: null, report_staleness_alerted_at: null };
+  const result = await dmarc.alertIfReportsStale(unhealthyRow);
+  assert.strictEqual(result.alerted, false);
+  assert.strictEqual(result.reason, 'polling_not_healthy');
+  assert.strictEqual(sentEmails.length, 0);
+});
+
+test('alertIfReportsStale: does not fire while reports are still arriving on schedule', async () => {
+  sentEmails.length = 0;
+  const freshRow = {
+    last_success_at: new Date().toISOString(), consecutive_failures: 0,
+    last_report_received_at: new Date().toISOString(), report_staleness_alerted_at: null,
+  };
+  const result = await dmarc.alertIfReportsStale(freshRow);
+  assert.strictEqual(result.alerted, false);
+  assert.strictEqual(result.reason, 'not_stale');
+  assert.strictEqual(sentEmails.length, 0);
+});
+
+test('alertIfReportsStale: fires exactly once for a sustained stale episode, then skips while already alerted', async () => {
+  sentEmails.length = 0;
+  dbStub.query = async () => ({ rows: [] });
+  try {
+    const old = new Date(Date.now() - 5 * 24 * 60 * 60 * 1000).toISOString();
+    const staleRow = {
+      last_success_at: new Date().toISOString(), consecutive_failures: 0,
+      last_report_received_at: old, report_staleness_alerted_at: null,
+    };
+    const first = await dmarc.alertIfReportsStale(staleRow);
+    assert.strictEqual(first.alerted, true);
+    assert.strictEqual(sentEmails.length, 1);
+    assert.match(sentEmails[0].subject, /stopped arriving/);
+
+    const alreadyAlertedRow = { ...staleRow, report_staleness_alerted_at: new Date().toISOString() };
+    const second = await dmarc.alertIfReportsStale(alreadyAlertedRow);
+    assert.strictEqual(second.alerted, false);
+    assert.strictEqual(second.reason, 'already_alerted');
+    assert.strictEqual(sentEmails.length, 1);
+  } finally {
+    dbStub.query = async () => ({ rows: [] });
+  }
+});
+
+// ── backfillHistoricalReports: searches the WHOLE mailbox (in:anywhere —
+// the fix for the known Trash/Spam gap), dry-run never writes ──
+
+function buildGmailMessagePayload({ from, subject, attachmentFilename, attachmentId }) {
+  return {
+    payload: {
+      headers: [
+        { name: 'From', value: from },
+        { name: 'Subject', value: subject },
+        { name: 'Date', value: new Date().toUTCString() },
+      ],
+      parts: [{ filename: attachmentFilename, mimeType: 'application/gzip', body: { attachmentId } }],
+    },
+    labelIds: ['TRASH'],
+  };
+}
+
+test('backfillHistoricalReports: search query explicitly includes in:anywhere (covers Trash/Spam), dry run performs zero writes', async () => {
+  const realReportXml = `<?xml version="1.0"?><feedback>
+    <report_metadata><org_name>google.com</org_name><report_id>42</report_id>
+      <date_range><begin>1700000000</begin><end>1700086399</end></date_range></report_metadata>
+    <record><row><source_ip>1.2.3.4</source_ip><count>3</count>
+      <policy_evaluated><disposition>none</disposition><dkim>pass</dkim><spf>pass</spf></policy_evaluated></row>
+      <identifiers><header_from>ecconstructiongroup.com</header_from></identifiers></record>
+  </feedback>`;
+  const gzipped = zlib.gzipSync(Buffer.from(realReportXml, 'utf8'));
+
+  let seenQuery = null;
+  let insertAttempted = false;
+  dbStub.query = async (sql) => {
+    if (/INSERT INTO dmarc_aggregate_records/.test(sql)) insertAttempted = true;
+    return { rows: [] };
+  };
+  const originalFetch = global.fetch;
+  global.fetch = async (url) => {
+    const u = new URL(url);
+    if (u.pathname.endsWith('/messages') && !u.pathname.includes('/attachments')) {
+      seenQuery = u.searchParams.get('q');
+      return { ok: true, json: async () => ({ messages: [{ id: 'msg1' }] }) };
+    }
+    if (u.pathname.endsWith('/messages/msg1')) {
+      return {
+        ok: true,
+        json: async () => buildGmailMessagePayload({
+          from: 'noreply-dmarc-support@google.com',
+          subject: 'Report domain: ecconstructiongroup.com Submitter: google.com',
+          attachmentFilename: 'report.xml.gz',
+          attachmentId: 'att1',
+        }),
+      };
+    }
+    if (u.pathname.includes('/attachments/att1')) {
+      return { ok: true, json: async () => ({ data: gzipped.toString('base64url') }) };
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+  try {
+    const result = await dmarc.backfillHistoricalReports({ dryRun: true, maxResults: 10 });
+    assert.match(seenQuery, /in:anywhere/);
+    assert.strictEqual(result.dryRun, true);
+    assert.strictEqual(result.reportsProcessed, 1);
+    assert.strictEqual(result.recordsProcessed, 1);
+    assert.strictEqual(insertAttempted, false, 'dry run must never write to dmarc_aggregate_records');
+    assert.strictEqual(result.detail.length, 1);
+    assert.strictEqual(result.detail[0].records[0].sourceIp, '1.2.3.4');
+  } finally {
+    global.fetch = originalFetch;
+    dbStub.query = async () => ({ rows: [] });
+  }
+});
+
+test('backfillHistoricalReports: a real (non-dry-run) run writes through the same ON CONFLICT DO NOTHING dedup path', async () => {
+  const realReportXml = `<?xml version="1.0"?><feedback>
+    <report_metadata><org_name>yahoo.com</org_name><report_id>99</report_id></report_metadata>
+    <record><row><source_ip>5.6.7.8</source_ip><count>1</count>
+      <policy_evaluated><disposition>none</disposition><dkim>pass</dkim><spf>pass</spf></policy_evaluated></row>
+      <identifiers><header_from>ecconstructiongroup.com</header_from></identifiers></record>
+  </feedback>`;
+  const gzipped = zlib.gzipSync(Buffer.from(realReportXml, 'utf8'));
+
+  let insertedParams = null;
+  dbStub.query = async (sql, params) => {
+    if (/INSERT INTO dmarc_aggregate_records/.test(sql)) { insertedParams = params; return { rows: [{ id: 'row1' }] }; }
+    return { rows: [] };
+  };
+  const originalFetch = global.fetch;
+  global.fetch = async (url) => {
+    const u = new URL(url);
+    if (u.pathname.endsWith('/messages') && !u.pathname.includes('/attachments')) {
+      return { ok: true, json: async () => ({ messages: [{ id: 'msg2' }] }) };
+    }
+    if (u.pathname.endsWith('/messages/msg2')) {
+      return {
+        ok: true,
+        json: async () => buildGmailMessagePayload({
+          from: 'noreply@dmarc.yahoo.com',
+          subject: 'Report domain: ecconstructiongroup.com Submitter: yahoo.com',
+          attachmentFilename: 'report.xml.gz',
+          attachmentId: 'att2',
+        }),
+      };
+    }
+    if (u.pathname.includes('/attachments/att2')) {
+      return { ok: true, json: async () => ({ data: gzipped.toString('base64url') }) };
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+  try {
+    const result = await dmarc.backfillHistoricalReports({ dryRun: false, maxResults: 10 });
+    assert.strictEqual(result.dryRun, false);
+    assert.strictEqual(result.reportsProcessed, 1);
+    assert.ok(insertedParams, 'expected a real INSERT attempt');
+    assert.strictEqual(insertedParams[5], '5.6.7.8'); // source_ip positional param
+  } finally {
+    global.fetch = originalFetch;
+    dbStub.query = async () => ({ rows: [] });
+  }
 });
