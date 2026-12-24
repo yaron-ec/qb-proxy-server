@@ -8423,3 +8423,254 @@ move, label, archive, trash or delete mail, and no code calls
 modify/trash/delete/filter APIs. Mail found in the owner's Trash was moved
 there by something outside both codebases.
 Regression coverage: `test/emailSuppression.test.js` (+6).
+
+## Email campaign safety hardening + DMARC self-scheduling backfill (December 24, 2026) — workstream closed, three items remain genuinely open
+
+Direct follow-up to the December 23 holiday-campaign bounce audit above.
+Two PRs, both merged and deployed to production, both independently
+verified against real production data and real production traffic after
+deploy (not merely unit-tested) — see "Production verification performed"
+below. This section is the closing record for this workstream; the three
+items explicitly NOT resolved are called out at the end and must not be
+treated as done until the browser-enabled session (which has Google
+Workspace Admin Console / DNS access this CRM session does not) completes
+its own part.
+
+### What shipped
+
+**PR #148 — build-time placeholder exclusion + the original circuit
+breaker.** `lib/emailCampaignRecipients.js`'s recipient-snapshot builder
+now runs the same `emailSuppression.structuralInvalidReason()` check the
+final send gate already used, so a synthetic `@hubspot.local` (or other
+reserved-domain) address is excluded the moment a campaign's recipient list
+is built — never reaches Gmail at all, rather than being refused at the
+last second. The first version of the auto-suspend breaker shipped in this
+PR used a single generic 30% failure-rate threshold — explicitly
+superseded by PR #149 below, since the business's own reference point (the
+Dec 14 campaign's ~26% confirmed permanent-bounce rate) would not have
+tripped it.
+
+**PR #149 — the real campaign-protection thresholds, requested explicitly
+after reviewing PR #148's own numbers.** `lib/emailCampaignEngine.js`'s
+breaker is now built around TWO independent signals, both evaluated after
+every single send attempt inside `drainCampaignQueue`, plus a third trigger
+point described below:
+
+- **Confirmed hard-bounce rate** (the recipient-list-quality concern) —
+  EITHER a recipient pre-emptively refused for being an already-known hard
+  bounce (`status='skipped', skip_reason='hard_bounce'`) OR one Gmail
+  accepted that a LATER, asynchronous bounce notification confirmed
+  (`status='bounced'`) both count toward this ONE rate:
+  - **2%** (`EMAIL_CAMPAIGN_BREAKER_HARD_BOUNCE_WARN_RATE`, default 0.02)
+    → automatic WARNING + THROTTLE (doubles `throttle_multiplier`, capped
+    at 8x — see batching below). Sending does NOT stop.
+  - **5%** (`EMAIL_CAMPAIGN_BREAKER_HARD_BOUNCE_SUSPEND_RATE`, default
+    0.05) → automatic SUSPENSION (`status='failed'`,
+    `failure_reason` recorded).
+  - Both are ALSO checked as **absolute counts**
+    (`EMAIL_CAMPAIGN_BREAKER_HARD_BOUNCE_ABS_WARN`=3,
+    `EMAIL_CAMPAIGN_BREAKER_HARD_BOUNCE_ABS_SUSPEND`=10), evaluated
+    regardless of sample size — a small early batch with a handful of real
+    bounces doesn't have to wait for `EMAIL_CAMPAIGN_BREAKER_HARD_BOUNCE_MIN_SAMPLE`
+    (default 50) attempts before the percentage math is trusted.
+- **"Abnormal provider rejection"** (Gmail itself actively refusing
+  sends — a DIFFERENT failure mode from a bad recipient list, so it is
+  checked completely independently): 5 consecutive genuine transport/API
+  failures in a row (`EMAIL_CAMPAIGN_BREAKER_CONSECUTIVE_FAILURES`) trips
+  suspension immediately. The ORIGINAL generic 30% failure-rate check
+  (`EMAIL_CAMPAIGN_BREAKER_FAILURE_RATE`, `EMAIL_CAMPAIGN_BREAKER_MIN_SAMPLE`=20)
+  is kept as a second, slower-tripping signal for the same failure class.
+- **Asynchronous bounce association** (`lib/emailBounceDetection.js#processCandidateMessage`
+  → `lib/emailCampaignEngine.js#recordAsyncBounceForCampaign`, the third
+  trigger point): the moment a delayed bounce (discovered via the existing
+  checkpointed Gmail history poll, AFTER Gmail already accepted the
+  original send) is confirmed, it is matched back to the most recent
+  `status='sent'` recipient row for that email across every campaign in
+  the last 30 days, marked `'bounced'`, and that campaign's health is
+  re-evaluated IMMEDIATELY — even with no new synchronous send happening.
+  A burst of delayed bounces can suspend an actively-sending campaign on
+  its own.
+- **Controlled batching**: every batch after a campaign's very first
+  (which still goes out immediately, preserving "Send Now" responsiveness)
+  now waits a real cooldown
+  (`EMAIL_CAMPAIGN_INTER_BATCH_COOLDOWN_MS`, default 15 minutes,
+  multiplied by `throttle_multiplier`) before the next one — tracked via
+  the new `email_campaigns.last_batch_sent_at` column, checked at the top
+  of `drainCampaignQueue` before any recipient is even looked up. This
+  gives the asynchronous bounce-detection poll (which runs on its own
+  cron cadence, see below) a real chance to report back before more mail
+  goes out, rather than a whole list going out faster than any bounce
+  could possibly surface.
+- **Explicit, human-reviewed resume** (`POST /api/v1/email-campaigns/:id/resume`,
+  `lib/emailCampaignEngine.js#resumeSuspendedCampaign`): a suspended
+  campaign requires a non-empty review note and an authenticated resumer
+  — enforced in the engine, not just the route — before it can continue.
+  Never automatic, never a bare confirmation click. Resets
+  `throttle_multiplier` to 1 but permanently keeps `failure_reason`,
+  `resumed_by`, `resumed_at`, `resume_review_note` as an audit trail.
+- **Transactional email is completely untouched by any of this** —
+  confirmed by code read, not assumption: this breaker has zero visibility
+  into `lib/reminderEngine.js` (appointment reminders),
+  `lib/estimateFollowupEngine.js`, or `lib/soldWelcomeEmail.js`. It only
+  ever reads/writes `email_campaigns`/`email_campaign_recipients`.
+
+**DMARC historical backfill now self-schedules**
+(`lib/dmarcReportMonitor.js#maybeRunScheduledBackfill`, called from
+`reminderWorker.js` on the SAME cron tick as the existing incremental poll,
+always AFTER it so the checkpoint row it depends on already exists).
+Backoff schedule: 1h → 2h → 4h → 8h → 16h → 24h between attempts
+(`BACKFILL_BACKOFF_HOURS`), tracked via four new columns on
+`dmarc_report_gmail_checkpoint` (`backfill_complete`,
+`backfill_last_attempted_at`, `backfill_attempt_count`,
+`backfill_last_result`). Marks itself permanently complete only once a
+real (non-dry-run) pass finds zero still-unparsed reports; an incomplete
+pass is retried automatically per the backoff above — closes the "requires
+manual intervention" gap from the original one-time manual backfill, which
+hit Gmail's own per-user API quota and could not finish in a single pass
+(confirmed live: repeated MANUAL retries in quick succession made the
+per-minute quota WORSE each time — 10 → 24 → 54 unparsed — while the
+self-scheduler's own properly-spaced automatic attempts correctly made
+steady forward progress instead, see "Production verification performed"
+below). The temporary, worker-secret-gated `POST
+/diagnostics/backfill-dmarc-reports` route used for the one-time manual
+run has been REMOVED now that it is no longer needed.
+
+**A genuine, pre-existing bug found and fixed along the way** (unrelated
+to this workstream's own purpose, but found while validating PR #149
+against a real database for the first time): two real-Postgres integration
+test files (`test/integration/emailCampaigns.int.test.js`,
+`test/integration/emailBounceDetectionAndDomainSuppression.int.test.js`)
+used `@example.com` as a generic test-fixture domain — which the December
+23 `structuralInvalidReason()` fix above correctly started treating as a
+reserved, never-deliverable placeholder (per RFC 2606), silently breaking
+~29 assertions in those two files that had apparently never been run
+against real Postgres since that December 23 fix shipped. Confirmed via
+`git stash` + a fresh disposable database that the EXACT same 11 failures
+reproduce identically on a clean `main` checkout before any of this
+workstream's own changes — not something this workstream introduced.
+Fixed by swapping the fixture domain to a non-reserved one
+(`crmtest.io`) throughout both files.
+
+### Production verification performed (not merely unit-tested)
+
+- **Campaign-protection schema**: confirmed live, via a direct read-only
+  query against the real production database, that all 10 new columns
+  (`email_campaigns.last_batch_sent_at`/`throttle_multiplier`/`resumed_by`/
+  `resumed_at`/`resume_review_note`,
+  `email_campaign_recipients.bounce_detected_at`,
+  `dmarc_report_gmail_checkpoint.backfill_complete`/
+  `backfill_last_attempted_at`/`backfill_attempt_count`/
+  `backfill_last_result`) exist with the correct defaults
+  (`throttle_multiplier` defaults to `1`).
+- **Campaign-protection SQL**: the exact query shape
+  `checkBounceRateAndMaybeSuspend`/`fetchCampaignOutcomeCounts` use was run
+  directly against the real (completed) Dec 14 holiday campaign's real
+  1,031-recipient data — executed cleanly with no error, and correctly
+  read that campaign's `status='completed'` (never `'sending'`), which by
+  the function's own first-line guard means it is permanently inert for
+  that campaign — exactly the intended "never touches an already-finished
+  campaign" behavior.
+- **No real campaign exists to exercise the breaker end-to-end live**, and
+  none was created to test it — per explicit instruction, a real marketing
+  send was never used for testing. The breaker's actual trip/throttle/
+  suspend behavior is proven by its own unit and real-Postgres integration
+  tests (see Regression coverage below), not by a live production trigger.
+- **DMARC self-scheduler**: confirmed via real `reminderWorker` boot/tick
+  logs across multiple real cron ticks spanning several hours after
+  deploy — correctly skipped with `{"skipped":true,"reason":"cooling_down"}`
+  on every tick within its own backoff window, and made genuine forward
+  progress on each real attempt once the window elapsed
+  (209 → 276 → 325 real `dmarc_aggregate_records` rows; 54 → 109 distinct
+  reports captured, counting from the start of this workstream). The live
+  incremental poll (a SEPARATE code path from the backfill) also caught at
+  least one genuinely new report during this window, confirming ongoing
+  real-time detection remains healthy independent of the backfill.
+- Full backend unit suite re-run clean (2339/2340 pass outside one file a
+  local sandbox plugin could not execute directly — CI independently
+  confirmed that file green before merge — 1 pre-existing unrelated todo);
+  real-Postgres integration suites for both touched areas
+  (`emailCampaigns.int.test.js` 18/18, including a new end-to-end proof an
+  async bounce actually suspends a live, 'sending' campaign;
+  `emailBounceDetectionAndDomainSuppression.int.test.js` 10/10).
+
+### Monitoring schedules now running independently (do not need operator action to keep running)
+
+- `reminderWorker.js`'s cron tick (Railway Cron job, `artistic-determination`,
+  fires roughly every 15–30 minutes per this document's own established
+  cadence) runs, in order: the appointment/phone/task reminder engines,
+  the estimate-followup reply poll, the hard-bounce poll
+  (`lib/emailBounceDetection.js#pollForBounces`), the DMARC incremental
+  poll (`lib/dmarcReportMonitor.js#pollForDmarcReports`), the DMARC
+  self-scheduled backfill (`maybeRunScheduledBackfill`, only actually
+  attempts per its own 1h–24h backoff), the post-appointment QB sync, the
+  estimate-followup auto-enrollment scan, and the estimate-followup send
+  loop (still `ESTIMATE_FOLLOWUP_DRY_RUN`-gated as documented elsewhere in
+  this file).
+- `qb-proxy-server`'s own always-on process runs the Email Campaigns send
+  cron every minute (`processQueuedCampaigns` — promotes a due `scheduled`
+  campaign, drains any `'sending'` campaign subject to the new inter-batch
+  cooldown above, recovers one left mid-flight by a restart via the
+  cross-process advisory lock, namespace 1006).
+- None of this requires any operator action to keep running. The DMARC
+  backfill will keep retrying on its own schedule until it marks itself
+  complete; the bounce/DMARC polls run on every tick regardless.
+
+### Explicitly OPEN — do not mark resolved until independently verified
+
+These three items are **not** closed by this workstream and must not be
+reported as resolved until the browser-enabled session (or a human with
+the relevant access) completes its own part and the result is confirmed:
+
+1. **Gmail Trash root cause** — the automated sweep that moves certain
+   mail (promotional/Updates/Social/bounce-shaped messages, never Primary)
+   to Trash, first observed around November 23, 2026, remains
+   uninvestigated past what this document already recorded. This CRM
+   session's own Gmail access (via its MCP connector) can read/search/
+   label messages but has no tool to read Gmail filters, forwarding
+   rules, or delegate/admin settings — that requires Google Workspace
+   Admin Console, which only a person or the browser-enabled session can
+   reach. A self-contained investigation prompt covering the full history
+   was already handed to the browser-enabled session in an earlier turn
+   of this engagement.
+2. **Email deliverability / actual inbox placement** — DMARC data proves
+   SPF/DKIM authentication passes; it says nothing about whether mail
+   actually lands in the inbox versus Spam/Promotions, nor about Google's
+   own view of this domain's sender reputation following the Dec 14
+   campaign. Google Postmaster Tools is the one official, free, zero-cost
+   source for this and requires a one-time DNS-verification step only a
+   person (or the browser-enabled session) can perform. A self-contained
+   setup prompt for this was already delivered to the user in an earlier
+   turn of this engagement.
+3. **SignNow HIC (Home Improvement Contract) template correction** —
+   remains deliberately untouched by this and every prior CRM-session
+   pass, per explicit, repeated instruction. The HIC template has only
+   one defined signing role in SignNow today (named after the company
+   principal, no separate customer-signature role) — a real gap in a
+   legal contract template that only a human (or the browser-enabled
+   session, which can use the authenticated SignNow web editor) can
+   correct without guessing at legal field mappings. The CRM-side
+   validation/field-mapping infrastructure for every OTHER template (NOC,
+   Finance Application, Senior Client Waiver, Addendum) is already built,
+   tested, and confirmed working end-to-end — HIC is the one template
+   intentionally excluded pending that correction.
+
+**Per explicit instruction, this workstream is now closed from the CRM
+engineering session's side.** No further investigation, re-verification,
+or additional production checks should be performed on these three items
+from this session until the browser-enabled session (or the user
+directly) reports its own part done — re-running the same checks in the
+meantime would not change any of these three outcomes and would only
+consume additional session budget for no new information.
+
+Regression coverage (this workstream): `test/emailCampaignRecipients.test.js`
+(+1, the build-time placeholder-exclusion test), `test/emailCampaignEngine.test.js`
+(+28 across both PRs — every threshold/absolute-count/consecutive-failure/
+throttle-cap/resume-validation branch), `test/dmarcReportMonitor.test.js`
+(+11, the backoff schedule and self-scheduler's skip/run/error branches),
+`test/deliverabilityTestRouteSecurity.test.js` (updated — asserts the
+removed temporary route no longer exists),
+`test/integration/emailCampaigns.int.test.js` (18/18, including the new
+async-bounce-suspends-a-live-campaign proof),
+`test/integration/emailBounceDetectionAndDomainSuppression.int.test.js`
+(10/10, including the same async-association proof from the bounce-
+detection side).
