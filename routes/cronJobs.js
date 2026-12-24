@@ -42,6 +42,32 @@ function requireWorkerSecret(req, res, next) {
 
 router.use(requireWorkerSecret);
 
+// ── POST /diagnostics/send-deliverability-test ──────────────────────────────
+// TEMPORARY, narrowly-scoped diagnostic for the December 2026 company-wide
+// email-deliverability audit — sends ONE real email, through the exact SAME
+// production path every real CRM email uses (lib/emailService.js ->
+// lib/gmailSender.js, the same yaron@ecconstructiongroup.com sending
+// identity/SPF/DKIM), to port25.com's well-known, free, no-signup
+// authentication-results checker. No request body/params are read — the
+// recipient is hardcoded to eliminate any arbitrary-send risk from this
+// X-Worker-Secret-gated route. Remove this route once the audit is done.
+router.post('/diagnostics/send-deliverability-test', async (req, res) => {
+  try {
+    const idempotencyKey = `deliverability-test:${Date.now()}`;
+    const result = await emailService.send({
+      to: 'check-auth@verifier.port25.com',
+      subject: 'EC Construction Group — Automated Deliverability Test',
+      htmlBody: '<p>This is an automated authentication/deliverability test from EC Construction Group\'s CRM, sent through its real production email-sending path.</p>',
+      textBody: 'This is an automated authentication/deliverability test from EC Construction Group\'s CRM, sent through its real production email-sending path.',
+      idempotencyKey,
+    });
+    res.json({ ok: !!result.ok, idempotencyKey, result });
+  } catch (e) {
+    console.error('[cron] send-deliverability-test error:', e.message);
+    res.status(500).json({ error: e.message });
+  }
+});
+
 // ── POST /daily-title-case-cleanup ──────────────────────────────────────────
 // Replaces Base44 automation: dailyLeadTitleCaseCleanup
 // Normalizes lead first_name/last_name to Title Case (e.g. "JOHN" → "John")
