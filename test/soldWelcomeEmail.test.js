@@ -164,7 +164,7 @@ test('sendWelcomeEmailForLead: valid email -> sends the real template, correct f
     // never overwrites the captured welcome-email args.
     send: async (args) => {
       if (args.subject === 'Welcome to the EC Construction Group Family!') sendArgs = args;
-      return { gmailMessageId: 'GMAIL-MSG-1', idempotent: false };
+      return { ok: true, gmailMessageId: 'GMAIL-MSG-1', idempotent: false };
     },
     defaultSender: () => 'yaron@ecconstructiongroup.com',
   });
@@ -185,6 +185,33 @@ test('sendWelcomeEmailForLead: valid email -> sends the real template, correct f
     assert.strictEqual(insertedFields[2], 'sent');
     assert.strictEqual(insertedFields[5], 'sold-welcome:lead-1');
     assert.strictEqual(insertedFields[6], 'GMAIL-MSG-1');
+  } finally { restoreEmail(); }
+});
+
+test('sendWelcomeEmailForLead: a refused-but-not-thrown send (e.g. a confirmed hard bounce) is recorded as failed, never as sent — a production bug fix', async () => {
+  let insertedStatus = null;
+  queryImpl = async (sql, params) => {
+    if (sql.includes('SELECT * FROM sold_welcome_emails')) return { rows: [] };
+    if (sql.includes('INSERT INTO sold_welcome_emails')) { insertedStatus = params; return { rows: [{ id: 'rec-1', status: 'failed' }] }; }
+    if (sql.includes('INSERT INTO activities')) {
+      assert.match(params[1], /NOT sent/);
+      return { rows: [] };
+    }
+    if (sql.includes('LEFT JOIN owners')) return { rows: [{ id: 'lead-1', owner_email: 'rep@ecconstructiongroup.com' }] };
+    throw new Error('unexpected query: ' + sql);
+  };
+  const restoreEmail = stub('../lib/emailService', {
+    // emailService.send() does NOT throw on a refused send -- it returns
+    // this exact shape instead.
+    send: async () => ({ ok: false, idempotent: false, suppressed: true, reason: 'hard_bounce', claimId: 'fake-claim' }),
+    defaultSender: () => 'yaron@ecconstructiongroup.com',
+  });
+  try {
+    const res = await soldWelcomeEmail.sendWelcomeEmailForLead(leadRow());
+    assert.strictEqual(res.ok, true);
+    assert.strictEqual(res.skipped, 'hard_bounce');
+    assert.strictEqual(insertedStatus[2], 'failed');
+    assert.match(insertedStatus[8], /hard_bounce/); // error_message column
   } finally { restoreEmail(); }
 });
 
@@ -246,7 +273,7 @@ test('sendWelcomeEmailForLead: never throws even when the owner-lookup query its
     throw new Error('unexpected query: ' + sql);
   };
   const restoreEmail = stub('../lib/emailService', {
-    send: async () => ({ gmailMessageId: 'g1', idempotent: false }),
+    send: async () => ({ ok: true, gmailMessageId: 'g1', idempotent: false }),
     defaultSender: () => 'yaron@ecconstructiongroup.com',
   });
   try {

@@ -70,7 +70,7 @@ const TEMPLATES_STUB = {
   renderCampaignEmail: async ({ subject, bodyHtml, bodyText }) => ({ subject, html: bodyHtml, text: bodyText }),
   esc: (s) => String(s),
 };
-const EMAIL_SERVICE_STUB = { send: async () => ({ gmailMessageId: 'msg-1' }), defaultSender: () => 'yaron@ecconstructiongroup.com' };
+const EMAIL_SERVICE_STUB = { send: async () => ({ ok: true, gmailMessageId: 'msg-1' }), defaultSender: () => 'yaron@ecconstructiongroup.com' };
 const DAILY_TRACKER_STUB = { recordSend: async () => {}, checkDailyCapacity: async () => ({ allowed: true, sentToday: 0, cap: 1500, remaining: 1500 }) };
 
 function stubAllDeps({ dbQuery, recipientsOverrides, templatesOverrides, emailServiceOverrides, notificationRecipientsOverrides } = {}) {
@@ -375,7 +375,7 @@ test('sendTestEmails: sends to both Michelle and Yaron, reports a per-recipient 
       if (/FROM owners WHERE lower\(email\)/.test(sql)) return { rows: [{ display_name: 'Yaron Dahan' }] };
       return { rows: [] };
     },
-    emailServiceOverrides: { send: async (args) => { sendCalls.push(args); return { gmailMessageId: 'm-' + sendCalls.length }; } },
+    emailServiceOverrides: { send: async (args) => { sendCalls.push(args); return { ok: true, gmailMessageId: 'm-' + sendCalls.length }; } },
   });
   try {
     const m = freshModule();
@@ -394,6 +394,27 @@ test('sendTestEmails: sends to both Michelle and Yaron, reports a per-recipient 
     for (const call of sendCalls) {
       assert.strictEqual(call.replyTo, 'yaron@ecconstructiongroup.com', 'customers must be able to reply — Reply-To is the real, monitored inbox, never a no-reply address');
     }
+  } finally { restore(); }
+});
+
+test('sendTestEmails: a refused-but-not-thrown send (e.g. a confirmed hard bounce) is reported ok:false, never ok:true — a production bug fix', async () => {
+  const restore = stubAllDeps({
+    dbQuery: async (sql) => {
+      if (/SELECT \* FROM email_campaigns WHERE id/.test(sql)) return { rows: [campaignRow()] };
+      return { rows: [] };
+    },
+    emailServiceOverrides: {
+      // emailService.send() does NOT throw on a refused send -- it
+      // returns this exact shape instead.
+      send: async () => ({ ok: false, idempotent: false, suppressed: true, reason: 'hard_bounce', claimId: 'fake-claim' }),
+    },
+  });
+  try {
+    const m = freshModule();
+    const results = await m.sendTestEmails('c1', { toEmails: ['bounced@example.com'], sentBy: 'yaron@ecconstructiongroup.com' });
+    assert.strictEqual(results.length, 1);
+    assert.strictEqual(results[0].ok, false);
+    assert.match(results[0].error, /hard_bounce/);
   } finally { restore(); }
 });
 

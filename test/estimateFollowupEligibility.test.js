@@ -36,6 +36,7 @@ function makeDb({ lead = DEFAULT_LEAD, estimate = DEFAULT_ESTIMATE, suppressed =
     query: async (sql, params) => {
       if (/FROM leads WHERE id = \$1/.test(sql)) return { rows: lead ? [lead] : [] };
       if (/FROM estimate_followup_suppressions/.test(sql)) return { rows: suppressed ? [{ x: 1 }] : [] };
+      if (/FROM email_hard_bounces/.test(sql)) return { rows: [] };
       // Most specific first: resolveProposalRole's own inheritance lookup
       // (SELECT proposal_role ... ORDER BY created_at ASC LIMIT 1) must
       // never fall into hasLiveSequenceForEstimate's broader
@@ -61,6 +62,34 @@ test('isValidEmail: accepts a normal address, rejects missing/malformed ones', (
     assert.strictEqual(m.isValidEmail(null), false);
     assert.strictEqual(m.isValidEmail('not-an-email'), false);
     assert.strictEqual(m.isValidEmail('missing@tld'), false);
+  } finally { restore(); }
+});
+
+test('isSuppressed: true via estimate_followup_suppressions, true via email_hard_bounces alone, false when neither has a row', async () => {
+  let queries;
+  const restore = stub('../db/client', {
+    query: async (sql) => {
+      queries = queries || [];
+      queries.push(sql);
+      if (/FROM estimate_followup_suppressions/.test(sql)) return { rows: queries.featureRow ? [{ x: 1 }] : [] };
+      if (/FROM email_hard_bounces/.test(sql)) {
+        assert.match(sql, /status = 'active'/);
+        return { rows: queries.hardBounceRow ? [{ x: 1 }] : [] };
+      }
+      throw new Error(`unexpected query: ${sql}`);
+    },
+  });
+  try {
+    const m = freshModule();
+    assert.strictEqual(await m.isSuppressed(null), false);
+    assert.strictEqual(await m.isSuppressed('nobody@example.com'), false);
+
+    queries.featureRow = true;
+    assert.strictEqual(await m.isSuppressed('unsubscribed@example.com'), true);
+
+    queries.featureRow = false;
+    queries.hardBounceRow = true;
+    assert.strictEqual(await m.isSuppressed('bounced@example.com'), true, 'a confirmed hard bounce with NO estimate_followup_suppressions row must still be caught');
   } finally { restore(); }
 });
 
