@@ -20,9 +20,26 @@ const { CRM_SOURCES, listCrmSources, resolveMappingValues } = require('../lib/si
 
 test('listCrmSources includes every company-identity, completion_date, job_description, and assigned_rep_name source', () => {
   const keys = listCrmSources().map((s) => s.key);
-  for (const k of ['company_name', 'company_address', 'company_phone', 'company_license_number', 'completion_date', 'job_description', 'assigned_rep_name']) {
+  for (const k of ['company_name', 'company_address', 'company_phone', 'company_license_number', 'company_name_and_license', 'completion_date', 'job_description', 'assigned_rep_name']) {
     assert.ok(keys.includes(k), `expected ${k} in CRM_SOURCES`);
   }
+});
+
+test('company_name_and_license: combines both, degrades to whichever half exists, blank when neither does', () => {
+  assert.strictEqual(
+    CRM_SOURCES.company_name_and_license.get({ company: { company_name: 'EC Construction Group', contractor_license_number: '1132619' } }),
+    'EC Construction Group, Lic. #1132619'
+  );
+  assert.strictEqual(
+    CRM_SOURCES.company_name_and_license.get({ company: { company_name: 'EC Construction Group' } }),
+    'EC Construction Group',
+    'no license on file -> just the name, never a stray ", Lic. #"'
+  );
+  assert.strictEqual(
+    CRM_SOURCES.company_name_and_license.get({ company: { contractor_license_number: '1132619' } }),
+    'Lic. #1132619'
+  );
+  assert.strictEqual(CRM_SOURCES.company_name_and_license.get({}), '');
 });
 
 test('job_description: full fallback chain — override > deals.description > deals.project_type > deals.name > empty', () => {
