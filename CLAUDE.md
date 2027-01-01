@@ -8674,3 +8674,240 @@ async-bounce-suspends-a-live-campaign proof),
 `test/integration/emailBounceDetectionAndDomainSuppression.int.test.js`
 (10/10, including the same async-association proof from the bounce-
 detection side).
+
+## Workstream resumed (January 1, 2027): DMARC backfill fixed; Gmail Trash finding upgraded to confirmed business-critical mail; a genuine, separate Additional-Work template gap found; SignNow HIC and DNS/Postmaster items remain exactly where they were
+
+Direct continuation of the December 24, 2026 workstream above, at the
+user's explicit request to resume using this file as the task tracker.
+
+### 1. DMARC historical backfill — root-caused and fixed (PR #151, merged, deployed)
+
+The self-scheduling backfill (December 24 work, above) had made real
+progress (209→341 records, 54→119 distinct reports) but `backfill_complete`
+had never once reached `true` across 11 consecutive scheduled attempts —
+`dmarc_report_unparsed` held 73 stuck rows, ALL failing with the identical
+reason: `decompress_failed: Gmail read 403: Quota exceeded for quota metric
+'Total Query Cost'...`, spanning report dates from 2026-05-08 through
+2026-12-19. **Root cause, confirmed by reading the actual loop, not
+guessed**: `backfillHistoricalReports` fetched each candidate message's
+full payload PLUS its attachment (2 Gmail API calls) for every message in
+the backfill batch with ZERO pacing between messages and no retry of any
+kind on an actual Gmail quota error — at ~107-300 messages per run, this
+reliably exceeds Gmail's own "Units per minute per user" rolling quota
+partway through the run, and since Gmail's own search-result ordering is
+stable run to run, the SAME tail of older messages hit the wall on every
+single attempt, permanently.
+
+**Fix**: `gmailFetchWithQuotaRetry` (new) wraps both Gmail calls in
+`processCandidateMessage` with a one-time wait-and-retry on an actual 403/
+429 quota error (`DMARC_QUOTA_RETRY_WAIT_MS`, default 65s — just over the
+per-minute window), and `backfillHistoricalReports`'s own loop now paces a
+bounded delay between candidate messages (`DMARC_BACKFILL_PACE_MS`,
+default 500ms) so a run is unlikely to ever hit the wall in the first
+place. A message that previously failed and later succeeds on a retry now
+also has its stale `dmarc_report_unparsed` row cleared (previously that
+row would persist forever even once the underlying message was
+successfully parsed on a later run, permanently overstating the backlog).
+Both constants are env-overridable purely for test speed — production
+behavior is the real defaults above. No DNS/SPF/DMARC change, no new
+Gmail scope.
+
+**Verified live**: deployed to both `qb-proxy-server` and
+`artistic-determination` (boot logs clean, `[migrate] done — 0 applied,
+106 skipped`). As of this entry, the backfill was still inside its
+existing 24h cooldown window (last attempt 2026-12-31T16:16Z, the 11th) —
+the fix has NOT yet been exercised against the real stuck data in
+production; the next scheduled attempt (within the existing backoff
+schedule, no operator action needed) is the live confirmation this
+actually clears the 73-report backlog. Check `GET /qb/sync-status`-style
+DB state or System Health's DMARC Monitoring card after that next attempt
+to confirm `backfill_complete: true`.
+
+**A second, unrelated, genuinely pre-existing bug found and fixed in the
+same PR** (surfaced only because the real date crossed a 29-day boundary
+for the first time): 3 tests in `test/qbInboundSync.test.js` hardcoded an
+absolute "fresh cursor" fixture date (`2026-11-27`) that the CDC
+incremental-sync path correctly started treating as stale (falling back to
+`cdc_fallback_full`, exactly as `CDC_LOOKBACK_SAFETY_DAYS = 29` requires)
+the moment real wall-clock time passed 29 days beyond it — the sync code
+itself was never wrong; only the test fixture had gone stale. Replaced
+with a `freshIso()` helper relative to `Date.now()` so this class of
+failure can't recur.
+
+Regression coverage: `test/dmarcReportMonitor.test.js` (+9 — the quota
+matcher, retry-once-then-propagate/never-retries-a-401, the end-to-end
+backfill proof that a quota-403'd attachment succeeds on retry and is
+never left unparsed, the pacing timing proof, env-default fallback);
+`test/qbInboundSync.test.js` (the 3 previously-failing tests, now
+date-independent).
+
+### 2. Gmail Trash — finding upgraded: confirmed, named instances of genuine CRM business mail, not just marketing email
+
+The December 24 entry's characterization ("promotional/Updates/Social/
+bounce-shaped messages, never Primary") is **incomplete** — a fresh,
+direct search of Yaron's own mailbox today found concrete, named,
+timestamped counter-examples:
+
+- `[EC CRM] Estimate Follow-Up Automation FAILURES — 2 failed` (sent
+  2026-12-29T23:32:45Z to michelle@/yaron@) — landed `TRASH` + `UNREAD` in
+  Yaron's own mailbox view. Nobody would have seen this operational
+  failure alert without specifically checking Trash.
+- Three `📥 New Incoming Lead: <name>` notifications (William Parker,
+  Keelan Lyons, Adam Dominic — all 2026-12-28/29) — each landed `TRASH` +
+  `SENT` with **no `INBOX` label at all** in Yaron's own copy (addressed
+  to himself). A broader search found **33 of the ~66 "New Incoming Lead"
+  notification threads from the last 30 days landed in Trash** in Yaron's
+  own mailbox. `test/integration`-proven code audit (repeated, not newly
+  re-run) confirms this CRM's own Gmail-sending code never calls a
+  trash/modify/delete API — the only two Gmail scopes held (`gmail.send`,
+  `gmail.readonly`) cannot do so even if it tried.
+- Important nuance found while investigating: for a multi-recipient
+  lead-notification send, the CRM sends ONE message per recipient (not one
+  multi-To email) — comparing the same lead's Yaron-addressed copy
+  (trashed, no INBOX label) against its sibling Michelle-addressed copy
+  (NOT trashed, normal `SENT` only) shows the trashing is scoped to the
+  copy **addressed to yaron@ecconstructiongroup.com himself** in every
+  example found — never observed on a copy to a different address.
+  Whether Michelle's own, separate Google account experiences the same
+  thing for messages delivered to HER is unknown from this environment
+  (no access to her mailbox) — this is the one new, concrete, checkable
+  question for the Admin Console investigation.
+- `lib/emailBounceDetection.js`'s own header comment already documents a
+  SEPARATE, previously-confirmed fact: "Live production evidence (Gmail
+  search, Dec 2026) confirmed every real bounce notification for this
+  mailbox lands in TRASH — an existing Gmail filter auto-trashes automated
+  'Delivery Status Notification' mail." Combined with the two findings
+  above, the emerging pattern across three independent investigations is:
+  **automated, templated, programmatically-sent mail — regardless of
+  whether it's legitimate marketing, a Gmail-generated bounce DSN, or this
+  CRM's own self-addressed business notifications — is the common factor**,
+  not "promotional category" specifically. This narrows, but does not
+  resolve, the root cause: native Gmail bulk/ML classification, the
+  "Claude for Gmail" connector's own documented Trash permission (granted
+  Dec 12, per the user's own prior manual check), or a Workspace-level
+  rule are all still consistent with this evidence and still
+  indistinguishable from here.
+- **Still genuinely blocked on the same two things as December 24**:
+  Google Workspace Admin Console (OAuth app audit logs, Email Log
+  Search for the exact named timestamps above would show definitively
+  which actor/mechanism moved each message) and Claude's own Connected
+  Apps / Gmail-connector automation settings (to check whether "Claude for
+  Gmail" has any configured skill/automation that could explain this) —
+  neither is reachable from this CRM session. The concrete example
+  message timestamps above (e.g. `2026-12-29T14:27:40Z`,
+  `2026-12-29T23:32:45Z`) are exactly what an Admin Console Email Log
+  Search needs to resolve this conclusively; pass them to whichever
+  session/person performs that check next.
+- **Not a lost-notification risk in practice, as far as this session can
+  tell**: every trashed lead-notification example found still has an
+  intact sibling copy to a DIFFERENT recipient that was NOT trashed, so
+  the underlying lead data itself was never silently lost from this CRM's
+  perspective — but a human who only checks their own Inbox (never Trash)
+  could still miss an alert addressed only to themselves, as the Estimate
+  Follow-Up failure-alert example shows.
+
+### 3. New, separate, genuine bug found: Additional-Work (`co_day*`) estimate-followup templates were never created
+
+Found while investigating the Estimate Follow-Up failure-alert email
+above (`no active template for key: co_day11`, lead
+`d7a3170e-f84e-461c-a02d-252a58f7dce8`) — confirmed via
+`db/migrations/*.sql` that **no migration has ever inserted a row for any
+of `co_day1/3/5/8/11/14`** into `estimate_followup_templates`. Only the
+ORIGINAL six-email schedule (`day1/3/5/8/11/14`, seeded in migration
+`2026-75`) has real template content; the separate "Additional Work"
+proposal-role schedule (`lib/estimateFollowupTemplates.js`'s
+`ADDITIONAL_WORK_SCHEDULE`, `co_day*` keys) was fully built and enrolled
+leads into it (the scheduling/eligibility logic this document's own prior
+sessions re-confirmed as "fully implemented"), but the actual EMAIL
+CONTENT for that schedule was never written into the database at any
+point — so any Additional-Work sequence that reaches a `co_day*` step
+fails outright the moment it tries to send, exactly as seen here.
+
+**Deliberately NOT fixed by inventing template content** — every other
+template in this system is explicitly the business owner's own given
+wording, never Claude-authored; writing marketing/customer-facing copy
+for `co_day1/3/5/8/11/14` without that same authorization would violate
+this codebase's own established convention. This needs one of: (a) the
+business owner supplies the actual approved wording for the six
+Additional-Work emails (most likely adapting the original six's approved
+copy for an additional-work/change-order context), (b) a deliberate
+decision to reuse the ORIGINAL `day*` templates for Additional-Work
+sequences too (a product decision, not assumed here), or (c) pausing/
+stopping any currently-enrolled Additional-Work sequences until templates
+exist. Left as an open item for the business owner's decision — not
+resolved in this pass.
+
+### 4. Priority 1 (email deliverability) — reputation findings
+
+`dmarc_aggregate_records` now holds 341 records / 119 distinct reports;
+327 (96%) pass both SPF and DKIM. Of the remainder:
+- **5 records, ONE report** (`report_id 69c481254f5346bf9e2449e051d8d3e8`,
+  reporting org "Enterprise Outlook", covering 2026-12-14 to 12-15 — the
+  exact date the holiday campaign was sent) failed BOTH SPF and DKIM, from
+  5 distinct AWS EC2-range source IPs, 7 total messages, `disposition:
+  none` (never enforced, per the current `p=none` policy). No legitimate
+  EC integration sends from raw AWS IPs claiming this domain — this is the
+  one genuine suspected-spoofing signal found, but isolated (7 messages,
+  one day, never repeated across the other ~115 reports spanning back to
+  May 2026) and never delivered-with-enforcement.
+- **9 records** failed SPF only, DKIM passing and aligned (so these
+  messages still pass DMARC overall) — spanning roughly weekly from
+  2026-11-24 through 2026-12-21, every one from Google's own infrastructure
+  (IP `209.85.220.41`, a real Google-owned outbound range) except one
+  report's 3 IPs all dated 2026-12-14. DKIM passing is strong cryptographic
+  evidence these are NOT spoofed — consistent with ordinary mail
+  forwarding (which typically breaks SPF but preserves a DKIM signature),
+  the same "plausible, not proven" explanation the user's own prior
+  instruction named. Low severity, no action needed.
+- **DNS re-confirmed unchanged** (read-only, live): SPF
+  `v=spf1 include:_spf.google.com ~all`, DMARC
+  `v=DMARC1; p=none; rua=mailto:yaron@ecconstructiongroup.com`, Google's
+  2048-bit DKIM key at the `google` selector — all exactly as this
+  document already recorded. No DNS record was changed.
+- **Google Postmaster Tools prerequisite already satisfied**: the root
+  domain's TXT records already include TWO `google-site-verification=...`
+  tokens (plus a separate `apple-domain-verification=...`, unrelated) —
+  Postmaster Tools verifies a domain through this exact same mechanism
+  (or via an already-verified Search Console property under the same
+  Google account), so whichever Google account owns either existing token
+  can very likely add+verify ecconstructiongroup.com at
+  postmaster.google.com without any new DNS record at all. Confirming
+  which Google account that is, and completing the Postmaster Tools
+  sign-in/verification itself, requires a real Google login — outside
+  this session's reach; a handoff was prepared for the browser-enabled
+  session/user.
+- **External inbox-placement testing (Gmail/Outlook/Yahoo test accounts)**
+  genuinely requires either real external test mailboxes this session has
+  no access to, or the browser-enabled session/user performing it
+  directly — not attempted here, consistent with "do not send another mass
+  campaign during the investigation."
+- Campaign protection mechanism re-verified healthy: the only
+  `email_campaigns` row is the already-`completed` December holiday
+  campaign; zero new campaigns exist to exercise the breaker against, as
+  expected (per the standing "no real marketing campaign for testing"
+  instruction).
+
+### 5. Priority 3 (SignNow HIC) — reconfirmed unchanged, still blocked
+
+Live SignNow API check: the HIC template (`4c065243c8a14e4bbc0ead354b3220ddbb41a94e`)
+still has exactly ONE role, `"Yaron Drilevich"` — no separate customer
+role exists. The other four templates' `signnow_template_role_mappings`
+rows are all present and unchanged. This item has NOT been corrected —
+still requires the authenticated SignNow web template editor (the
+browser-enabled session, or the user directly), per this document's own
+repeated, deliberate "do not guess ambiguous legal field mappings on a
+contract template" rule.
+
+### Still open, unchanged in kind from December 24
+
+1. SignNow HIC template correction (browser-enabled session / user, via
+   SignNow's own editor).
+2. Gmail Trash root cause (Google Workspace Admin Console / Claude's own
+   Connected Apps settings) — evidence is now much more specific (named
+   messages, exact timestamps, the self-addressed-copy pattern), but the
+   mechanism itself still requires access this session does not have.
+3. Google Postmaster Tools verification + external inbox-placement testing
+   — requires a real Google login and/or real external test mailboxes.
+4. NEW: Additional-Work (`co_day*`) estimate-followup template content —
+   requires the business owner's own approved wording or an explicit
+   decision to reuse the original templates.
