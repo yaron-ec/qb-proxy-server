@@ -470,6 +470,175 @@ test('backfillHistoricalReports: a real (non-dry-run) run writes through the sam
   }
 });
 
+// ── Gmail per-minute quota pacing + retry (January 2027 fix) ─────────────
+// Root cause of the same ~73 historical reports (spanning back to May
+// 2026) failing with an identical Gmail 403 on every one of 11
+// consecutive scheduled backfill attempts: no pacing between candidate
+// messages, and no retry on an actual quota error — see
+// gmailFetchWithQuotaRetry's own header comment.
+
+test('isGmailQuotaExceeded: matches only a real 403/429 with "quota exceeded" in the message', () => {
+  assert.strictEqual(dmarc.isGmailQuotaExceeded({ status: 403, message: 'Gmail read 403: Quota exceeded for quota metric...' }), true);
+  assert.strictEqual(dmarc.isGmailQuotaExceeded({ status: 429, message: 'Gmail read 429: Quota exceeded' }), true);
+  assert.strictEqual(dmarc.isGmailQuotaExceeded({ status: 403, message: 'Gmail read 403: insufficient permission' }), false);
+  assert.strictEqual(dmarc.isGmailQuotaExceeded({ status: 401, message: 'Quota exceeded' }), false);
+  assert.strictEqual(dmarc.isGmailQuotaExceeded(null), false);
+});
+
+test('gmailFetchWithQuotaRetry: a single quota-exceeded response is retried once, after waiting quotaRetryWaitMs(), and the retry succeeds', async () => {
+  process.env.DMARC_QUOTA_RETRY_WAIT_MS = '1'; // near-instant for the test; production default (65s) is untouched
+  let calls = 0;
+  const originalFetch = global.fetch;
+  global.fetch = async () => {
+    calls++;
+    if (calls === 1) return { ok: false, status: 403, text: async () => 'Quota exceeded for quota metric X' };
+    return { ok: true, json: async () => ({ ok: true, attempt: calls }) };
+  };
+  try {
+    const result = await dmarc.gmailFetchWithQuotaRetry('fake-token', 'profile');
+    assert.strictEqual(calls, 2, 'expected exactly one retry after the quota error');
+    assert.strictEqual(result.attempt, 2);
+  } finally {
+    global.fetch = originalFetch;
+    delete process.env.DMARC_QUOTA_RETRY_WAIT_MS;
+  }
+});
+
+test('gmailFetchWithQuotaRetry: a second consecutive quota error propagates rather than retrying forever', async () => {
+  process.env.DMARC_QUOTA_RETRY_WAIT_MS = '1';
+  const originalFetch = global.fetch;
+  global.fetch = async () => ({ ok: false, status: 403, text: async () => 'Quota exceeded for quota metric X' });
+  try {
+    await assert.rejects(() => dmarc.gmailFetchWithQuotaRetry('fake-token', 'profile'), /Gmail read 403/);
+  } finally {
+    global.fetch = originalFetch;
+    delete process.env.DMARC_QUOTA_RETRY_WAIT_MS;
+  }
+});
+
+test('gmailFetchWithQuotaRetry: a non-quota error (e.g. a real 401) is never retried', async () => {
+  let calls = 0;
+  const originalFetch = global.fetch;
+  global.fetch = async () => { calls++; return { ok: false, status: 401, text: async () => 'invalid credentials' }; };
+  try {
+    await assert.rejects(() => dmarc.gmailFetchWithQuotaRetry('fake-token', 'profile'));
+    assert.strictEqual(calls, 1, 'a 401 is a credentials problem, not a quota one — must not retry');
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('backfillHistoricalReports: a message whose attachment fetch 403s with a quota error on the first attempt is still successfully processed after the automatic retry, rather than being permanently recorded as unparsed', async () => {
+  process.env.DMARC_QUOTA_RETRY_WAIT_MS = '1';
+  process.env.DMARC_BACKFILL_PACE_MS = '1';
+  const realReportXml = `<?xml version="1.0"?><feedback>
+    <report_metadata><org_name>google.com</org_name><report_id>quota-retry-1</report_id></report_metadata>
+    <record><row><source_ip>9.9.9.9</source_ip><count>1</count>
+      <policy_evaluated><disposition>none</disposition><dkim>pass</dkim><spf>pass</spf></policy_evaluated></row>
+      <identifiers><header_from>ecconstructiongroup.com</header_from></identifiers></record>
+  </feedback>`;
+  const gzipped = zlib.gzipSync(Buffer.from(realReportXml, 'utf8'));
+
+  let unparsedRecordCalls = 0;
+  let deletedUnparsedIds = [];
+  dbStub.query = async (sql, params) => {
+    if (/INSERT INTO dmarc_report_unparsed/.test(sql)) unparsedRecordCalls++;
+    if (/DELETE FROM dmarc_report_unparsed/.test(sql)) deletedUnparsedIds.push(params[0]);
+    if (/INSERT INTO dmarc_aggregate_records/.test(sql)) return { rows: [{ id: 'row1' }] };
+    return { rows: [] };
+  };
+  let attachmentAttempts = 0;
+  const originalFetch = global.fetch;
+  global.fetch = async (url) => {
+    const u = new URL(url);
+    if (u.pathname.endsWith('/messages') && !u.pathname.includes('/attachments')) {
+      return { ok: true, json: async () => ({ messages: [{ id: 'quota-msg' }] }) };
+    }
+    if (u.pathname.endsWith('/messages/quota-msg')) {
+      return {
+        ok: true,
+        json: async () => buildGmailMessagePayload({
+          from: 'noreply-dmarc-support@google.com',
+          subject: 'Report domain: ecconstructiongroup.com Submitter: google.com',
+          attachmentFilename: 'report.xml.gz',
+          attachmentId: 'quota-att',
+        }),
+      };
+    }
+    if (u.pathname.includes('/attachments/quota-att')) {
+      attachmentAttempts++;
+      if (attachmentAttempts === 1) return { ok: false, status: 403, text: async () => 'Quota exceeded for quota metric Total Query Cost' };
+      return { ok: true, json: async () => ({ data: gzipped.toString('base64url') }) };
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+  try {
+    const result = await dmarc.backfillHistoricalReports({ dryRun: false, maxResults: 10 });
+    assert.strictEqual(attachmentAttempts, 2, 'expected the attachment fetch to be retried exactly once after the quota error');
+    assert.strictEqual(result.unparsed, 0, 'must not be left recorded as unparsed once the retry succeeds');
+    assert.strictEqual(result.reportsProcessed, 1);
+    assert.strictEqual(unparsedRecordCalls, 0, 'a message that only ever needed a retry should never be written to dmarc_report_unparsed at all');
+    assert.deepStrictEqual(deletedUnparsedIds, ['quota-msg'], 'clears any stale unparsed row for this message id now that it has actually succeeded');
+  } finally {
+    global.fetch = originalFetch;
+    dbStub.query = async () => ({ rows: [] });
+    delete process.env.DMARC_QUOTA_RETRY_WAIT_MS;
+    delete process.env.DMARC_BACKFILL_PACE_MS;
+  }
+});
+
+test('backfillHistoricalReports: paces between candidate messages using backfillMessagePaceMs(), never hammering Gmail back to back', async () => {
+  process.env.DMARC_BACKFILL_PACE_MS = '30';
+  const realReportXml = `<?xml version="1.0"?><feedback>
+    <report_metadata><org_name>yahoo.com</org_name><report_id>pace-test</report_id></report_metadata>
+    <record><row><source_ip>1.1.1.1</source_ip><count>1</count>
+      <policy_evaluated><disposition>none</disposition><dkim>pass</dkim><spf>pass</spf></policy_evaluated></row>
+      <identifiers><header_from>ecconstructiongroup.com</header_from></identifiers></record>
+  </feedback>`;
+  const gzipped = zlib.gzipSync(Buffer.from(realReportXml, 'utf8'));
+  dbStub.query = async () => ({ rows: [] });
+  const originalFetch = global.fetch;
+  global.fetch = async (url) => {
+    const u = new URL(url);
+    if (u.pathname.endsWith('/messages') && !u.pathname.includes('/attachments')) {
+      return { ok: true, json: async () => ({ messages: [{ id: 'pace-1' }, { id: 'pace-2' }] }) };
+    }
+    if (/\/messages\/pace-\d$/.test(u.pathname)) {
+      return {
+        ok: true,
+        json: async () => buildGmailMessagePayload({
+          from: 'noreply@dmarc.yahoo.com',
+          subject: 'Report domain: ecconstructiongroup.com Submitter: yahoo.com',
+          attachmentFilename: 'report.xml.gz',
+          attachmentId: 'pace-att',
+        }),
+      };
+    }
+    if (u.pathname.includes('/attachments/pace-att')) {
+      return { ok: true, json: async () => ({ data: gzipped.toString('base64url') }) };
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+  const startedAt = Date.now();
+  try {
+    const result = await dmarc.backfillHistoricalReports({ dryRun: true, maxResults: 10 });
+    const elapsedMs = Date.now() - startedAt;
+    assert.strictEqual(result.reportsProcessed, 2);
+    assert.ok(elapsedMs >= 30, `expected at least one 30ms pace delay between the 2 messages, took ${elapsedMs}ms`);
+  } finally {
+    global.fetch = originalFetch;
+    dbStub.query = async () => ({ rows: [] });
+    delete process.env.DMARC_BACKFILL_PACE_MS;
+  }
+});
+
+test('backfillMessagePaceMs / quotaRetryWaitMs: fall back to the real production defaults when no override env var is set', () => {
+  delete process.env.DMARC_BACKFILL_PACE_MS;
+  delete process.env.DMARC_QUOTA_RETRY_WAIT_MS;
+  assert.strictEqual(dmarc.backfillMessagePaceMs(), 500);
+  assert.strictEqual(dmarc.quotaRetryWaitMs(), 65000);
+});
+
 // ── Self-scheduling historical backfill (December 2026) ─────────────────
 
 test('backfillBackoffMs: follows the 1/2/4/8/16/24h schedule and caps at 24h for any attempt count beyond the table', () => {
