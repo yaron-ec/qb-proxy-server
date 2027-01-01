@@ -23,6 +23,21 @@
 const test = require('node:test');
 const assert = require('node:assert');
 
+// Fixture dates are deliberately RELATIVE to "now", never a hardcoded
+// absolute literal — a "fresh, well-within-CDC's-29-day-lookback-safety-
+// cap" cursor must never drift stale purely because real wall-clock time
+// has passed. A previous hardcoded absolute date here (2026-11-27) caused
+// 3 of these tests to start failing for real the moment wall-clock time
+// crossed 29 days past it, even though the sync code itself
+// (CDC_LOOKBACK_SAFETY_DAYS = 29, lib/qbInboundSync.js) was behaving
+// exactly as designed the whole time.
+const FRESH_DAY = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
+function freshIso(hh, mm = 0, ss = 0) {
+  const d = new Date(FRESH_DAY);
+  d.setUTCHours(hh, mm, ss, 0);
+  return d.toISOString();
+}
+
 function stub(modPath, exportsObj) {
   const p = require.resolve(modPath);
   const prev = require.cache[p];
@@ -299,7 +314,7 @@ test('syncInvoicesPaymentsIncremental: cursor older than the CDC 30-day lookback
 });
 
 test('syncInvoicesPaymentsIncremental: fresh cursor -> calls CDC with a 5-minute overlap buffer, upserts changed records, marks Deleted-status records voided, and advances the cursor to the max LastUpdatedTime seen', async () => {
-  const watermark = new Date('2026-11-27T00:00:00.000Z');
+  const watermark = new Date(freshIso(0));
   const cursorRows = { last_cursor: watermark.toISOString(), last_updated_timestamp: watermark.toISOString() };
   const voidedInvoiceIds = [];
   const voidedPaymentIds = [];
@@ -332,11 +347,11 @@ test('syncInvoicesPaymentsIncremental: fresh cursor -> calls CDC with a 5-minute
         res: { ok: true, status: 200 }, text: '{}',
         json: makeCdcResponse(
           [
-            { Id: 'INV1', CustomerRef: { value: 'C1' }, MetaData: { LastUpdatedTime: '2026-11-27T01:00:00.000Z' } },
-            { Id: 'INV2', status: 'Deleted', MetaData: { LastUpdatedTime: '2026-11-27T02:00:00.000Z' } },
+            { Id: 'INV1', CustomerRef: { value: 'C1' }, MetaData: { LastUpdatedTime: freshIso(1) } },
+            { Id: 'INV2', status: 'Deleted', MetaData: { LastUpdatedTime: freshIso(2) } },
           ],
           [
-            { Id: 'PAY1', CustomerRef: { value: 'C1' }, Line: [], MetaData: { LastUpdatedTime: '2026-11-27T01:30:00.000Z' } },
+            { Id: 'PAY1', CustomerRef: { value: 'C1' }, Line: [], MetaData: { LastUpdatedTime: freshIso(1, 30) } },
           ]
         ),
       };
@@ -363,7 +378,7 @@ test('syncInvoicesPaymentsIncremental: fresh cursor -> calls CDC with a 5-minute
     // Cursor advanced to the MAX LastUpdatedTime actually seen (the deleted
     // invoice's own timestamp, the latest of the three).
     assert.strictEqual(cursorWrites.length, 1);
-    assert.strictEqual(cursorWrites[0][1], '2026-11-27T02:00:00.000Z');
+    assert.strictEqual(cursorWrites[0][1], freshIso(2));
   } finally { restoreDb(); restoreSaleMap(); restoreMgr(); }
 });
 
@@ -481,7 +496,7 @@ test('syncInvoicesPaymentsIncremental: a CLEAN fallback (every customer succeeds
 });
 
 test('syncInvoicesPaymentsIncremental: a CDC tick with an item-level error advances the watermark but never last_successful_sync_at', async () => {
-  const watermark = new Date('2026-11-27T00:00:00.000Z');
+  const watermark = new Date(freshIso(0));
   const sqlCalls = [];
   const restoreDb = stub('../db/client', {
     query: async (sql, params) => {
@@ -506,8 +521,8 @@ test('syncInvoicesPaymentsIncremental: a CDC tick with an item-level error advan
     qbApiRequest: async () => ({
       res: { ok: true, status: 200 }, text: '{}',
       json: makeCdcResponse([
-        { Id: 'INV1', CustomerRef: { value: 'C1' }, MetaData: { LastUpdatedTime: '2026-11-27T01:00:00.000Z' } },
-        { Id: 'INV2', CustomerRef: { value: 'C1' }, MetaData: { LastUpdatedTime: '2026-11-27T01:30:00.000Z' } },
+        { Id: 'INV1', CustomerRef: { value: 'C1' }, MetaData: { LastUpdatedTime: freshIso(1) } },
+        { Id: 'INV2', CustomerRef: { value: 'C1' }, MetaData: { LastUpdatedTime: freshIso(1, 30) } },
       ], []),
     }),
   });
@@ -524,7 +539,7 @@ test('syncInvoicesPaymentsIncremental: a CDC tick with an item-level error advan
     assert.strictEqual(cursorInserts.length, 1);
     assert.ok(!/last_successful_sync_at/.test(cursorInserts[0].sql), 'an item-level error must never be reported as a genuine successful sync');
     assert.ok(/last_cursor/.test(cursorInserts[0].sql), 'the watermark still advances — forward progress is safe, every write here is idempotent on retry');
-    assert.strictEqual(cursorInserts[0].params[1], '2026-11-27T01:30:00.000Z', 'advances to the max LastUpdatedTime actually seen (INV2, the later of the two), even though INV1 errored');
+    assert.strictEqual(cursorInserts[0].params[1], freshIso(1, 30), 'advances to the max LastUpdatedTime actually seen (INV2, the later of the two), even though INV1 errored');
     const failedRecordInserts = sqlCalls.filter((c) => /INSERT INTO qb_cdc_failed_records/.test(c.sql));
     assert.strictEqual(failedRecordInserts.length, 1, 'the failed item (INV1) must be durably recorded so it can be retried later — the watermark advancing past it means CDC itself will never return it again');
     assert.strictEqual(failedRecordInserts[0].params[0], 'invoice');
@@ -633,8 +648,8 @@ test('syncInvoicesPaymentsIncremental: calls retryFailedCdcRecords on every tick
 });
 
 test('syncInvoicesPaymentsIncremental: a CDC response at/above the 1000-object truncation threshold falls back to full reconciliation rather than trusting a possibly-incomplete response', async () => {
-  const watermark = new Date('2026-11-27T00:00:00.000Z');
-  const bigInvoiceList = Array.from({ length: 1000 }, (_, i) => ({ Id: `INV${i}`, CustomerRef: { value: 'C1' }, MetaData: { LastUpdatedTime: '2026-11-27T01:00:00.000Z' } }));
+  const watermark = new Date(freshIso(0));
+  const bigInvoiceList = Array.from({ length: 1000 }, (_, i) => ({ Id: `INV${i}`, CustomerRef: { value: 'C1' }, MetaData: { LastUpdatedTime: freshIso(1) } }));
   let fullSyncCustomerQueried = false;
   const restoreDb = stub('../db/client', {
     query: async (sql) => {
